@@ -1,0 +1,39 @@
+# Xclaw Intelligence Sources Configuration
+# Supported source types: arxiv, github_releases, rss
+
+sources:
+  - id: arxiv-ai-agents
+    name: arXiv AI & Agents
+    type: arxiv
+    enabled: true
+    params:
+      categories: ["cs.AI", "cs.CL", "cs.SE"]
+      query: "(agent OR agentic OR RAG OR memory OR tool-use)"
+      max_results: 15
+
+  - id: github-agent-ecosystems
+    name: GitHub AI Agent Releases
+    type: github_releases
+    enabled: true
+    params:
+      repos:
+        - "modelcontextprotocol/python-sdk"
+        - "openai/openai-agents-python"
+        - "anthropics/anthropic-sdk-python"
+      max_per_repo: 5
+
+  - id: rss-lilian-weng
+    name: Lil'Log (Lilian Weng)
+    type: rss
+    enabled: true
+    params:
+      url: "https://lilianweng.github.io/index.xml"
+      max_items: 10
+
+  - id: rss-simon-willison
+    name: Simon Willison's Weblog
+    type: rss
+    enabled: true
+    params:
+      url: "https://simonwillison.net/atom/everything/"
+      max_items: 10

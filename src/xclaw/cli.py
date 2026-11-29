@@ -1,0 +1,196 @@
+"""Rich CLI entrypoint for Xclaw."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from xclaw.collectors.registry import create_default_registry, run_collection
+from xclaw.config import Settings, load_sources
+from xclaw.storage.db import Database
+from xclaw.storage.vault import MarkdownVault
+
+app = typer.Typer(
+    name="xclaw",
+    help="Xclaw: Proactive Intelligence & Local-First Agentic RAG Knowledge-Base Agent.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _load_runtime(
+    sources_path: Path | None = None,
+) -> tuple[Settings, Database, MarkdownVault]:
+    settings = Settings()
+    if sources_path is not None:
+        settings.sources_config = sources_path
+    settings.ensure_directories()
+    db = Database(settings.db_path)
+    db.init_schema()
+    vault = MarkdownVault(settings.vault_dir)
+    return settings, db, vault
+
+
+@app.command()
+def init(
+    sources_path: Annotated[
+        Path | None,
+        typer.Option("--sources", help="Path to sources.yaml configuration file."),
+    ] = None,
+) -> None:
+    """Initialize SQLite schema, vault folders, and sync configured intelligence sources."""
+    settings, db, _ = _load_runtime(sources_path)
+    sources = load_sources(settings.sources_config)
+    for src in sources:
+        db.upsert_source(src)
+
+    console.print("[bold green]Initialized Xclaw[/bold green]")
+    console.print(f"  Database : [cyan]{settings.db_path.resolve()}[/cyan]")
+    console.print(f"  Vault    : [cyan]{settings.vault_dir.resolve()}[/cyan]")
+    console.print(f"  Sources  : [bold]{len(sources)}[/bold] synced from {settings.sources_config}")
+
+
+@app.command()
+def collect(
+    source_id: Annotated[
+        str | None,
+        typer.Option("--source", "-s", help="Collect only a specific source ID."),
+    ] = None,
+    no_vault: Annotated[
+        bool,
+        typer.Option("--no-vault", help="Skip writing Markdown notes to vault/inbox."),
+    ] = False,
+    sources_path: Annotated[
+        Path | None,
+        typer.Option("--sources", help="Path to sources.yaml configuration file."),
+    ] = None,
+) -> None:
+    """Fetch new items concurrently from all enabled intelligence sources."""
+    settings, db, vault = _load_runtime(sources_path)
+    sources = load_sources(settings.sources_config)
+
+    if source_id:
+        sources = [s for s in sources if s.id == source_id]
+        if not sources:
+            console.print(f"[red]Source ID not found:[/red] {source_id}")
+            raise typer.Exit(code=1)
+
+    registry = create_default_registry(settings)
+    with console.status("[bold cyan]Collecting intelligence sources...[/bold cyan]"):
+        stats_list = asyncio.run(
+            run_collection(
+                sources=sources,
+                db=db,
+                vault=vault,
+                registry=registry,
+                timeout_seconds=settings.http_timeout_seconds,
+                max_concurrency=settings.max_concurrent_collectors,
+                write_vault=not no_vault,
+            )
+        )
+
+    table = Table(title="Collection Summary")
+    table.add_column("Source ID", style="cyan")
+    table.add_column("Name")
+    table.add_column("Fetched", justify="right")
+    table.add_column("Inserted", justify="right", style="green")
+    table.add_column("Duplicates", justify="right", style="yellow")
+    table.add_column("Vault", justify="right")
+    table.add_column("Status")
+
+    for st in stats_list:
+        status_str = f"[red]{st.error}[/red]" if st.error else "[green]OK[/green]"
+        table.add_row(
+            st.source_id,
+            st.source_name,
+            str(st.fetched),
+            str(st.inserted),
+            str(st.skipped_duplicate),
+            str(st.vault_written),
+            status_str,
+        )
+
+    console.print(table)
+
+
+@app.command()
+def status() -> None:
+    """Show database, vault, and per-source ingestion statistics."""
+    settings, db, _ = _load_runtime()
+    stats = db.get_stats()
+
+    console.print(f"[bold]Xclaw Status[/bold] ({settings.db_path.resolve()})")
+    console.print(
+        f"  Sources: [bold]{stats['sources_count']}[/bold] | "
+        f"Raw Items: [bold]{stats['raw_items_count']}[/bold] | "
+        f"Documents: [bold]{stats['documents_count']}[/bold] | "
+        f"FTS Chunks: [bold]{stats['chunks_count']}[/bold] | "
+        f"Runs: [bold]{stats['pipeline_runs_count']}[/bold]"
+    )
+
+    if stats["by_source"]:
+        table = Table(title="Configured Sources")
+        table.add_column("ID", style="cyan")
+        table.add_column("Type")
+        table.add_column("Items", justify="right")
+        table.add_column("Last Fetched (UTC)")
+        for row in stats["by_source"]:
+            table.add_row(
+                row["id"],
+                row["type"],
+                str(row["item_count"]),
+                row["last_fetched_at"] or "-",
+            )
+        console.print(table)
+
+
+@app.command()
+def recent(
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Number of items to show.")] = 10,
+) -> None:
+    """List recently collected raw items."""
+    _, db, _ = _load_runtime()
+    items = db.list_recent_items(limit=limit)
+    if not items:
+        console.print("[yellow]No items collected yet. Run `xclaw collect` first.[/yellow]")
+        return
+
+    table = Table(title=f"Recent {len(items)} Items")
+    table.add_column("Source", style="cyan")
+    table.add_column("Title")
+    table.add_column("Published")
+    table.add_column("Status", style="green")
+    for row in items:
+        pub = (row["published_at"] or row["fetched_at"] or "")[:10]
+        table.add_row(row["source_id"], row["title"][:72], pub, row["status"])
+    console.print(table)
+
+
+@app.command()
+def search(
+    query: Annotated[str, typer.Argument(help="Full-text search query (SQLite FTS5 BM25).")],
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max results to return.")] = 5,
+) -> None:
+    """Search indexed knowledge-base chunks using SQLite FTS5 BM25."""
+    _, db, _ = _load_runtime()
+    results = db.search_fts(query=query, limit=limit)
+    if not results:
+        console.print(f"[yellow]No matches found for:[/yellow] {query}")
+        return
+
+    for idx, hit in enumerate(results, start=1):
+        snippet = hit["content"].replace("\n", " ")[:220]
+        header = f"\n[bold cyan]{idx}. {hit['title']}[/bold cyan] ([dim]{hit['doc_id']}[/dim])"
+        console.print(header)
+        console.print(f"   Vault : {hit['vault_path']}")
+        console.print(f"   URL   : {hit['source_url']}")
+        console.print(f"   Match : {snippet}...")
+
+
+if __name__ == "__main__":
+    app()

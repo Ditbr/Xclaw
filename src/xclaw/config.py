@@ -1,0 +1,69 @@
+"""Application settings and YAML source loader."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from xclaw.models import SourceConfig, SourcesFile
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="XCLAW_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Storage & config paths
+    data_dir: Path = Field(default=Path("./data"))
+    vault_dir: Path = Field(default=Path("./vault"))
+    sources_config: Path = Field(default=Path("./config/sources.yaml"))
+    profile_path: Path = Field(default=Path("./config/profile.md"))
+
+    # LLM routing (OpenAI-compatible)
+    l1_base_url: str = "https://api.deepseek.com/v1"
+    l1_api_key: str = ""
+    l1_model: str = "deepseek-chat"
+
+    l2_base_url: str = "https://api.deepseek.com/v1"
+    l2_api_key: str = ""
+    l2_model: str = "deepseek-reasoner"
+
+    embed_base_url: str = "https://api.siliconflow.cn/v1"
+    embed_api_key: str = ""
+    embed_model: str = "BAAI/bge-m3"
+
+    # Collector settings
+    github_token: str = ""
+    http_timeout_seconds: float = 20.0
+    max_concurrent_collectors: int = 4
+
+    # Feishu bot (Stage 4)
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_default_chat_id: str = ""
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "xclaw.db"
+
+    def ensure_directories(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "inbox").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "notes").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "digests").mkdir(parents=True, exist_ok=True)
+
+
+def load_sources(path: Path) -> list[SourceConfig]:
+    """Load and validate intelligence sources from a YAML file."""
+    if not path.exists():
+        raise FileNotFoundError(f"Sources config not found: {path}")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    parsed = SourcesFile.model_validate(raw)
+    return parsed.sources
