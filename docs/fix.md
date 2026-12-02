@@ -34,7 +34,7 @@
 | [FIX-014](#fix-014-deferred-高分条目与未打分新条目共用-statusnew-可能导致新条目饥饿) | P1 | `VERIFIED` | Pipeline / Storage | 过 L1 阈值但被 `l2_max_items` 截断的条目仍为 `status='new'`，后续按 `id` 分批拉取时可能占满 `limit` 导致新抓取条目饥饿 | `src/xclaw/pipeline/triage.py`, `src/xclaw/storage/db.py` |
 | [FIX-015](#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑-dry-run-校准) | P1 | `VERIFIED` | Pipeline / Tuning | `run_triage` 直接读 `profile.md` 无缺失兜底；尚未用真实 L1/Embedding API 对本地 35 条真实条目跑 `--dry-run` 校准阈值与 Prompt | `src/xclaw/pipeline/triage.py`, `config/profile.md`, `src/xclaw/config.py` |
 | [FIX-016](#fix-016-l1_tags_json-缺少-ensure_ascii-且向量缓存表主键未区分-model) | P2 | `VERIFIED` | Storage / DB | `save_triage_result` 未传 `ensure_ascii=False` 影响中文标签可读性；`raw_item_embeddings` 主键未含 `model`，后续多模型对比会覆盖缓存 | `src/xclaw/storage/db.py` |
-| [FIX-017](#fix-017-提交并同步-stage-3132-阶段性改动至双端仓库) | P2 | `FIXED` | Engineering / Git | Stage 3.1/3.2 新增与修改文件尚未提交，需在校准与微调收口后打干净 Commit 并同步 GitHub/Gitee | `git` |
+| [FIX-017](#fix-017-提交并同步-stage-3132-阶段性改动至双端仓库) | P2 | `VERIFIED` | Engineering / Git | Stage 3.1/3.2 新增与修改文件尚未提交，需在校准与微调收口后打干净 Commit 并同步 GitHub/Gitee | `git` |
 
 ---
 
@@ -316,7 +316,7 @@
 ---
 
 ### FIX-017: 提交并同步 Stage 3.1/3.2 阶段性改动至双端仓库
-* **状态**：`FIXED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-02
 * **影响位置**：Git 工作区（Stage 3.1/3.2 相关文件与 `docs/`）
 * **现象与复现**：
   * 当前工作区存在 7 个修改文件以及 `src/xclaw/llm/embeddings.py`、`src/xclaw/pipeline/`、`tests/test_pipeline.py` 未提交。
@@ -326,7 +326,7 @@
   1. 完成 `FIX-014` ~ `FIX-016`（含真实 `--dry-run` 校准记录）后，运行全量 `pytest` 与 `ruff check`，整理清晰 Commit 推送至 GitHub 与 Gitee，再进入 Stage 3.3/3.4。
 * **验证计划**：
   * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
-* **修复结果**：完成 35 条真实数据的 L1 预览校准。全量 49 项测试、Ruff 与差异检查通过，待核验双端提交同步。
+* **修复结果**：完成 35 条真实数据的 L1 预览校准。全量 49 项测试、Ruff 与差异检查通过，Stage 3.1/3.2 提交 `1c1975e` 已同步到 GitHub 与 Gitee 的 `main`，工作区干净。
 
 ---
 
