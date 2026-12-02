@@ -139,13 +139,15 @@ flowchart TD
 #### 3.3 L2 旗舰模型关联历史深度研读（RAG-before-Synthesis）与 Digest
 * **新增/修改文件**：`src/xclaw/pipeline/synthesize.py`、`src/xclaw/storage/vault.py`
 * **具体任务**：
-  - [ ] **RAG-before-Synthesis**：对每个入选高分簇，先用代表条目标题 + L1 标签调用 `db.search_fts(..., include_inbox=False, limit=3)` 检索已有历史笔记（Stage 4 平滑升级为混合检索），将 Top-3 相关历史笔记摘要注入 L2 上下文
-  - [ ] 定义 `SynthesizedNote` Pydantic Schema（`title`、`summary`、`key_takeaways`、`technical_analysis`、`comparison_with_existing`、`related_doc_ids`、`tags`），由 `ModelRouter.complete_structured(..., tier="strong", run_id=run_id)` 生成，要求当存在相关历史笔记时必须显式对比演进并给出 `related_doc_ids`
-  - [ ] 扩展 `MarkdownVault`：
+  - [x] **RAG-before-Synthesis**：对每个入选高分簇，先用代表条目标题 + L1 标签调用 `db.search_fts(..., include_inbox=False, limit=3)` 检索已有历史笔记（Stage 4 平滑升级为混合检索），将最多 3 篇去重后的历史笔记摘要注入 L2 上下文
+  - [x] 定义 `SynthesizedNote` Pydantic Schema（`title`、`summary`、`key_takeaways`、`technical_analysis`、`comparison_with_existing`、`related_doc_ids`、`tags`），由 `ModelRouter.complete_structured(..., tier="strong", run_id=run_id)` 生成。有实质相关的历史笔记时输出对比和命中的 `related_doc_ids`，弱相关候选可以跳过
+  - [x] 扩展 `MarkdownVault`：
     - `write_note()`：以确定性 `doc_id = f"note-{item.url_hash[:12]}"` 写入 `vault/notes/YYYY-MM-DD/<doc_id>-<slug>.md`（含 YAML Frontmatter、同簇多来源链接、Obsidian 双向链接 `[[doc-xxx]]`），并入库 `documents(doc_tier='note', cluster_id=...)` 与 `chunks_fts`
-    - `write_digest()`：汇总本轮全部新笔记 + 漏斗各层统计（抓取/去重/L1 过滤/L2 研读/Token 费用），写入 `vault/digests/YYYY-MM-DD-<run_id>.md` 并入库 `documents(doc_tier='digest')`
+    - `write_digest()`：汇总本轮全部新笔记和漏斗统计（抓取/去重/L1 过滤/L2 研读/Token 费用），写入 `vault/digests/YYYY-MM-DD-<run_id>.md` 并入库 `documents(doc_tier='digest')`。没有新笔记的轮次仅记录统计
     - 完成后将对应 `raw_items` 置 `status='synthesized'`
 * **验收测试**：已有历史笔记 A 时喂入同主题新条目 B，验证 L2 请求包含笔记 A 上下文、生成的 Markdown 含双向链接 `[[doc-A]]`，写入 `vault/notes/` 和 `vault/digests/`，且默认 `xclaw search`（不加 `--include-inbox`）可立即命中新笔记。
+
+* **验收结果（2026-12-02）**：离线验收与隔离库真实 DeepSeek L1/L2 冒烟通过。使用合成资料 B 与历史笔记 A 生成了可检索新笔记和日报，验证了来源、对比、链接和 Token 汇总。单篇 Vault 写入故障后重试可复用已保存的合成结果。
 
 #### 3.4 Durable Execution（Checkpoint 断点续跑）与 Heartbeat 编排
 * **新增/修改文件**：`src/xclaw/pipeline/heartbeat.py`、`src/xclaw/storage/db.py`

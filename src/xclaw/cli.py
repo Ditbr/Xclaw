@@ -219,14 +219,13 @@ def digest(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Preview L0 and L1 on a database copy.")
     ] = False,
-    limit: Annotated[int | None, typer.Option(min=1, help="Maximum new items to preview.")] = None,
+    limit: Annotated[int | None, typer.Option(min=1, help="Maximum new items to process.")] = None,
 ) -> None:
-    """Preview the intelligence funnel for unprocessed raw items."""
-    if not dry_run:
-        raise typer.BadParameter("Use --dry-run to preview the L0 and L1 stages.")
+    """Generate a digest from collected items, or preview L0 and L1."""
     try:
         from openai import APIError
 
+        from xclaw.pipeline.digest import run_digest
         from xclaw.pipeline.preview import preview_funnel
     except ModuleNotFoundError as error:
         if error.name != "openai":
@@ -235,8 +234,26 @@ def digest(
         raise typer.Exit(code=1) from error
 
     try:
-        with console.status("Running L0 and L1 preview..."):
-            result = asyncio.run(preview_funnel(Settings(), limit=limit))
+        if dry_run:
+            with console.status("Running L0 and L1 preview..."):
+                result = asyncio.run(preview_funnel(Settings(), limit=limit))
+        else:
+            settings, db, vault = _load_runtime()
+            with console.status("Running intelligence funnel..."):
+                completed = asyncio.run(run_digest(db, vault, settings, limit=limit))
+            if completed.digest is None:
+                console.print("No new notes to publish.")
+            else:
+                console.print(
+                    f"Digest: {vault.vault_dir / completed.digest.vault_path}", markup=False
+                )
+            console.print(
+                f"{completed.stats.synthesized} notes, {completed.stats.filtered} filtered, "
+                f"{completed.stats.failed} failed L1. "
+                f"Usage: {completed.stats.prompt_tokens} input / "
+                f"{completed.stats.completion_tokens} output tokens."
+            )
+            return
     except (APIError, OSError, ValueError) as error:
         detail = type(error).__name__ if isinstance(error, APIError) else str(error)
         console.print(detail, style="yellow", markup=False)

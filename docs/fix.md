@@ -35,6 +35,10 @@
 | [FIX-015](#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑-dry-run-校准) | P1 | `VERIFIED` | Pipeline / Tuning | `run_triage` 直接读 `profile.md` 无缺失兜底；尚未用真实 L1/Embedding API 对本地 35 条真实条目跑 `--dry-run` 校准阈值与 Prompt | `src/xclaw/pipeline/triage.py`, `config/profile.md`, `src/xclaw/config.py` |
 | [FIX-016](#fix-016-l1_tags_json-缺少-ensure_ascii-且向量缓存表主键未区分-model) | P2 | `VERIFIED` | Storage / DB | `save_triage_result` 未传 `ensure_ascii=False` 影响中文标签可读性；`raw_item_embeddings` 主键未含 `model`，后续多模型对比会覆盖缓存 | `src/xclaw/storage/db.py` |
 | [FIX-017](#fix-017-提交并同步-stage-3132-阶段性改动至双端仓库) | P2 | `VERIFIED` | Engineering / Git | Stage 3.1/3.2 新增与修改文件尚未提交，需在校准与微调收口后打干净 Commit 并同步 GitHub/Gitee | `git` |
+| [FIX-018](#fix-018-历史检索命中弱相关笔记时强制报错会中断整批-digest) | P1 | `VERIFIED` | Pipeline / Synthesis | `_historical_notes()` 按宽泛 tag 检索易召回弱相关历史笔记，而 `run_synthesis` 在 `history` 非空时强制要求非空关联，模型判断无关联会直接中断整轮 Digest | `src/xclaw/pipeline/synthesize.py` |
+| [FIX-019](#fix-019-rawitemmodel_validaterow-静默丢弃了-authors_jsontags_jsonextra_json) | P1 | `VERIFIED` | Pipeline / Storage | `get_cluster_representative()` 返回 `*_json` 列名，`RawItem.model_validate(row)` 会静默忽略并置空 `authors`/`tags`/`extra` | `src/xclaw/pipeline/synthesize.py`, `src/xclaw/storage/db.py` |
+| [FIX-020](#fix-020-无新条目且无新笔记时-run_digest-仍写入空-digest-并入库) | P2 | `VERIFIED` | Pipeline / Digest | `notes == []` 且无新输入时仍生成空日报文件并建立 FTS5 索引，后续 Heartbeat 定时空转会不断污染 `vault/digests/` 与检索库 | `src/xclaw/pipeline/digest.py`, `src/xclaw/cli.py` |
+| [FIX-021](#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收) | P2 | `FIXED` | Engineering / Git | Stage 3.3 新增与修改文件尚未提交，且本地 `data/xclaw.db` 35 条真实数据尚未跑通端到端 `xclaw digest` 落盘 | `git`, `data/xclaw.db` |
 
 ---
 
@@ -327,6 +331,72 @@
 * **验证计划**：
   * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
 * **修复结果**：完成 35 条真实数据的 L1 预览校准。全量 49 项测试、Ruff 与差异检查通过，Stage 3.1/3.2 提交 `1c1975e` 已同步到 GitHub 与 Gitee 的 `main`，工作区干净。
+
+---
+
+### FIX-018: 历史检索命中弱相关笔记时强制报错会中断整批 Digest
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/pipeline/synthesize.py:27-48`、`src/xclaw/pipeline/synthesize.py:104-117`
+* **现象与复现**：
+  * `_historical_notes()` 依次用 `title + tags`、`title` 以及单个 L1 tag 去查 FTS5；知识库积累几十篇笔记后，宽泛标签（如 `"agent"`、`"python"`）经常召回仅表面沾边但主题不相关的历史笔记。
+  * 代码第 108-111 行硬性判断 `if history and (not related or not note.comparison_with_existing.strip()): raise ValueError(...)`，一旦 L2 模型诚实判断这些历史笔记无实质关联并返回空 `related_doc_ids`，会直接抛异常炸掉整轮 `run_digest`；反之则迫使模型硬凑低质量伪关联。
+* **根因分析**：
+  * 把“有召回候选历史笔记”等同于“一定存在实质相关历史笔记”，把软性的对比引导写成了硬性中断校验。
+* **拟定修复方案**：
+  1. 更新 `_SYSTEM_PROMPT`：明确仅在历史笔记与当前条目有实质技术关联时填写 `comparison_with_existing` 与 `related_doc_ids`；若确实无实质关联，允许两者均返回空。
+  2. 保留 `known_ids` 白名单过滤（杜绝幻觉 ID），去掉 `history` 非空但 `related` 为空时的硬 `raise`；改为仅校验一致性——若 `related` 非空则 `comparison_with_existing` 不可为空（避免孤立链接无对比说明），若 `related` 为空则清空无引用依据的 `comparison_with_existing`（或保留显式无关联说明）。
+* **验证计划**：
+  * 在 `tests/test_synthesis.py` 补充两个单测：① 历史笔记真实相关时仍正确输出对比与 `[[doc-A]]`；② 历史检索命中弱相关笔记、模型返回空 `related_doc_ids` 与空对比时，笔记仍正常合成且不中断整批 Digest。
+* **修复结果**：L2 仅对有实质技术关联的候选生成对比。引用 ID 用召回白名单校验，对比与引用无法配对时清空两者。回归覆盖了弱相关、空对比和未召回 ID，后续簇仍可正常生成带链接的笔记。
+
+---
+
+### FIX-019: `RawItem.model_validate(row)` 静默丢弃了 `authors_json`/`tags_json`/`extra_json`
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/pipeline/synthesize.py:71`、`src/xclaw/storage/db.py:779-789`
+* **现象与复现**：
+  * `db.get_cluster_representative(cluster_id)` 返回原始 SQLite 行，其中列名为 `authors_json`、`tags_json`、`extra_json`（JSON 字符串），而 `RawItem` 模型字段为 `authors`、`tags`、`extra`。
+  * `RawItem.model_validate(row)` 默认忽略未知键，导致 `item.authors`、`item.tags`、`item.extra` 全部静默变成空列表/空字典。
+* **根因分析**：
+  * 反序列化 SQLite 行时未参照 `get_document_record()` 解析 JSON 字段。
+* **拟定修复方案**：
+  1. 在 `db.py` 新增/统一辅助函数（如 `raw_item_from_row(row)` 或在 `get_cluster_representative()` 中解码 `authors_json`/`tags_json`/`extra_json`），确保 `RawItem` 完整还原作者、原始标签及 `pdf_url` 等扩展元数据。
+* **验证计划**：
+  * 在 `tests/test_synthesis.py` 验证含 `authors`、`tags` 与 `extra={"pdf_url": ...}` 的代表条目经由 `get_cluster_representative()` 反序列化为 `RawItem` 后字段完整无丢失。
+* **修复结果**：新增 SQLite 行反序列化助手。L2 输入已携带作者、原始标签和扩展元数据。回归验证原始条目完整往返，包含 Unicode 字段与 PDF URL。
+
+---
+
+### FIX-020: 无新条目且无新笔记时 `run_digest` 仍写入空 Digest 并入库
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/pipeline/digest.py:61-63`、`src/xclaw/cli.py`
+* **现象与复现**：
+  * 连续两次执行 `xclaw digest`（第二次无新未评分条目且无待研读高分候选）时，`run_digest()` 仍会创建一份 `No notes were synthesized in this run.` 的 Markdown 文件写入 `vault/digests/`，并将其插入 `documents`/`chunks_fts`。
+  * Stage 3.4 接入 Heartbeat 定时调度后，空闲周期会持续刷出空日报污染 Vault 与 FTS5 检索结果。
+* **根因分析**：
+  * `run_digest()` 无条件执行 `build_digest` + `upsert_document_with_chunks` + `write_digest`，缺少空产出跳过逻辑。
+* **拟定修复方案**：
+  1. 当 `notes == []`（或同时 `intake.inputs == 0`）时，跳过写入空 Digest 文件与 `documents` 索引（`DigestResult.digest` 允许为 `None`），仅在 `pipeline_runs` 记录本次空跑统计并在 CLI 友好提示无新内容产出。
+* **验证计划**：
+  * 在 `tests/test_synthesis.py` 补充空库/无新条目再次运行 `xclaw digest` 的单测，断言不新增 `vault/digests/` 文件且 `documents` 表不新增空 digest 记录。
+* **修复结果**：零新笔记的轮次只写入流水线统计，CLI 提示无新笔记。回归覆盖空库、全部过滤和已评分积压场景，积压产出新笔记时仍发布日报。
+
+---
+
+### FIX-021: 提交并同步 Stage 3.3 改动，并补跑真实数据端到端 Digest 验收
+* **状态**：`FIXED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **影响位置**：Git 工作区、`data/xclaw.db`、`vault/notes/`、`vault/digests/`
+* **现象与复现**：
+  * Stage 3.3 新增 `digest.py`、`intake.py`、`synthesize.py`、`tests/test_synthesis.py` 及 9 个修改文件仍未提交推送。
+  * 本地主库 `data/xclaw.db` 的 35 条真实数据仍停留在 `Documents: 0`，尚未跑通完整端到端 `xclaw digest` 与后续 `xclaw chat` 检索问答验证（可结合 Stage 3.4 一起或在修复完 `FIX-018`~`FIX-020` 后执行）。
+* **根因分析**：
+  * 处于 Stage 3.3 完成待 Review 节点，尚未做阶段收口提交与主库端到端验收。
+* **拟定修复方案**：
+  1. 修复 `FIX-018` ~ `FIX-020` 后运行全量 `pytest` 与 `ruff check`，提交并推送 Stage 3.3 至 GitHub 与 Gitee。
+  2. （可选立刻或随 Stage 3.4/3.5 完成）在本地 35 条真实数据上跑通 `xclaw digest` 并用 `xclaw search` / `xclaw chat` 验收真实产出笔记。
+* **验证计划**：
+  * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
+* **修复结果**：58 项测试、Ruff 和差异检查均通过。真实验收与双端同步待核验。
 
 ---
 

@@ -67,20 +67,24 @@ servers:
 Omit `tools` to expose all tools advertised by that server. In this example the
 model sees `mcp_demo_echo`. See the [Stage 2 implementation guide](docs/learn.md#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层).
 
-## Preview the intelligence funnel
+## Generate an intelligence digest
 
-With `XCLAW_L1_API_KEY` configured, run the first two stages against a
-temporary copy of the database.
+Preview L0 and L1 on a temporary copy with `XCLAW_L1_API_KEY`. To generate notes
+and a digest, configure `XCLAW_L2_API_KEY` and run without `--dry-run`.
 
 ```bash
 uv run --extra llm xclaw digest --dry-run --limit 35
+uv run --extra llm xclaw digest --limit 35
 ```
 
 The preview shows cluster counts, L1 scores, selection decisions, and reported
 token usage. The limit applies to unscored items. Previously scored candidates
-remain eligible for L2 for `XCLAW_L2_CANDIDATE_WINDOW_DAYS` (default 30). Configure `XCLAW_EMBED_API_KEY` to enable semantic clustering.
-Without it, L0 creates one cluster per new item. The preview can incur Embedding
-and L1 token usage and leaves the source database and vault intact.
+remain eligible for L2 for `XCLAW_L2_CANDIDATE_WINDOW_DAYS` (default 30). Configure
+`XCLAW_EMBED_API_KEY` to enable semantic clustering. Without it, L0 creates one
+cluster per new item. The preview can incur Embedding and L1 token usage and
+leaves the source database and vault intact. A full run with new notes writes
+them and a digest to the vault and indexes them for default `xclaw search`.
+An empty run records its stats in SQLite.
 
 ## Project Docs
 

@@ -7,13 +7,13 @@ import re
 import sqlite3
 import struct
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from xclaw.models import DocumentRecord, RawItem, RawItemStatus, SourceConfig
+from xclaw.models import DocumentRecord, DocumentTier, RawItem, RawItemStatus, SourceConfig
 
 _RAW_EMBEDDINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_item_embeddings (
@@ -195,6 +195,18 @@ def _etag_cache(value: str | None) -> dict[str, dict[str, str]]:
     if value and value.startswith("{"):
         return json.loads(value)
     return {}
+
+
+def raw_item_from_row(row: Mapping[str, Any]) -> RawItem:
+    """Restore a raw item, including metadata stored in SQLite JSON columns."""
+    return RawItem.model_validate(
+        {
+            **row,
+            "authors": json.loads(row["authors_json"]),
+            "tags": json.loads(row["tags_json"]),
+            "extra": json.loads(row["extra_json"]),
+        }
+    )
 
 
 class Database:
@@ -657,12 +669,18 @@ class Database:
             ).fetchone() is not None
 
     def upsert_document_with_chunks(
-        self, doc: DocumentRecord, chunks: list[str]
+        self, doc: DocumentRecord, chunks: list[str], *, keep_existing: bool = False
     ) -> None:
         """Persist a DocumentRecord and replace its searchable FTS5 chunks."""
         now = _iso(datetime.now(UTC))
         tags_str = " ".join(doc.tags)
         with self.connect() as conn:
+            if keep_existing:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute(
+                    "SELECT 1 FROM documents WHERE doc_id = ?", (doc.doc_id,)
+                ).fetchone():
+                    return
             conn.execute(
                 """
                 INSERT INTO documents (
@@ -684,7 +702,7 @@ class Database:
                     doc.raw_item_id,
                     doc.cluster_id,
                     doc.title,
-                    doc.source_type.value,
+                    str(doc.source_type),
                     doc.source_url,
                     doc.summary,
                     doc.body_markdown,
@@ -716,18 +734,22 @@ class Database:
                 )
 
     def search_fts(
-        self, query: str, limit: int = 5, *, include_inbox: bool = False
+        self,
+        query: str,
+        limit: int = 5,
+        *,
+        include_inbox: bool = False,
+        doc_tier: DocumentTier | None = None,
+        distinct_documents: bool = False,
     ) -> list[dict[str, Any]]:
         """Run BM25 full-text search over notes and digests by default."""
         match = sanitize_fts_query(query)
         if not match:
             return []
-        with self.connect() as conn:
-            rows = conn.execute(
-                """
+        query_sql = """
                 SELECT
-                    c.doc_id,
-                    c.chunk_index,
+                    c.doc_id AS doc_id,
+                    c.chunk_index AS chunk_index,
                     c.title,
                     c.content,
                     d.source_url,
@@ -738,12 +760,81 @@ class Database:
                 JOIN documents d ON d.doc_id = c.doc_id
                 WHERE chunks_fts MATCH ?
                   AND (? OR d.doc_tier != 'inbox')
-                ORDER BY rank
-                LIMIT ?
-                """,
-                (match, include_inbox, limit),
+                  AND (? IS NULL OR d.doc_tier = ?)
+        """
+        if distinct_documents:
+            query_sql = f"""
+                WITH matches AS MATERIALIZED ({query_sql}),
+                ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY doc_id ORDER BY rank, chunk_index
+                    ) AS position
+                    FROM matches
+                )
+                SELECT doc_id, chunk_index, title, content, source_url, vault_path, rank
+                FROM ranked WHERE position = 1
+            """
+        with self.connect() as conn:
+            rows = conn.execute(
+                query_sql + " ORDER BY rank, doc_id, chunk_index LIMIT ?",
+                (match, include_inbox, doc_tier, doc_tier, limit),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def get_document_record(self, doc_id: str) -> DocumentRecord | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+        if row is None:
+            return None
+        return DocumentRecord.model_validate({**dict(row), "tags": json.loads(row["tags_json"])})
+
+    def get_cluster_representative(self, cluster_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT r.* FROM clusters c
+                JOIN raw_items r ON r.id = c.representative_item_id AND r.cluster_id = c.id
+                WHERE c.id = ?
+                """,
+                (cluster_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_cluster_sources(self, cluster_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT source_id, source_type, title, url FROM raw_items "
+                "WHERE cluster_id = ? ORDER BY id",
+                (cluster_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_synthesized(self, raw_item_id: int, cluster_id: int) -> None:
+        with self.connect() as conn:
+            updated = conn.execute(
+                """
+                UPDATE raw_items SET status = 'synthesized'
+                WHERE id = ? AND cluster_id = ? AND status IN ('new', 'synthesized')
+                """,
+                (raw_item_id, cluster_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError(f"Raw item {raw_item_id} is no longer eligible for synthesis")
+
+    def get_run_usage(self, run_id: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                       COALESCE(SUM(json_extract(meta_json, '$.cost_known') IS NOT 1), 0)
+                           AS unpriced_calls
+                FROM traces WHERE run_id = ? AND span_name LIKE 'llm.%'
+                """,
+                (run_id,),
+            ).fetchone()
+        return dict(row)
 
     def get_document(self, doc_id: str, *, include_inbox: bool = False) -> dict[str, Any] | None:
         with self.connect() as conn:

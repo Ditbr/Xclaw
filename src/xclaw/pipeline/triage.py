@@ -51,6 +51,8 @@ class TriageDecision(BaseModel):
 class TriageResult:
     selected_cluster_ids: list[int]
     items: list[dict[str, Any]]
+    filtered: int = 0
+    failed: int = 0
 
 
 async def run_triage(
@@ -128,6 +130,8 @@ async def run_triage(
         await asyncio.gather(*(evaluate(item) for item in pending))
         items = db.list_triage_representatives(cluster_ids)
 
+    pending_ids = {item["id"] for item in pending}
+    outcomes = [item["status"] for item in items if item["id"] in pending_ids]
     candidates = db.list_l2_candidates(
         min_score=settings.l1_min_score,
         cutoff=datetime.now(UTC) - timedelta(days=settings.l2_candidate_window_days),
@@ -136,4 +140,9 @@ async def run_triage(
     selected = [item["cluster_id"] for item in candidates]
     displayed = {item["cluster_id"] for item in items}
     items.extend(item for item in candidates if item["cluster_id"] not in displayed)
-    return TriageResult(selected, items)
+    return TriageResult(
+        selected,
+        items,
+        filtered=outcomes.count(RawItemStatus.FILTERED),
+        failed=outcomes.count(RawItemStatus.FAILED),
+    )

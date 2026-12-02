@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 TRACKING_QUERY_PREFIXES = ("utm_", "fbclid", "gclid", "spm", "ref_src")
 
@@ -89,13 +89,47 @@ class RawItem(BaseModel):
         return compute_url_hash(self.url)
 
 
+class SynthesizedNote(BaseModel):
+    """Structured output from the L2 model."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    title: Annotated[str, Field(min_length=1, max_length=200)]
+    summary: Annotated[str, Field(min_length=1, max_length=4000)]
+    key_takeaways: Annotated[
+        list[Annotated[str, StringConstraints(min_length=1)]], Field(min_length=1)
+    ]
+    technical_analysis: Annotated[str, Field(min_length=1, max_length=16000)]
+    comparison_with_existing: Annotated[str, Field(max_length=8000)]
+    related_doc_ids: list[Annotated[str, StringConstraints(min_length=1)]]
+    tags: list[Annotated[str, StringConstraints(min_length=1)]]
+
+
+class DigestStats(BaseModel):
+    """Funnel metrics recorded for a single digest run."""
+
+    fetched: int = Field(default=0, ge=0)
+    input_items: int = Field(default=0, ge=0)
+    clusters_created: int = Field(default=0, ge=0)
+    merged: int = Field(default=0, ge=0)
+    filtered: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    selected: int = Field(default=0, ge=0)
+    synthesized: int = Field(default=0, ge=0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    unpriced_calls: int = Field(default=0, ge=0)
+    semantic_dedup: bool = False
+
+
 class DocumentRecord(BaseModel):
     doc_id: str
     doc_tier: DocumentTier = DocumentTier.NOTE
     raw_item_id: int | None = None
     cluster_id: int | None = None
     title: str
-    source_type: SourceType
+    source_type: SourceType | Literal["digest"]
     source_url: str
     summary: str
     body_markdown: str
