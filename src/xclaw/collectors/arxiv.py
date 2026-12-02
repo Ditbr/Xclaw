@@ -2,41 +2,105 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+import time
 import xml.etree.ElementTree as ET
 
 import httpx
 
-from xclaw.collectors.base import BaseCollector, clean_text, parse_datetime
+from xclaw.collectors.base import (
+    USER_AGENT,
+    BaseCollector,
+    clean_text,
+    parse_datetime,
+    request_with_retry,
+)
 from xclaw.models import RawItem, SourceConfig, SourceType
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+ARXIV_REQUEST_INTERVAL = 3.0
+_QUERY_SYNTAX = re.compile(r'"(?:\\.|[^"\\])*"|[()]|(?<![\w:-])(?:ANDNOT|AND|OR)(?![\w:-])')
+_FIELD_PREFIX = re.compile(r"^[a-z]+:", re.IGNORECASE)
+
+
+def _all_term(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'all:"{escaped}"'
+
+
+def _legacy_query(query: str) -> str:
+    """Add all: to bare expressions while preserving explicit fields and grouping."""
+
+    def qualify(clause: str) -> str:
+        term = clause.strip()
+        if not term:
+            return clause
+        if _FIELD_PREFIX.match(term):
+            qualified = term
+        elif term.startswith('"') and term.endswith('"'):
+            qualified = f"all:{term}"
+        else:
+            qualified = _all_term(term)
+        start = len(clause) - len(clause.lstrip())
+        return clause[:start] + qualified + clause[len(clause.rstrip()):]
+
+    parts = []
+    cursor = 0
+    for match in _QUERY_SYNTAX.finditer(query):
+        if match[0].startswith('"'):
+            continue
+        parts.extend((qualify(query[cursor:match.start()]), match[0]))
+        cursor = match.end()
+    parts.append(qualify(query[cursor:]))
+    return "".join(parts)
 
 
 class ArxivCollector(BaseCollector):
     """Fetch recent papers from arXiv Atom API."""
 
+    def __init__(self) -> None:
+        self._request_lock = asyncio.Lock()
+        self._next_request_at = 0.0
+
     async def fetch(
         self, source: SourceConfig, client: httpx.AsyncClient
     ) -> list[RawItem]:
         categories: list[str] = list(source.params.get("categories", ["cs.AI"]))
-        query: str = str(source.params.get("query", "")).strip()
+        keywords = source.params.get("keywords", [])
+        if not isinstance(keywords, list) or not all(isinstance(term, str) for term in keywords):
+            raise ValueError("arXiv keywords must be a list of strings")
+        query = str(source.params.get("query") or "").strip()
         max_results: int = int(source.params.get("max_results", 15))
 
         cat_expr = " OR ".join(f"cat:{c}" for c in categories)
-        search_query = f"({cat_expr}) AND all:{query}" if query else cat_expr
+        keyword_expr = " OR ".join(_all_term(term.strip()) for term in keywords if term.strip())
+        query_expr = keyword_expr or _legacy_query(query)
+        if cat_expr and query_expr:
+            search_query = f"({cat_expr}) AND ({query_expr})"
+        else:
+            search_query = cat_expr or query_expr
 
-        response = await client.get(
-            ARXIV_API_URL,
-            params={
-                "search_query": search_query,
-                "start": 0,
-                "max_results": max_results,
-                "sortBy": "submittedDate",
-                "sortOrder": "descending",
-            },
-        )
-        response.raise_for_status()
+        async def request() -> httpx.Response:
+            delay = self._next_request_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._next_request_at = time.monotonic() + ARXIV_REQUEST_INTERVAL
+            return await client.get(
+                ARXIV_API_URL,
+                headers={"User-Agent": USER_AGENT},
+                params={
+                    "search_query": search_query,
+                    "start": 0,
+                    "max_results": max_results,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "descending",
+                },
+            )
+
+        async with self._request_lock:
+            response = await request_with_retry(request)
         return self._parse_atom(source.id, response.text)
 
     @staticmethod
@@ -48,6 +112,8 @@ class ArxivCollector(BaseCollector):
             raw_id = (entry.findtext("atom:id", default="", namespaces=ATOM_NS) or "").strip()
             title = clean_text(entry.findtext("atom:title", default="", namespaces=ATOM_NS))
             summary = clean_text(entry.findtext("atom:summary", default="", namespaces=ATOM_NS))
+            if raw_id.startswith(("http://arxiv.org/api/errors", "https://arxiv.org/api/errors")):
+                raise ValueError(f"arXiv API error: {summary}")
             if not raw_id or not title:
                 continue
 

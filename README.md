@@ -24,6 +24,12 @@ uv run xclaw collect
 uv run xclaw status
 ```
 
+## Project Docs
+
+* **Roadmap & Architecture**: [docs/plan.md](docs/plan.md)
+* **Issue & Fix Tracker**: [docs/fix.md](docs/fix.md)
+* **Deep-Dive Learning Guide**: [docs/learn.md](docs/learn.md)
+
 ## Development
 
 ```bash
