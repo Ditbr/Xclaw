@@ -48,12 +48,6 @@ class RawItemStatus(StrEnum):
     FAILED = "failed"
 
 
-class DocumentTier(StrEnum):
-    INBOX = "inbox"
-    NOTE = "note"
-    DIGEST = "digest"
-
-
 class SourceConfig(BaseModel):
     id: str
     name: str
@@ -91,7 +85,6 @@ class RawItem(BaseModel):
 
 class DocumentRecord(BaseModel):
     doc_id: str
-    doc_tier: DocumentTier = DocumentTier.NOTE
     raw_item_id: int | None = None
     cluster_id: int | None = None
     title: str
@@ -113,4 +106,3 @@ class CollectionStats(BaseModel):
     skipped_duplicate: int = 0
     vault_written: int = 0
     error: str | None = None
-    repo_errors: dict[str, str] = Field(default_factory=dict)

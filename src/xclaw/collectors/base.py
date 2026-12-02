@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import html
-import random
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -17,33 +14,6 @@ from xclaw.models import RawItem, SourceConfig
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
-USER_AGENT = "xclaw/0.1.0 (+https://github.com/Ditbr/Xclaw)"
-
-
-async def request_with_retry(
-    request: Callable[[], Awaitable[httpx.Response]],
-) -> httpx.Response:
-    """Retry transient transport errors and HTTP 429/503, honoring Retry-After."""
-    for attempt in range(3):
-        try:
-            response = await request()
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
-            if attempt == 2:
-                raise
-            retry_after = ""
-        else:
-            if response.status_code not in {429, 503} or attempt == 2:
-                response.raise_for_status()
-                return response
-            retry_after = response.headers.get("Retry-After", "").strip()
-
-        delay = 2**attempt + random.uniform(0, 0.5)
-        if retry_after.isascii() and retry_after.isdecimal():
-            delay = max(delay, int(retry_after))
-        elif retry_at := parse_datetime(retry_after):
-            delay = max(delay, (retry_at - datetime.now(UTC)).total_seconds())
-        await asyncio.sleep(delay)
-    raise AssertionError("Unreachable retry state")
 
 
 def clean_text(raw: str | None) -> str:

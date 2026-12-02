@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from xclaw.collectors import arxiv
 from xclaw.collectors.arxiv import ArxivCollector
 from xclaw.collectors.github import GitHubReleasesCollector
 from xclaw.collectors.registry import CollectorRegistry, run_collection
@@ -86,8 +84,7 @@ def _mock_transport() -> httpx.MockTransport:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_collection_and_idempotent_rerun(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(arxiv, "ARXIV_REQUEST_INTERVAL", 0)
+async def test_concurrent_collection_and_idempotent_rerun(tmp_path: Path) -> None:
     db = Database(tmp_path / "xclaw.db")
     db.init_schema()
     vault = MarkdownVault(tmp_path / "vault")
@@ -130,8 +127,6 @@ async def test_concurrent_collection_and_idempotent_rerun(tmp_path: Path, monkey
         assert sum(s.fetched for s in first_run) == 3
         assert sum(s.inserted for s in first_run) == 3
         assert sum(s.vault_written for s in first_run) == 3
-        assert db.get_stats()["documents_count"] == 0
-        assert len(list(vault.vault_dir.rglob("*.md"))) == 3
 
         # Second run must skip all duplicates cleanly
         second_run = await run_collection(
@@ -143,166 +138,8 @@ async def test_concurrent_collection_and_idempotent_rerun(tmp_path: Path, monkey
         )
         assert sum(s.inserted for s in second_run) == 0
         assert sum(s.skipped_duplicate for s in second_run) == 3
-        assert sum(s.vault_written for s in second_run) == 0
 
-        indexed = await run_collection(
-            sources, db, vault, registry, client=client, index_inbox=True
-        )
-        assert sum(s.inserted for s in indexed) == 0
-        assert len(list(vault.vault_dir.rglob("*.md"))) == 3
-
-    for query in ("checkpointing", "streamable", "token bills"):
-        assert db.search_fts(query) == []
-        assert len(db.search_fts(query, include_inbox=True)) == 1
-
-
-@pytest.mark.parametrize("transient", [503, "network"])
-async def test_arxiv_keywords_retry_after_and_minimum_spacing(monkeypatch, transient) -> None:
-    elapsed = 0.0
-    attempts = []
-
-    async def sleep(delay: float) -> None:
-        nonlocal elapsed
-        elapsed += delay
-
-    monkeypatch.setattr(arxiv, "time", SimpleNamespace(monotonic=lambda: elapsed))
-    monkeypatch.setattr(arxiv.asyncio, "sleep", sleep)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["User-Agent"].startswith("xclaw/")
-        assert request.url.params["search_query"] == (
-            '(cat:cs.AI OR cat:cs.CL) AND (all:"agent" OR all:"tool-use" OR all:"RAG memory")'
-        )
-        attempts.append(elapsed)
-        if len(attempts) == 1:
-            return httpx.Response(429, headers={"Retry-After": "4"})
-        if len(attempts) == 2:
-            if transient == "network":
-                raise httpx.ReadError("connection reset", request=request)
-            return httpx.Response(503)
-        return httpx.Response(200, text=ARXIV_FIXTURE)
-
-    source = SourceConfig(
-        id="arxiv-keywords",
-        name="arXiv",
-        type=SourceType.ARXIV,
-        params={
-            "categories": ["cs.AI", "cs.CL"],
-            "keywords": ["agent", "tool-use", "RAG memory"],
-        },
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        items = await ArxivCollector().fetch(source, client)
-    assert len(items) == 1
-    assert attempts == [0.0, 4.0, 7.0]
-
-
-async def test_arxiv_preserves_legacy_fields_and_qualifies_bare_terms() -> None:
-    source = SourceConfig(
-        id="arxiv-legacy",
-        name="arXiv",
-        type=SourceType.ARXIV,
-        params={"categories": [], "query": '(agent OR ti:"tools AND memory") ANDNOT tool-use'},
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["search_query"] == (
-            '(all:"agent" OR ti:"tools AND memory") ANDNOT all:"tool-use"'
-        )
-        return httpx.Response(200, text=ARXIV_FIXTURE)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert len(await ArxivCollector().fetch(source, client)) == 1
-
-
-async def test_github_keeps_successes_and_reuses_etags_by_repo(tmp_path: Path) -> None:
-    db = Database(tmp_path / "xclaw.db")
-    db.init_schema()
-    vault = MarkdownVault(tmp_path / "vault")
-    source = SourceConfig(
-        id="gh",
-        name="GitHub",
-        type=SourceType.GITHUB_RELEASES,
-        params={"repos": ["test/denied", "test/cached", "test/updated"]},
-    )
-    current_run = 1
-    requests = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        repo = request.url.path.split("/")[3]
-        tag = request.headers.get("If-None-Match")
-        requests.append((current_run, repo, tag))
-        if repo == "denied":
-            return httpx.Response(403)
-        if repo == "cached":
-            if tag:
-                return httpx.Response(304, text="not JSON")
-            return httpx.Response(200, json=[], headers={"ETag": '"cached"'})
-        payload = GITHUB_FIXTURE if current_run == 2 else []
-        return httpx.Response(200, json=payload, headers={"ETag": f'"updated-{current_run}"'})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        for current_run in (1, 2):
-            registry = CollectorRegistry()
-            registry.register(SourceType.GITHUB_RELEASES, GitHubReleasesCollector())
-            [stats] = await run_collection([source], db, vault, registry, client=client)
-            assert stats.error is None
-            assert "403" in stats.repo_errors["test/denied"]
-            assert stats.fetched == stats.inserted == current_run - 1
-
-    assert set(requests) == {
-        (1, "denied", None),
-        (1, "cached", None),
-        (1, "updated", None),
-        (2, "denied", None),
-        (2, "cached", '"cached"'),
-        (2, "updated", '"updated-1"'),
-    }
-    assert len(db.list_recent_items()) == 1
-    assert len(list(vault.vault_dir.rglob("*.md"))) == 1
-    with db.connect() as conn:
-        runs = conn.execute("SELECT status, finished_at FROM pipeline_runs").fetchall()
-    assert all(row["status"] == "completed_with_errors" and row["finished_at"] for row in runs)
-
-
-async def test_github_retries_ingestion_before_caching_etag(tmp_path: Path, monkeypatch) -> None:
-    db = Database(tmp_path / "xclaw.db")
-    db.init_schema()
-    vault = MarkdownVault(tmp_path / "vault")
-    registry = CollectorRegistry()
-    registry.register(SourceType.GITHUB_RELEASES, GitHubReleasesCollector())
-    source = SourceConfig(
-        id="gh",
-        name="GitHub",
-        type=SourceType.GITHUB_RELEASES,
-        params={"repos": ["test/retry"]},
-    )
-    sent_etags = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        tag = request.headers.get("If-None-Match")
-        sent_etags.append(tag)
-        if tag:
-            return httpx.Response(304)
-        return httpx.Response(200, json=GITHUB_FIXTURE, headers={"ETag": '"retry"'})
-
-    def fail_vault_write(*args, **kwargs):
-        raise OSError("vault unavailable")
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with monkeypatch.context() as blocked:
-            blocked.setattr(vault, "write_inbox_note", fail_vault_write)
-            [failed] = await run_collection([source], db, vault, registry, client=client)
-        assert failed.inserted == 1
-        assert failed.error == "OSError: vault unavailable"
-
-        [recovered] = await run_collection([source], db, vault, registry, client=client)
-        assert recovered.error is None
-        assert recovered.skipped_duplicate == recovered.vault_written == 1
-
-        [cached] = await run_collection([source], db, vault, registry, client=client)
-        assert cached.error is None
-        assert cached.fetched == 0
-
-    assert sent_etags == [None, None, '"retry"']
-    assert len(list(vault.vault_dir.rglob("*.md"))) == 1
+    # Verify FTS5 indexed all 3 sources
+    assert len(db.search_fts("checkpointing")) == 1
+    assert len(db.search_fts("streamable")) == 1
+    assert len(db.search_fts("token bills")) == 1

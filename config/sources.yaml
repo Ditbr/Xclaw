@@ -8,7 +8,7 @@ sources:
     enabled: true
     params:
       categories: ["cs.AI", "cs.CL", "cs.SE"]
-      keywords: ["agent", "agentic", "RAG", "memory", "tool-use"]
+      query: "(agent OR agentic OR RAG OR memory OR tool-use)"
       max_results: 15
 
   - id: github-agent-ecosystems

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import yaml
 
-from xclaw.models import DocumentRecord, DocumentTier, RawItem
+from xclaw.models import DocumentRecord, RawItem
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9\u4e00-\u9fff]+")
 
@@ -67,27 +66,21 @@ class MarkdownVault:
     def __init__(self, vault_dir: Path) -> None:
         self.vault_dir = vault_dir
 
-    @staticmethod
-    def inbox_doc_id(item: RawItem) -> str:
-        return f"doc-{item.url_hash[:12]}"
-
-    def inbox_path(self, item: RawItem) -> Path:
-        date_ref = item.published_at or item.fetched_at
-        date_folder = date_ref.astimezone(UTC).strftime("%Y-%m-%d")
-        filename = f"{self.inbox_doc_id(item)}-{slugify(item.title)}.md"
-        return self.vault_dir / "inbox" / date_folder / filename
-
     def write_inbox_note(
         self, item: RawItem, raw_item_id: int | None = None
     ) -> tuple[DocumentRecord, list[str]]:
         """Write a RawItem to vault/inbox/YYYY-MM-DD/ and return its DocumentRecord and chunks."""
-        doc_id = self.inbox_doc_id(item)
-        file_path = self.inbox_path(item)
-        file_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_id = f"doc-{item.url_hash[:12]}"
+        date_ref = item.published_at or item.fetched_at or datetime.now(UTC)
+        date_folder = date_ref.astimezone(UTC).strftime("%Y-%m-%d")
+
+        target_dir = self.vault_dir / "inbox" / date_folder
+        target_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{doc_id}-{slugify(item.title)}.md"
+        file_path = target_dir / filename
 
         frontmatter = {
             "doc_id": doc_id,
-            "doc_tier": DocumentTier.INBOX.value,
             "source_id": item.source_id,
             "source_type": item.source_type.value,
             "external_id": item.external_id,
@@ -124,18 +117,11 @@ class MarkdownVault:
             sections.append(body_text)
 
         markdown = "\n".join(sections).strip() + "\n"
-        with NamedTemporaryFile(dir=file_path.parent, delete=False) as temp:
-            temp_path = Path(temp.name)
-        try:
-            temp_path.write_text(markdown, encoding="utf-8")
-            temp_path.replace(file_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
+        file_path.write_text(markdown, encoding="utf-8")
 
         rel_path = str(file_path.relative_to(self.vault_dir))
         doc = DocumentRecord(
             doc_id=doc_id,
-            doc_tier=DocumentTier.INBOX,
             raw_item_id=raw_item_id,
             title=item.title,
             source_type=item.source_type,

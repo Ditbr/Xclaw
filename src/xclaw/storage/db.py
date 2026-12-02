@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
-import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -67,7 +65,6 @@ CREATE INDEX IF NOT EXISTS idx_raw_items_source_published
 
 CREATE TABLE IF NOT EXISTS documents (
     doc_id TEXT PRIMARY KEY,
-    doc_tier TEXT NOT NULL DEFAULT 'note' CHECK(doc_tier IN ('inbox', 'note', 'digest')),
     raw_item_id INTEGER REFERENCES raw_items(id) ON DELETE SET NULL,
     cluster_id INTEGER REFERENCES clusters(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
@@ -92,6 +89,32 @@ CREATE TABLE IF NOT EXISTS chunks (
     created_at TEXT NOT NULL,
     UNIQUE(doc_id, chunk_index)
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    content,
+    title,
+    tags,
+    content='chunks',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, content, title, tags)
+    VALUES (new.id, new.content, new.title, new.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, content, title, tags)
+    VALUES ('delete', old.id, old.content, old.title, old.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, content, title, tags)
+    VALUES ('delete', old.id, old.content, old.title, old.tags);
+    INSERT INTO chunks_fts(rowid, content, title, tags)
+    VALUES (new.id, new.content, new.title, new.tags);
+END;
 
 CREATE TABLE IF NOT EXISTS feedback_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,28 +160,6 @@ CREATE TABLE IF NOT EXISTS traces (
 );
 """
 
-_HAN_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
-_QUERY_TERM = re.compile(r"[^\W_]+")
-_INSERT_FTS_CHUNK = """
-    INSERT INTO chunks_fts(rowid, content, title, tags)
-    SELECT {row}.id, fts_text({row}.content), fts_text({row}.title), fts_text({row}.tags)
-"""
-_DELETE_FTS_CHUNK = "DELETE FROM chunks_fts WHERE rowid = old.id"
-
-
-def _fts_text(value: str) -> str:
-    return _HAN_CHAR.sub(r" \g<0> ", unicodedata.normalize("NFC", value))
-
-
-def sanitize_fts_query(raw_query: str) -> str:
-    """Interpret user input as literal phrases combined with implicit AND."""
-    phrases = []
-    for word in raw_query.split():
-        tokens = _QUERY_TERM.findall(_fts_text(word))
-        if tokens:
-            phrases.append('"' + " ".join(tokens) + '"')
-    return " ".join(phrases)
-
 
 def _iso(dt: datetime | None) -> str | None:
     if dt is None:
@@ -166,13 +167,6 @@ def _iso(dt: datetime | None) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC).isoformat()
-
-
-def _etag_cache(value: str | None) -> dict[str, dict[str, str]]:
-    # The earlier schema also allowed a single unscoped ETag.
-    if value and value.startswith("{"):
-        return json.loads(value)
-    return {}
 
 
 class Database:
@@ -186,7 +180,6 @@ class Database:
     def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.create_function("fts_text", 1, _fts_text, deterministic=True)
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
         try:
@@ -202,47 +195,6 @@ class Database:
         """Create tables, indexes, and FTS5 triggers idempotently."""
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            conn.execute("BEGIN IMMEDIATE")
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
-            if "doc_tier" not in columns:
-                conn.execute(
-                    "ALTER TABLE documents ADD COLUMN doc_tier TEXT NOT NULL DEFAULT 'note' "
-                    "CHECK(doc_tier IN ('inbox', 'note', 'digest'))"
-                )
-                conn.execute(
-                    """
-                    UPDATE documents SET doc_tier = CASE
-                        WHEN replace(vault_path, char(92), '/') GLOB 'inbox/*' THEN 'inbox'
-                        WHEN replace(vault_path, char(92), '/') GLOB 'digests/*' THEN 'digest'
-                        ELSE 'note'
-                    END
-                    """
-                )
-            fts = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'"
-            ).fetchone()
-            if not fts or "content='chunks'" in fts["sql"]:
-                self._rebuild_fts(conn)
-
-    @staticmethod
-    def _rebuild_fts(conn: sqlite3.Connection) -> None:
-        """Index tokenized text separately while preserving original chunks."""
-        for trigger in ("chunks_ai", "chunks_ad", "chunks_au"):
-            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
-        conn.execute("DROP TABLE IF EXISTS chunks_fts")
-        conn.execute(
-            "CREATE VIRTUAL TABLE chunks_fts USING fts5(content, title, tags, tokenize='unicode61')"
-        )
-        insert_new = _INSERT_FTS_CHUNK.format(row="new")
-        conn.execute(f"CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN {insert_new}; END")
-        conn.execute(
-            f"CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN {_DELETE_FTS_CHUNK}; END"
-        )
-        conn.execute(
-            "CREATE TRIGGER chunks_au AFTER UPDATE ON chunks "
-            f"BEGIN {_DELETE_FTS_CHUNK}; {insert_new}; END"
-        )
-        conn.execute(_INSERT_FTS_CHUNK.format(row="chunks") + " FROM chunks")
 
     def upsert_source(self, source: SourceConfig) -> None:
         now = _iso(datetime.now(UTC))
@@ -268,35 +220,9 @@ class Database:
                 ),
             )
 
-    def get_source_etags(self, source_id: str, cache_key: str) -> dict[str, str]:
-        with self.connect() as conn:
-            row = conn.execute("SELECT etag FROM sources WHERE id = ?", (source_id,)).fetchone()
-            return _etag_cache(row["etag"]).get(cache_key, {}) if row else {}
-
-    def mark_source_fetched(
-        self,
-        source_id: str,
-        etag: str | None = None,
-        *,
-        cache_key: str | None = None,
-        repo_etags: dict[str, str | None] | None = None,
-    ) -> None:
+    def mark_source_fetched(self, source_id: str, etag: str | None = None) -> None:
         now = _iso(datetime.now(UTC))
         with self.connect() as conn:
-            if cache_key is not None and repo_etags:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT etag FROM sources WHERE id = ?", (source_id,)
-                ).fetchone()
-                if row:
-                    cache = _etag_cache(row["etag"])
-                    scoped = cache.setdefault(cache_key, {})
-                    for repo, new_tag in repo_etags.items():
-                        if new_tag:
-                            scoped[repo] = new_tag
-                        else:
-                            scoped.pop(repo, None)
-                    etag = json.dumps(cache)
             conn.execute(
                 """
                 UPDATE sources
@@ -349,27 +275,6 @@ class Database:
             ).fetchone()
             return (int(existing["id"]) if existing else None), False
 
-    def get_inbox_metadata(self, raw_item_id: int) -> dict[str, Any]:
-        """Return the persisted fields used to locate a duplicate item's Markdown file."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT title, published_at, fetched_at FROM raw_items WHERE id = ?",
-                (raw_item_id,),
-            ).fetchone()
-        return {
-            "title": row["title"],
-            "published_at": datetime.fromisoformat(row["published_at"])
-            if row["published_at"]
-            else None,
-            "fetched_at": datetime.fromisoformat(row["fetched_at"]),
-        }
-
-    def has_document(self, doc_id: str) -> bool:
-        with self.connect() as conn:
-            return conn.execute(
-                "SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)
-            ).fetchone() is not None
-
     def upsert_document_with_chunks(
         self, doc: DocumentRecord, chunks: list[str]
     ) -> None:
@@ -381,17 +286,15 @@ class Database:
                 """
                 INSERT INTO documents (
                     doc_id, raw_item_id, cluster_id, title, source_type, source_url,
-                    summary, body_markdown, tags_json, vault_path, published_at, created_at,
-                    doc_tier
+                    summary, body_markdown, tags_json, vault_path, published_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(doc_id) DO UPDATE SET
                     title = excluded.title,
                     summary = excluded.summary,
                     body_markdown = excluded.body_markdown,
                     tags_json = excluded.tags_json,
-                    vault_path = excluded.vault_path,
-                    doc_tier = excluded.doc_tier
+                    vault_path = excluded.vault_path
                 """,
                 (
                     doc.doc_id,
@@ -406,7 +309,6 @@ class Database:
                     doc.vault_path,
                     _iso(doc.published_at),
                     _iso(doc.created_at),
-                    doc.doc_tier.value,
                 ),
             )
             conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc.doc_id,))
@@ -429,13 +331,8 @@ class Database:
                     ),
                 )
 
-    def search_fts(
-        self, query: str, limit: int = 5, *, include_inbox: bool = False
-    ) -> list[dict[str, Any]]:
-        """Run BM25 full-text search over notes and digests by default."""
-        match = sanitize_fts_query(query)
-        if not match:
-            return []
+    def search_fts(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Run BM25 full-text search over indexed document chunks."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -451,11 +348,10 @@ class Database:
                 JOIN chunks c ON c.id = chunks_fts.rowid
                 JOIN documents d ON d.doc_id = c.doc_id
                 WHERE chunks_fts MATCH ?
-                  AND (? OR d.doc_tier != 'inbox')
                 ORDER BY rank
                 LIMIT ?
                 """,
-                (match, include_inbox, limit),
+                (query, limit),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -486,7 +382,7 @@ class Database:
                     pipeline_type,
                     status,
                     now,
-                    now if status in {"completed", "completed_with_errors", "failed"} else None,
+                    now if status in {"completed", "failed"} else None,
                     json.dumps(stats or {}, ensure_ascii=False),
                     error,
                 ),

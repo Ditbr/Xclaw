@@ -3,24 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import logging
-from dataclasses import dataclass
 
 import httpx
 
-from xclaw.collectors.base import USER_AGENT, BaseCollector, clean_text, parse_datetime
+from xclaw.collectors.base import BaseCollector, clean_text, parse_datetime
 from xclaw.models import RawItem, SourceConfig, SourceType
 
 GITHUB_API_BASE = "https://api.github.com"
-logger = logging.getLogger(__name__)
-
-
-@dataclass
-class ReleaseBatch:
-    items: list[RawItem]
-    etags: dict[str, str | None]
-    repo_errors: dict[str, str]
 
 
 class GitHubReleasesCollector(BaseCollector):
@@ -32,50 +21,25 @@ class GitHubReleasesCollector(BaseCollector):
     async def fetch(
         self, source: SourceConfig, client: httpx.AsyncClient
     ) -> list[RawItem]:
-        batch = await self.fetch_releases(source, client, etags={})
-        if batch.repo_errors and not batch.etags:
-            raise RuntimeError(f"All GitHub repositories failed: {batch.repo_errors}")
-        for repo, error in batch.repo_errors.items():
-            logger.warning("GitHub releases fetch failed for %s/%s: %s", source.id, repo, error)
-        return batch.items
-
-    def cache_key(self, source: SourceConfig, mode: str) -> str:
-        auth = hashlib.sha256(self.token.encode()).hexdigest() if self.token else "anonymous"
-        return f"{self._page_size(source)}:{auth}:{mode}"
-
-    @staticmethod
-    def _page_size(source: SourceConfig) -> int:
-        return int(source.params.get("max_per_repo", 5))
-
-    async def fetch_releases(
-        self, source: SourceConfig, client: httpx.AsyncClient, *, etags: dict[str, str]
-    ) -> ReleaseBatch:
-        repos: list[str] = list(dict.fromkeys(source.params.get("repos", [])))
-        max_per_repo = self._page_size(source)
+        repos: list[str] = list(source.params.get("repos", []))
+        max_per_repo: int = int(source.params.get("max_per_repo", 5))
 
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": USER_AGENT,
+            "User-Agent": "xclaw/0.1.0",
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
         tasks = [
-            self._fetch_repo(source.id, repo, max_per_repo, headers, client, etags.get(repo))
+            self._fetch_repo(source.id, repo, max_per_repo, headers, client)
             for repo in repos
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        batch = ReleaseBatch(items=[], etags={}, repo_errors={})
-        for repo, result in zip(repos, results, strict=True):
-            if isinstance(result, Exception):
-                batch.repo_errors[repo] = f"{type(result).__name__}: {result}"
-            elif isinstance(result, BaseException):
-                raise result
-            else:
-                items, etag = result
-                batch.items.extend(items)
-                batch.etags[repo] = etag
-        return batch
+        results = await asyncio.gather(*tasks)
+        items: list[RawItem] = []
+        for batch in results:
+            items.extend(batch)
+        return items
 
     @staticmethod
     async def _fetch_repo(
@@ -84,18 +48,13 @@ class GitHubReleasesCollector(BaseCollector):
         max_per_repo: int,
         headers: dict[str, str],
         client: httpx.AsyncClient,
-        etag: str | None,
-    ) -> tuple[list[RawItem], str | None]:
+    ) -> list[RawItem]:
         url = f"{GITHUB_API_BASE}/repos/{repo}/releases"
-        if etag:
-            headers = {**headers, "If-None-Match": etag}
         response = await client.get(url, params={"per_page": max_per_repo}, headers=headers)
-        if response.status_code == 304 and etag:
-            return [], response.headers.get("ETag", etag)
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, list):
-            raise ValueError("Expected a list of GitHub releases")
+            return []
 
         items: list[RawItem] = []
         for rel in payload:
@@ -127,4 +86,4 @@ class GitHubReleasesCollector(BaseCollector):
                     extra={"repo": repo, "tag_name": tag_name},
                 )
             )
-        return items, response.headers.get("ETag")
+        return items

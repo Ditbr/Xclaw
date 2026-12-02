@@ -8,7 +8,6 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
-from rich.markup import escape
 from rich.table import Table
 
 from xclaw.collectors.registry import create_default_registry, run_collection
@@ -66,18 +65,12 @@ def collect(
         bool,
         typer.Option("--no-vault", help="Skip writing Markdown notes to vault/inbox."),
     ] = False,
-    index_inbox: Annotated[
-        bool,
-        typer.Option("--index-inbox", help="Index raw inbox items for debugging."),
-    ] = False,
     sources_path: Annotated[
         Path | None,
         typer.Option("--sources", help="Path to sources.yaml configuration file."),
     ] = None,
 ) -> None:
     """Fetch new items concurrently from all enabled intelligence sources."""
-    if no_vault and index_inbox:
-        raise typer.BadParameter("--index-inbox requires vault writes", param_hint="--index-inbox")
     settings, db, vault = _load_runtime(sources_path)
     sources = load_sources(settings.sources_config)
 
@@ -98,7 +91,6 @@ def collect(
                 timeout_seconds=settings.http_timeout_seconds,
                 max_concurrency=settings.max_concurrent_collectors,
                 write_vault=not no_vault,
-                index_inbox=index_inbox,
             )
         )
 
@@ -112,15 +104,7 @@ def collect(
     table.add_column("Status")
 
     for st in stats_list:
-        if st.error:
-            status_str = f"[red]{escape(st.error)}[/red]"
-        elif st.repo_errors:
-            status_str = "[yellow]Partial success[/yellow]"
-        else:
-            status_str = "[green]OK[/green]"
-        if st.repo_errors:
-            details = "\n".join(f"{repo}: {error}" for repo, error in st.repo_errors.items())
-            status_str += f"\n{escape(details)}"
+        status_str = f"[red]{st.error}[/red]" if st.error else "[green]OK[/green]"
         table.add_row(
             st.source_id,
             st.source_name,
@@ -191,27 +175,21 @@ def recent(
 def search(
     query: Annotated[str, typer.Argument(help="Full-text search query (SQLite FTS5 BM25).")],
     limit: Annotated[int, typer.Option("--limit", "-n", help="Max results to return.")] = 5,
-    include_inbox: Annotated[
-        bool,
-        typer.Option("--include-inbox", help="Include explicitly indexed raw inbox items."),
-    ] = False,
 ) -> None:
     """Search indexed knowledge-base chunks using SQLite FTS5 BM25."""
     _, db, _ = _load_runtime()
-    results = db.search_fts(query=query, limit=limit, include_inbox=include_inbox)
+    results = db.search_fts(query=query, limit=limit)
     if not results:
-        console.print(f"[yellow]No matches found for:[/yellow] {escape(query)}")
+        console.print(f"[yellow]No matches found for:[/yellow] {query}")
         return
 
     for idx, hit in enumerate(results, start=1):
         snippet = hit["content"].replace("\n", " ")[:220]
-        title = escape(hit["title"])
-        doc_id = escape(hit["doc_id"])
-        header = f"\n[bold cyan]{idx}. {title}[/bold cyan] ([dim]{doc_id}[/dim])"
+        header = f"\n[bold cyan]{idx}. {hit['title']}[/bold cyan] ([dim]{hit['doc_id']}[/dim])"
         console.print(header)
-        console.print(f"   Vault : {hit['vault_path']}", markup=False)
-        console.print(f"   URL   : {hit['source_url']}", markup=False)
-        console.print(f"   Match : {snippet}...", markup=False)
+        console.print(f"   Vault : {hit['vault_path']}")
+        console.print(f"   URL   : {hit['source_url']}")
+        console.print(f"   Match : {snippet}...")
 
 
 if __name__ == "__main__":
