@@ -98,7 +98,7 @@ flowchart TD
   - 统一封装 OpenAI 兼容异步客户端（支持 DeepSeek / DashScope Qwen / SiliconFlow）
   - 实现 `ModelRouter`（`tier="fast"` L1 与 `tier="strong"` L2 动态切换）
   - 实现自动指数退避重试、Structured Output（Pydantic JSON 校验）、Token/费用自动记账写入 `traces` 表
-  - 2026-12-02 启动。通过本地模拟服务验证双模型路由、429 重试、结构化校验与 SQLite 记账。真实模型服务联调待进行。
+  - 2026-12-02 启动。通过本地模拟服务验证双模型路由、429 重试、流式输出、结构化校验与 SQLite 记账。DeepSeek L2 真实调用验证了推理字段及 Token 记账。
 - [ ] **手写异步 Agent Runtime**（`src/xclaw/agent/`）：
   - `AgentLoop`：支持流式输出、多轮 Tool Call、工具报错回传自愈、最大步数与 Token 预算熔断、死循环检测
   - `ContextManager`：超长 Tool Output 自动折叠摘要 + 原始文本落盘按需回查（Context Engineering 核心）

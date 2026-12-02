@@ -130,7 +130,7 @@
   2. 当收到 403 且非可重试错误时，在错误日志/统计中保留简短响应体摘要（截断）与排查提示，避免只看到裸状态码。
 * **验证计划**：
   * 联网实测 `uv run xclaw collect --source arxiv-ai-agents`（隔离目录）确认能稳定返回论文条目，或明确记录网络环境限制与规避方案。
-* **修复结果**：沿用包含项目地址的 User-Agent，显式请求 Atom/XML。无代理与系统代理均复现 HTTP 403，默认 Accept 和 Atom Accept 均收到简短的 HTML Forbidden。具体拒绝原因未由响应披露。现在 CLI 会展示去标签、最多 160 字符的响应摘要和排查提示，且 403 不重试。模拟与隔离目录联网复测均验证了诊断。若在有权限访问 arXiv 的网络仍复现，向 arXiv 支持提供响应与请求时间。见 [arXiv API 手册](https://info.arxiv.org/help/api/user-manual.html)。
+* **修复结果**：沿用包含项目地址的 User-Agent，显式请求 Atom/XML。无代理与系统代理均复现 HTTP 403，默认 Accept 和 Atom Accept 均收到简短的 HTML Forbidden。官方手册的 `all:electron` 示例通过 HTTPS 访问时同样返回 403，`arxiv.org/api/query` 则重定向回 `export.arxiv.org`。具体拒绝原因未由响应披露。CLI 现在会展示去标签、最多 160 字符的响应摘要和排查提示，且 403 不重试。模拟与隔离目录联网复测均验证了诊断。可在可访问 arXiv 的网络复测，持续复现时向 arXiv 支持提供响应与请求时间。见 [arXiv API 手册](https://info.arxiv.org/help/api/user-manual.html)。
 
 ---
 
@@ -150,7 +150,7 @@
   2. 配置本地 `.env`（不提交），跑通一次真实采集（GitHub + RSS + arXiv）与一次真实 `ModelRouter` 冒烟验证，记录实际延迟与 Token 账单。
 * **验证计划**：
   * `git status` 工作区干净、`git log` 提交颗粒清晰；本地 `xclaw status` 出现真实入库条目，真实模型调用在 `traces` 表留下完整记录。
-* **修复结果**：按 Stage 1、项目文档、Stage 2 拆分提交。本地已配置被 Git 忽略的 `.env`，两路真实 RSS 各入库 10 条，共 20 条。GitHub 匿名额度耗尽，arXiv 返回 HTTP 403。真实模型 API 密钥尚未配置，待完成模型调用、用量与延迟联调。
+* **修复结果**：按 Stage 1、项目文档、Stage 2 拆分为 `34dd024`、`9861754`、`d81a11f`，均已推送至 GitHub 和 Gitee。本地 SQLite 共入库 35 条真实数据，两路 RSS 各 10 条，GitHub Releases 在匿名额度重置后成功入库 15 条。使用仅本地启用的 DeepSeek L2 配置完成真实模型调用，供应商返回 `deepseek-flash` 和 `reasoning_content`。Trace `fix007-deepseek-53fe5ad9` 记录输入 43 Token、输出 12 Token、耗时 507.5 ms。费率未配置，费用标记为未知。arXiv 仍返回 HTTP 403，三源全通待验证。
 
 ---
 
