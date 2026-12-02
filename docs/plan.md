@@ -147,7 +147,7 @@ flowchart TD
     - 完成后将对应 `raw_items` 置 `status='synthesized'`
 * **验收测试**：已有历史笔记 A 时喂入同主题新条目 B，验证 L2 请求包含笔记 A 上下文、生成的 Markdown 含双向链接 `[[doc-A]]`，写入 `vault/notes/` 和 `vault/digests/`，且默认 `xclaw search`（不加 `--include-inbox`）可立即命中新笔记。
 
-* **验收结果（2026-12-02）**：离线验收与隔离库真实 DeepSeek L1/L2 冒烟通过。使用合成资料 B 与历史笔记 A 生成了可检索新笔记和日报，验证了来源、对比、链接和 Token 汇总。单篇 Vault 写入故障后重试可复用已保存的合成结果。
+* **验收结果（2026-12-02）**：离线验收与隔离库真实 DeepSeek L1/L2 冒烟通过。使用合成资料 B 与历史笔记 A 生成了可检索新笔记和日报，验证了来源、对比、链接和 Token 汇总。单篇 Vault 写入故障后重试可复用已保存的合成结果。主库 35 条真实记录完成 L1，累计生成 8 篇笔记和 1 份日报，并通过默认搜索及 Chat 工具调用验证。见 [FIX-021](fix.md)。
 
 #### 3.4 Durable Execution（Checkpoint 断点续跑）与 Heartbeat 编排
 * **新增/修改文件**：`src/xclaw/pipeline/heartbeat.py`、`src/xclaw/storage/db.py`

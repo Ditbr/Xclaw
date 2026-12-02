@@ -38,7 +38,7 @@
 | [FIX-018](#fix-018-历史检索命中弱相关笔记时强制报错会中断整批-digest) | P1 | `VERIFIED` | Pipeline / Synthesis | `_historical_notes()` 按宽泛 tag 检索易召回弱相关历史笔记，而 `run_synthesis` 在 `history` 非空时强制要求非空关联，模型判断无关联会直接中断整轮 Digest | `src/xclaw/pipeline/synthesize.py` |
 | [FIX-019](#fix-019-rawitemmodel_validaterow-静默丢弃了-authors_jsontags_jsonextra_json) | P1 | `VERIFIED` | Pipeline / Storage | `get_cluster_representative()` 返回 `*_json` 列名，`RawItem.model_validate(row)` 会静默忽略并置空 `authors`/`tags`/`extra` | `src/xclaw/pipeline/synthesize.py`, `src/xclaw/storage/db.py` |
 | [FIX-020](#fix-020-无新条目且无新笔记时-run_digest-仍写入空-digest-并入库) | P2 | `VERIFIED` | Pipeline / Digest | `notes == []` 且无新输入时仍生成空日报文件并建立 FTS5 索引，后续 Heartbeat 定时空转会不断污染 `vault/digests/` 与检索库 | `src/xclaw/pipeline/digest.py`, `src/xclaw/cli.py` |
-| [FIX-021](#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收) | P2 | `FIXED` | Engineering / Git | Stage 3.3 新增与修改文件尚未提交，且本地 `data/xclaw.db` 35 条真实数据尚未跑通端到端 `xclaw digest` 落盘 | `git`, `data/xclaw.db` |
+| [FIX-021](#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收) | P2 | `VERIFIED` | Engineering / Git | Stage 3.3 新增与修改文件尚未提交，且本地 `data/xclaw.db` 35 条真实数据尚未跑通端到端 `xclaw digest` 落盘 | `git`, `data/xclaw.db` |
 
 ---
 
@@ -384,7 +384,7 @@
 ---
 
 ### FIX-021: 提交并同步 Stage 3.3 改动，并补跑真实数据端到端 Digest 验收
-* **状态**：`FIXED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-02
 * **影响位置**：Git 工作区、`data/xclaw.db`、`vault/notes/`、`vault/digests/`
 * **现象与复现**：
   * Stage 3.3 新增 `digest.py`、`intake.py`、`synthesize.py`、`tests/test_synthesis.py` 及 9 个修改文件仍未提交推送。
@@ -396,7 +396,7 @@
   2. （可选立刻或随 Stage 3.4/3.5 完成）在本地 35 条真实数据上跑通 `xclaw digest` 并用 `xclaw search` / `xclaw chat` 验收真实产出笔记。
 * **验证计划**：
   * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
-* **修复结果**：58 项测试、Ruff 和差异检查均通过。真实验收与双端同步待核验。
+* **修复结果**：主库 35 条真实记录均完成 L1 打分，25 条过滤。首次运行 `d70a4045693e` 在第 3 次 L2 研读遇到 API 超时，已保留 2 篇笔记。补跑 `80fafb55ae39` 临时使用 120 秒请求超时和剩余 6 个名额，完成后主库共有 8 篇笔记、2 条待研读候选。日报 `digest-80fafb55ae39` 收录了补跑的 6 篇笔记，默认搜索命中笔记和日报。Chat 成功调用 `get_document`，输出笔记 ID 与来源链接。两次 Digest Trace 报告 44,368 输入、24,194 输出 Token。58 项测试、Ruff 和差异检查均通过。Stage 3.3 提交 `feb156e` 已同步至 GitHub 和 Gitee。
 
 ---
 
