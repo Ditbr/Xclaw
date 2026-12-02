@@ -45,6 +45,7 @@ class CompletionOptions(TypedDict, total=False):
     tool_choice: ChatCompletionToolChoiceOptionParam
     temperature: float
     response_format: ResponseFormat
+    max_tokens: int
 
 
 class StructuredOutputError(ValueError):

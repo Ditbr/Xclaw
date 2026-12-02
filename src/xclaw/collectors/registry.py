@@ -59,9 +59,7 @@ async def run_collection(
     run_id = f"collect-{uuid.uuid4().hex[:12]}"
     db.record_pipeline_run(run_id, "collect", "running")
 
-    enabled_sources = [s for s in sources if s.enabled]
-    for source in sources:
-        db.upsert_source(source)
+    enabled_sources = [source for source in sources if db.upsert_source(source)]
 
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
 

@@ -93,21 +93,22 @@ flowchart TD
 
 ---
 
-### Stage 2（第 2 周）：手写异步 Agent Runtime + LLM 路由器 + MCP 工具层 🟡 进行中
+### Stage 2（第 2 周）：手写异步 Agent Runtime + LLM 路由器 + MCP 工具层 ✅ 已完成
 - [x] **LLM 抽象与路由器**（`src/xclaw/llm/`）：
   - 统一封装 OpenAI 兼容异步客户端（支持 DeepSeek / DashScope Qwen / SiliconFlow）
   - 实现 `ModelRouter`（`tier="fast"` L1 与 `tier="strong"` L2 动态切换）
   - 实现自动指数退避重试、Structured Output（Pydantic JSON 校验）、Token/费用自动记账写入 `traces` 表
   - 2026-12-02 启动。通过本地模拟服务验证双模型路由、429 重试、流式输出、结构化校验与 SQLite 记账。DeepSeek L2 真实调用验证了推理字段及 Token 记账。
-- [ ] **手写异步 Agent Runtime**（`src/xclaw/agent/`）：
+- [x] **手写异步 Agent Runtime**（`src/xclaw/agent/`）：
   - `AgentLoop`：支持流式输出、多轮 Tool Call、工具报错回传自愈、最大步数与 Token 预算熔断、死循环检测
-  - `ContextManager`：超长 Tool Output 自动折叠摘要 + 原始文本落盘按需回查（Context Engineering 核心）
-- [ ] **工具注册层与 MCP Client**（`src/xclaw/tools/`）：
+  - `ContextManager`：超长 Tool Output 折叠为预览 + 原始文本落盘按需回查（Context Engineering 核心）
+- [x] **工具注册层与 MCP Client**（`src/xclaw/tools/`）：
   - 统一 `ToolRegistry`（自动从 Pydantic Schema 生成 OpenAI Function Calling JSON Schema）
   - 内置工具：`search_knowledge`、`get_document`、`list_recent_items`、`manage_sources`
-  - 接入官方 `mcp` SDK，支持从配置热加载外部 MCP Server 工具
-- [ ] **CLI 对话入口**：`xclaw chat` 支持多轮会话、流式渲染与 Tool 调用过程可视化
+  - 接入官方 `mcp` SDK，每轮从配置重新发现 stdio Server 工具
+- [x] **CLI 对话入口**：`xclaw chat` 支持多轮会话、流式渲染与 Tool 调用过程可视化
 - **阶段验收标准（DoD）**：在 `xclaw chat` 中提问，Agent 能自主调用知识库检索工具完成多轮问答、正确记录 `traces` Token 账单，且超长工具返回不会撑爆上下文。
+- **验收结果（2026-12-02）**：DeepSeek L2 流式会话使用合成笔记验证了检索、文档读取、折叠结果分页及追问，上下两轮共写入 5 条 Trace（7,134 输入 Token、400 输出 Token）。本地 stdio 服务验证了工具发现、调用和配置重载。
 
 ---
 

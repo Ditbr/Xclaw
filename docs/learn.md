@@ -7,7 +7,7 @@
 
 ## 目录
 - [Stage 1：工程骨架、并发采集、SQLite WAL/FTS5 与双写知识库](#stage-1工程骨架并发采集sqlite-walfts5-与双写知识库)（✅ 已完成，详解已沉淀）
-- [Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层](#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层)（🟡 进行中）
+- [Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层](#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层)（✅ 已完成）
 - [Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑](#stage-3三级控本漏斗l0l1l2与-heartbeat-断点续跑)（⬜ 待开发后补充）
 - [Stage 4：混合检索 Agentic RAG、强溯源与飞书长连接闭环](#stage-4混合检索-agentic-rag强溯源与飞书长连接闭环)（⬜ 待开发后补充）
 - [Stage 5：可观测 Trace 看板与双轨自动化 Eval 评测体系](#stage-5可观测-trace-看板与双轨自动化-eval-评测体系)（⬜ 待开发后补充）
@@ -182,10 +182,23 @@ FTS 表和触发器，从已有的 `chunks` 回填规范化索引。单独存储
 ---
 
 # Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层
-> ⬜ *后续开发完成后补充以下内容：*
-> - 2.1 手写异步 `AgentLoop` 状态机与 Tool Calling 协议细节
-> - 2.3 Context Engineering：超长 Tool Output 折叠压缩与按需回查
-> - 2.4 MCP Client 接入原理与动态工具 Schema 映射
+## 2.1 异步 Agent 与工具调用
+
+`AgentLoop` 按工具下标累积流里的调用 ID、名称和参数。收到完整的结束事件后，
+同一批次最多并行执行四个工具。每个调用 ID 对应一条 `tool` 消息，消息顺序与模型给出
+的调用顺序一致。工具参数错误和超时会作为工具结果返回，模型可以更正后再试。
+重复检测用工具名和排序后的 JSON 参数做指纹。重复调用会收到提示，连续重复则停止本轮。
+
+`ToolRegistry` 从 Pydantic 参数模型生成 JSON Schema，再在执行前按同一参数模型校验。
+`search_knowledge` 和 `get_document` 默认限定笔记与简报，`list_recent_items` 直接查原始采集数据。
+`manage_sources` 把启停状态作为覆盖值存入 SQLite，后续采集继续采用该值。
+执行 reset 会恢复 YAML 默认值。
+
+同一用户问题的模型请求共享 `run_id`。每轮限制模型调用次数和累计 Token。
+发请求前使用 UTF-8 序列化大小估算输入余量并限制生成上限，收到用量后用真实 Token 扣账。
+历史按完整轮次保留。空间不足时从最旧的轮次开始省略，避免拆散工具调用和结果。
+当前轮工具调用步骤之间回传 `reasoning_content`，保存已完成轮次时剥离该字段。使用 DeepSeek `deepseek-flash` 验证了精简历史后的工具调用与追问。
+[DeepSeek 思考模式文档](https://api-docs.deepseek.com/guides/thinking_mode/)
 
 ## 2.2 模型路由与调用记账
 
@@ -197,6 +210,22 @@ FTS 表和触发器，从已有的 `chunks` 回填规范化索引。单独存储
 - `stream()` 在 `async with` 中逐个交付原始增量，由调用方按下标聚合文本和工具参数。
   使用上下文管理器确保提前退出时也能关闭连接。服务端通常在尾块返回用量，提前退出
   会记为 `interrupted`。若端点不接受 `stream_options`，可传 `include_usage=False`。
+
+## 2.3 工具结果折叠与分页
+
+单条工具结果超过 2,400 字节时，原始 JSON 保存到本地 `data/tool_outputs/`。
+模型只收到首尾预览、原始长度和输出 ID。调用 `read_tool_output` 可分页回查全文，
+按返回的 `next_offset` 继续读取。该工具只能读取当前会话创建的输出 ID。
+分页也有字节上限，避免一页多字节文本再次触发折叠。会话退出时删除临时目录。
+POSIX 下每个会话持有文件锁。新会话启动时只清理超过 24 小时、带有会话标记且未加锁的目录。
+
+## 2.4 MCP 工具发现和配置重载
+
+`--mcp-config` 指向配置文件。每次用户提问时，客户端按配置启动 stdio 子进程，
+完成 MCP 初始化，再分页获取工具列表。MCP 的输入 Schema 直接注册为模型函数参数。
+函数名加上服务器前缀。超长或需要字符替换的名称追加稳定哈希以避免冲突，调用时映射回 MCP 原名。
+轮次结束后关闭 MCP 会话与子进程，
+所以修改配置在下一轮生效。见 [MCP Python SDK 的 stdio 示例](https://github.com/modelcontextprotocol/python-sdk/blob/main/examples/snippets/clients/stdio_client.py)。
 
 ## 2.5 ModelRouter 面试追问
 

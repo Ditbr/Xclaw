@@ -214,5 +214,58 @@ def search(
         console.print(f"   Match : {snippet}...", markup=False)
 
 
+@app.command()
+def chat(
+    ask: Annotated[str | None, typer.Option("--ask", "-q", help="Ask once and exit.")] = None,
+    tier: Annotated[str | None, typer.Option(help="Model tier: fast or strong.")] = None,
+    max_steps: Annotated[int, typer.Option(min=1, max=30, help="Model calls per turn.")] = 6,
+    token_budget: Annotated[int, typer.Option(min=512, help="Token budget per turn.")] = 32_000,
+    mcp_config: Annotated[
+        Path | None, typer.Option(help="YAML or JSON config for trusted MCP stdio servers.")
+    ] = None,
+) -> None:
+    """Chat with the local knowledge base and watch tools run."""
+    if tier is not None and tier not in {"fast", "strong"}:
+        raise typer.BadParameter("Choose fast or strong", param_hint="--tier")
+    if ask is not None and not ask.strip():
+        raise typer.BadParameter("Enter a question.", param_hint="--ask")
+
+    try:
+        from xclaw.agent.chat import run_chat
+    except ModuleNotFoundError as error:
+        if error.name not in {"openai", "mcp"}:
+            raise
+        console.print("Install chat dependencies with `uv sync --extra llm`.", style="yellow")
+        raise typer.Exit(code=1) from error
+
+    settings, db, _ = _load_runtime()
+    missing_keys = {"", "your_api_key_here"}
+    selected = tier or ("strong" if settings.l2_api_key.strip() not in missing_keys else "fast")
+    api_key = settings.l2_api_key if selected == "strong" else settings.l1_api_key
+    if api_key.strip() in missing_keys:
+        setting = "XCLAW_L2_API_KEY" if selected == "strong" else "XCLAW_L1_API_KEY"
+        console.print(f"Configure {setting} in .env to use the {selected} tier.", style="yellow")
+        raise typer.Exit(code=1)
+
+    try:
+        exit_code = asyncio.run(
+            run_chat(
+                settings,
+                db,
+                console,
+                ask=ask,
+                tier=selected,
+                max_steps=max_steps,
+                token_budget=token_budget,
+                mcp_config=mcp_config or settings.mcp_config,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print()
+        raise typer.Exit(code=130) from None
+    if exit_code:
+        raise typer.Exit(code=exit_code)
+
+
 if __name__ == "__main__":
     app()

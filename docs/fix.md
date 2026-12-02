@@ -26,6 +26,11 @@
 | [FIX-006](#fix-006-arxivcollector-联网实测返回-http-403-需定位原因并增强诊断) | P1 | `VERIFIED` | Collector / arXiv | 2026-12-02 联网复测配置查询与单分类查询均收到 HTTP 403，需排查 User-Agent / 出口网络并完善 403 错误提示 | `src/xclaw/collectors/arxiv.py`, `src/xclaw/collectors/base.py` |
 | [FIX-007](#fix-007-整理未提交改动拆分-commit-并补齐真实-api-与真实采集联调) | P1 | `IN_PROGRESS` | Engineering / Integration | 本地工作区混杂 Stage 1 Fixes、docs 与 Stage 2 `llm/` 未提交改动；且尚未用真实 `.env` 模型 Key 与真实信源跑通端到端冒烟 | `git`, `data/xclaw.db` |
 | [FIX-008](#fix-008-同步更新-readme-依赖说明并补全-learnmd-实战解析) | P2 | `VERIFIED` | Docs | `README.md` 仍缺少 `--extra llm` 安装说明；`docs/learn.md` 待补齐 `FIX-001`~`FIX-004` 与 `ModelRouter` 面试考点详解 | `README.md`, `docs/learn.md` |
+| [FIX-009](#fix-009-agentloop-在工具列表为空时仍透传-tools-可能触发-400-报错) | P1 | `VERIFIED` | Agent / Loop | `registry.schemas()` 为空时仍向 `router.stream()` 传入 `tools=[]`，部分 OpenAI 兼容端点拒绝空工具数组 | `src/xclaw/agent/loop.py` |
+| [FIX-010](#fix-010-agentloop-已结束历史轮次仍保留-reasoning_content) | P1 | `VERIFIED` | Agent / Loop | `self._history` 保存已完成轮次时未剥离 `reasoning_content`，增加下一轮的上下文和预算估算开销 | `src/xclaw/agent/loop.py` |
+| [FIX-011](#fix-011-mcp-拼接工具名超过-64-字符会中断整个-server-发现) | P1 | `VERIFIED` | Tools / MCP | `mcp_{server}_{tool}` 超过 64 字符会触发 `ToolRegistry` 名称正则报错，导致整个 MCP Server 加载失败 | `src/xclaw/tools/mcp.py`, `src/xclaw/tools/registry.py` |
+| [FIX-012](#fix-012-contextmanager-落盘的-tool_outputs-临时文件缺少清理机制) | P2 | `VERIFIED` | Agent / Context | `data/tool_outputs/` 每次折叠创建 `delete=False` 文件且从未清理，长期常驻运行会导致磁盘持续增长 | `src/xclaw/agent/context.py`, `src/xclaw/agent/chat.py` |
+| [FIX-013](#fix-013-补齐-xclaw-chat-cli-入口单测并提交推送-stage-2-代码) | P2 | `FIXED` | CLI / Git | `tests/test_cli.py` 尚未覆盖 `xclaw chat` 参数校验与缺 Key 提示；Stage 2 新增改动尚未提交至 GitHub/Gitee | `tests/test_cli.py`, `git` |
 
 ---
 
@@ -168,6 +173,87 @@
 * **验证计划**：
   * 人工审阅 `README.md` 与 `docs/learn.md` 链接、命令及代码行号均与仓库现状一致。
 * **修复结果**：README 已补充含 `--extra llm` 的安装和测试命令，以及 inbox 调试参数。学习手册已同步 FTS5 索引迁移与中文短语匹配、arXiv 退避策略、GitHub ETag 事务合并、`doc_tier` 分层和模型路由面试问答。命令、链接及代码指向已核对。
+
+---
+
+### FIX-009: `AgentLoop` 在工具列表为空时仍透传 `tools=[]`，可能触发 400 报错
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/agent/loop.py:156-165`
+* **现象与复现**：
+  * 当调用方使用空 `ToolRegistry()` 执行 `AgentLoop.run(...)` 时，`tools = registry.schemas()` 为 `[]`，`self._router.stream(..., tools=tools, max_tokens=cap)` 仍会将 `"tools": []` 写入请求体。
+  * OpenAI 及部分兼容端点（如 DeepSeek / DashScope）要求 `tools` 字段若存在则必须为非空数组，否则返回 HTTP 400。
+* **根因分析**：
+  * `xclaw chat` 总是注册内置知识库工具，未在真实端点上触发空工具列表分支；`AgentLoop` 未对空 `tools` 做条件省略。
+* **拟定修复方案**：
+  1. 仅当 `tools` 非空时构造 `options = {"tools": tools}` 传给 `router.stream()`；为空时省略 `tools` 字段。
+* **验证计划**：
+  * 在 `tests/test_agent.py` 补充空 `ToolRegistry` 单测，断言发给 `router.stream()` 的 `kwargs` 不包含 `tools` 键。
+* **修复结果**：仅在工具注册表非空时发送 `tools`，继续保留生成上限。离线请求断言及 DeepSeek 空工具请求均通过。
+
+---
+
+### FIX-010: `AgentLoop` 已结束历史轮次仍保留 `reasoning_content`
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/agent/loop.py:82-90`、`src/xclaw/agent/loop.py:187`
+* **现象与复现**：
+  * 一轮问答结束后，`self._history.append(active)` 直接保存包含 `reasoning_content` 的所有 `assistant` 消息。
+  * 下一轮提问构造历史上下文时，这些旧轮次的 `reasoning_content` 会继续计入 `_size(turn)` 占用预算并回传给模型。
+* **根因分析**：
+  * 当前实现直接将活跃轮次（`active`）存入已完结历史（`_history`）。修复目标是在当前轮工具调用步骤之间回传 `reasoning_content`，并缩减发给下一轮的上下文。DeepSeek 文档对携带工具的请求要求完整回传，请以实际端点复测确认行为。见 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/#tool-calls)。
+* **拟定修复方案**：
+  1. 在 `self._history.append(...)` 时复制并剥离每条 `assistant` 消息中的 `reasoning_content` 字段，仅在当前轮次 `active` 的工具调用步骤间保留 `reasoning_content`。
+* **验证计划**：
+  * 在 `tests/test_agent.py` 断言：同一轮内工具调用后的二次请求仍携带 `reasoning_content`，但下一轮用户追问的历史消息中不再包含上一轮的 `reasoning_content`。
+* **修复结果**：当前轮的工具调用间保留推理字段，保存历史时复制消息并剥离该字段，保留工具调用及结果的配对。离线历史断言通过，使用 DeepSeek `deepseek-flash` 实测两轮均可调用检索工具并正确回答。
+
+---
+
+### FIX-011: `MCP` 拼接工具名超过 64 字符会中断整个 Server 发现
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/tools/mcp.py:94-100`、`src/xclaw/tools/registry.py:60-61`
+* **现象与复现**：
+  * `mcp.py` 将外部工具命名为 `mcp_{server_name}_{sanitized_tool_name}`；而 `ToolRegistry.register_external()` 强制要求工具名符合 `[A-Za-z0-9_-]{1,64}`。
+  * 接入名称较长的真实 MCP Server（如 GitHub、Playwright、Notion 等）时，单个工具名拼接后很容易超过 64 字符，直接触发 `ValueError` 并令整个 Server 的工具发现失败。
+* **根因分析**：
+  * 命名映射未做 64 字符上限约束与防碰撞截断。
+* **拟定修复方案**：
+  1. 新增 `_model_tool_name(server_name: str, tool_name: str) -> str`：当拼接长度超过 64 字符时，保留前缀并附加确定性短哈希（如 `f"{base[:55]}_{sha256[:8]}"`），确保长度 `<= 64` 且不同长名称不碰撞；调用时依然通过闭包映射回 MCP 原始 `tool.name`。
+* **验证计划**：
+  * 在 `tests/test_agent.py` 增加超长工具名（如 70+ 字符）的 MCP 发现与调用单测，验证可正常注册并成功路由回原始工具名。
+* **修复结果**：超长或需要替换字符的工具名使用确定性哈希后缀，保留已有合法短名。真实 stdio 测试成功注册两个共享长前缀的工具，分别调用原始名称。
+
+---
+
+### FIX-012: `ContextManager` 落盘的 `tool_outputs` 临时文件缺少清理机制
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/agent/context.py:35-41`、`src/xclaw/agent/chat.py:32`
+* **现象与复现**：
+  * `ContextManager.fold()` 每次折叠超长输出都在 `data/tool_outputs/` 创建 `delete=False` 的 `.json` 文件，但会话结束后不会删除，也无过期清理逻辑。
+  * Stage 4 接入飞书 7×24 常驻运行后，该目录文件会持续累积占用磁盘。
+* **根因分析**：
+  * `ContextManager` 首版仅实现了落盘与按 `output_id` 分页回查，尚未定义文件生命周期管理。
+* **拟定修复方案**：
+  1. 为 `ContextManager` 增加 `cleanup()` 方法（或在 `chat.py` 退出时清理本会话创建的临时文件），并支持可选 `cleanup_stale(max_age_seconds)` 清理异常退出遗留的历史文件。
+* **验证计划**：
+  * 在 `tests/test_agent.py` 补充测试验证会话结束后临时文件被正确清理，且清理过程不影响其他会话/目录安全。
+* **修复结果**：工具原文保存至独立会话目录，退出时清理本会话的文件。POSIX 启动时清理超过 24 小时且已释放锁的会话目录。验证了主动退出、异常退出、活跃会话隔离和符号链接边界。
+
+---
+
+### FIX-013: 补齐 `xclaw chat` CLI 入口单测并提交推送 Stage 2 代码
+* **状态**：`FIXED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **影响位置**：`tests/test_cli.py`、`src/xclaw/cli.py:217-268`、Git 工作区
+* **现象与复现**：
+  * `tests/test_cli.py` 当前仅覆盖 `init` 与 `status`，未覆盖 `xclaw chat` 的缺 API Key 提示、非法 `--tier` 参数校验及空 `--ask` 报错。
+  * Stage 2 新增的 `src/xclaw/agent/`、`src/xclaw/tools/`、`tests/test_agent.py` 及 11 个修改文件仍未提交至远程仓库。
+* **根因分析**：
+  * Stage 2 验收聚焦在 `AgentLoop`/`MCP` 核心单测与 DeepSeek 实测，CLI 入口分支尚未补单测，且尚未完成阶段收口提交。
+* **拟定修复方案**：
+  1. 在 `tests/test_cli.py` 补充 `xclaw chat` 入口参数校验与缺 Key 提示的离线回归测试。
+  2. 完成上述 Stage 2 修复后，整理并提交推送至 GitHub 与 Gitee。
+* **验证计划**：
+  * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
+* **修复结果**：CLI 离线回归已覆盖缺 Key、非法档位和空白单问。40 项测试、Ruff 和差异检查均通过，待核验 Stage 2 提交的双端同步。
 
 ---
 

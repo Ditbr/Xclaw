@@ -16,7 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 llm = [
     "openai>=1.60.0",
-    "mcp>=1.3.0",
+    "mcp>=2.3.0,<3",
 ]
 feishu = [
     "lark-oapi>=1.4.0",

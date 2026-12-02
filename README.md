@@ -24,7 +24,7 @@ uv run xclaw collect
 uv run xclaw status
 ```
 
-## Debugging collection and model routing
+## Debugging collection
 
 Collections store raw entries in SQLite and in `vault/inbox`. Search returns notes
 and digests by default. To inspect raw entries in FTS5, index and search the inbox
@@ -35,9 +35,37 @@ uv run xclaw collect --index-inbox
 uv run xclaw search "tool-use" --include-inbox
 ```
 
-For Stage 2 model routing, fill in the L1 and L2 provider settings in your local
-`.env`. The optional input and output rates enable cost estimates in the
-`traces` table. See the [model routing guide](docs/learn.md#22-模型路由与调用记账).
+## Chat with the knowledge base
+
+Configure a model provider in your local `.env`. Chat uses L2 (strong) when its
+API key is set and otherwise uses L1 (fast). Choose a tier explicitly with `--tier`.
+
+```bash
+uv run --extra llm xclaw chat
+uv run --extra llm xclaw chat --ask "List three recent items with source links"
+```
+
+Interactive chat streams answers and shows tool activity. History lasts for the
+session. Enter `/exit` to leave. Each turn uses a shared SQLite Trace ID for its
+model requests. The configured model provider receives the conversation and the
+selected tool results. Large results are saved in `data/tool_outputs/` and can be
+read a page at a time within the chat. The temporary files are removed when the session closes.
+
+To enable MCP, pass `--mcp-config config/mcp.yaml` or set `XCLAW_MCP_CONFIG`.
+The YAML or JSON config is read at the start of every turn. Each stdio process
+runs a command you configure. For example, a local server file can be exposed as
+follows. Adjust the command and path to match your server.
+
+```yaml
+servers:
+  demo:
+    command: python
+    args: [./path/to/mcp_server.py]
+    tools: [echo]
+```
+
+Omit `tools` to expose all tools advertised by that server. In this example the
+model sees `mcp_demo_echo`. See the [Stage 2 implementation guide](docs/learn.md#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层).
 
 ## Project Docs
 

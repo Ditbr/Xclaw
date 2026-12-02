@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sources (
     name TEXT NOT NULL,
     type TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
+    enabled_override INTEGER CHECK(enabled_override IN (0, 1)),
     params_json TEXT NOT NULL DEFAULT '{}',
     last_fetched_at TEXT,
     etag TEXT,
@@ -204,6 +205,12 @@ class Database:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.execute("BEGIN IMMEDIATE")
+            source_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
+            if "enabled_override" not in source_columns:
+                conn.execute(
+                    "ALTER TABLE sources ADD COLUMN enabled_override INTEGER "
+                    "CHECK(enabled_override IN (0, 1))"
+                )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
             if "doc_tier" not in columns:
                 conn.execute(
@@ -245,19 +252,20 @@ class Database:
         )
         conn.execute(_INSERT_FTS_CHUNK.format(row="chunks") + " FROM chunks")
 
-    def upsert_source(self, source: SourceConfig) -> None:
+    def upsert_source(self, source: SourceConfig) -> bool:
         now = _iso(datetime.now(UTC))
         with self.connect() as conn:
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO sources (id, name, type, enabled, params_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     type = excluded.type,
-                    enabled = excluded.enabled,
+                    enabled = COALESCE(sources.enabled_override, excluded.enabled),
                     params_json = excluded.params_json,
                     updated_at = excluded.updated_at
+                RETURNING enabled
                 """,
                 (
                     source.id,
@@ -266,6 +274,20 @@ class Database:
                     1 if source.enabled else 0,
                     json.dumps(source.params, ensure_ascii=False),
                     now,
+                ),
+            ).fetchone()
+            return bool(row["enabled"])
+
+    def set_source_enabled(self, source: SourceConfig, override: bool | None) -> None:
+        """Update the local override, or restore the configured default."""
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE sources SET enabled = ?, enabled_override = ?, updated_at = ? WHERE id = ?",
+                (
+                    source.enabled if override is None else override,
+                    override,
+                    _iso(datetime.now(UTC)),
+                    source.id,
                 ),
             )
 
@@ -459,6 +481,17 @@ class Database:
                 (match, include_inbox, limit),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def get_document(self, doc_id: str, *, include_inbox: bool = False) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT doc_id, doc_tier, title, source_url, summary, body_markdown, vault_path
+                FROM documents WHERE doc_id = ? AND (? OR doc_tier != 'inbox')
+                """,
+                (doc_id, include_inbox),
+            ).fetchone()
+            return dict(row) if row else None
 
     def record_trace(
         self,

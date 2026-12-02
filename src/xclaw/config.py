@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     vault_dir: Path = Field(default=Path("./vault"))
     sources_config: Path = Field(default=Path("./config/sources.yaml"))
     profile_path: Path = Field(default=Path("./config/profile.md"))
+    mcp_config: Path | None = None
 
     # LLM routing (OpenAI-compatible)
     l1_base_url: str = "https://api.deepseek.com/v1"
