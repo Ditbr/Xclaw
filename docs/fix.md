@@ -30,7 +30,7 @@
 | [FIX-010](#fix-010-agentloop-已结束历史轮次仍保留-reasoning_content) | P1 | `VERIFIED` | Agent / Loop | `self._history` 保存已完成轮次时未剥离 `reasoning_content`，增加下一轮的上下文和预算估算开销 | `src/xclaw/agent/loop.py` |
 | [FIX-011](#fix-011-mcp-拼接工具名超过-64-字符会中断整个-server-发现) | P1 | `VERIFIED` | Tools / MCP | `mcp_{server}_{tool}` 超过 64 字符会触发 `ToolRegistry` 名称正则报错，导致整个 MCP Server 加载失败 | `src/xclaw/tools/mcp.py`, `src/xclaw/tools/registry.py` |
 | [FIX-012](#fix-012-contextmanager-落盘的-tool_outputs-临时文件缺少清理机制) | P2 | `VERIFIED` | Agent / Context | `data/tool_outputs/` 每次折叠创建 `delete=False` 文件且从未清理，长期常驻运行会导致磁盘持续增长 | `src/xclaw/agent/context.py`, `src/xclaw/agent/chat.py` |
-| [FIX-013](#fix-013-补齐-xclaw-chat-cli-入口单测并提交推送-stage-2-代码) | P2 | `FIXED` | CLI / Git | `tests/test_cli.py` 尚未覆盖 `xclaw chat` 参数校验与缺 Key 提示；Stage 2 新增改动尚未提交至 GitHub/Gitee | `tests/test_cli.py`, `git` |
+| [FIX-013](#fix-013-补齐-xclaw-chat-cli-入口单测并提交推送-stage-2-代码) | P2 | `VERIFIED` | CLI / Git | `tests/test_cli.py` 尚未覆盖 `xclaw chat` 参数校验与缺 Key 提示；Stage 2 新增改动尚未提交至 GitHub/Gitee | `tests/test_cli.py`, `git` |
 
 ---
 
@@ -241,7 +241,7 @@
 ---
 
 ### FIX-013: 补齐 `xclaw chat` CLI 入口单测并提交推送 Stage 2 代码
-* **状态**：`FIXED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-02
 * **影响位置**：`tests/test_cli.py`、`src/xclaw/cli.py:217-268`、Git 工作区
 * **现象与复现**：
   * `tests/test_cli.py` 当前仅覆盖 `init` 与 `status`，未覆盖 `xclaw chat` 的缺 API Key 提示、非法 `--tier` 参数校验及空 `--ask` 报错。
@@ -253,7 +253,7 @@
   2. 完成上述 Stage 2 修复后，整理并提交推送至 GitHub 与 Gitee。
 * **验证计划**：
   * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
-* **修复结果**：CLI 离线回归已覆盖缺 Key、非法档位和空白单问。40 项测试、Ruff 和差异检查均通过，待核验 Stage 2 提交的双端同步。
+* **修复结果**：CLI 离线回归已覆盖缺 Key、非法档位和空白单问。40 项测试、Ruff 和差异检查均通过，Stage 2 提交 `edf9951` 已同步到 GitHub 与 Gitee 的 `main`，工作区干净。
 
 ---
 
