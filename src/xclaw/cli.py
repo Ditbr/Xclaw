@@ -215,6 +215,66 @@ def search(
 
 
 @app.command()
+def digest(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview L0 and L1 on a database copy.")
+    ] = False,
+    limit: Annotated[int | None, typer.Option(min=1, help="Maximum new items to preview.")] = None,
+) -> None:
+    """Preview the intelligence funnel for unprocessed raw items."""
+    if not dry_run:
+        raise typer.BadParameter("Use --dry-run to preview the L0 and L1 stages.")
+    try:
+        from openai import APIError
+
+        from xclaw.pipeline.preview import preview_funnel
+    except ModuleNotFoundError as error:
+        if error.name != "openai":
+            raise
+        console.print("Install pipeline dependencies with `uv sync --extra llm`.", style="yellow")
+        raise typer.Exit(code=1) from error
+
+    try:
+        with console.status("Running L0 and L1 preview..."):
+            result = asyncio.run(preview_funnel(Settings(), limit=limit))
+    except (APIError, OSError, ValueError) as error:
+        detail = type(error).__name__ if isinstance(error, APIError) else str(error)
+        console.print(detail, style="yellow", markup=False)
+        raise typer.Exit(code=1) from error
+
+    semantic = str(result.dedup.semantic_dedup).lower()
+    console.print(
+        f"L0: {result.inputs} raw items, {result.dedup.created} new clusters, "
+        f"{result.dedup.merged} merges (semantic_dedup={semantic})"
+    )
+    picked = set(result.triage.selected_cluster_ids)
+    table = Table(title="L1 triage preview")
+    for column in ("Cluster", "Title", "Relevance", "Novelty", "Score", "Result", "Reason"):
+        table.add_column(column)
+    for item in result.triage.items:
+        disposition = item["status"]
+        if item["cluster_id"] in picked:
+            disposition = "selected"
+        elif disposition == "new":
+            disposition = "deferred"
+        table.add_row(
+            str(item["cluster_id"]),
+            escape(item["title"]),
+            str(item["l1_relevance"]) if item["l1_relevance"] is not None else "-",
+            str(item["l1_novelty"]) if item["l1_novelty"] is not None else "-",
+            f"{item['l1_score']:.1f}" if item["l1_score"] is not None else "-",
+            disposition,
+            escape(item["l1_reason"] or ""),
+        )
+    if result.triage.items:
+        console.print(table)
+    console.print(
+        f"L1: {len(picked)} selected. "
+        f"Preview usage: {result.prompt_tokens} input / {result.completion_tokens} output tokens."
+    )
+
+
+@app.command()
 def chat(
     ask: Annotated[str | None, typer.Option("--ask", "-q", help="Ask once and exit.")] = None,
     tier: Annotated[str | None, typer.Option(help="Model tier: fast or strong.")] = None,

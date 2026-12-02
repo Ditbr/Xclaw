@@ -8,7 +8,7 @@
 ## 目录
 - [Stage 1：工程骨架、并发采集、SQLite WAL/FTS5 与双写知识库](#stage-1工程骨架并发采集sqlite-walfts5-与双写知识库)（✅ 已完成，详解已沉淀）
 - [Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层](#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层)（✅ 已完成）
-- [Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑](#stage-3三级控本漏斗l0l1l2与-heartbeat-断点续跑)（⬜ 待开发后补充）
+- [Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑](#stage-3三级控本漏斗l0l1l2与-heartbeat-断点续跑)（🟡 进行中）
 - [Stage 4：混合检索 Agentic RAG、强溯源与飞书长连接闭环](#stage-4混合检索-agentic-rag强溯源与飞书长连接闭环)（⬜ 待开发后补充）
 - [Stage 5：可观测 Trace 看板与双轨自动化 Eval 评测体系](#stage-5可观测-trace-看板与双轨自动化-eval-评测体系)（⬜ 待开发后补充）
 - [Stage 6：工程化打包与简历 STAR 面试话术库](#stage-6工程化打包与简历-star-面试话术库)（⬜ 待开发后补充）
@@ -236,12 +236,32 @@ POSIX 下每个会话持有文件锁。新会话启动时只清理超过 24 小�
 ---
 
 # Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑
-> ⬜ *待 Stage 3 开发完成后，将在此补充以下内容：*
-> - 3.1 L0 Embedding 余弦相似度聚类去重算法与阈值选择
-> - 3.2 L1 轻量模型结构化打分（Prompt 设计 + 反馈 Few-shot 注入）
+> 后续小节
 > - 3.3 L2 关联历史知识库做对比式深度研读（RAG-before-Synthesis）
 > - 3.4 Durable Execution：基于 SQLite Checkpoint 的断点续跑状态机
 > - 3.5 Stage 3 面试高频追问 Q&A
+
+## 3.1 L0 语义聚类
+
+L0 将标题和摘要分批送入 Embedding API，向量按原始条目 ID 和模型名缓存在 SQLite。
+每批结果立即写入缓存，因此中途失败时可以复用已保存的向量。相似度比较先查最近
+7 天的历史簇，再查本批创建的簇，默认余弦阈值为 0.86。候选代表按来源权重和正文
+长度排序。近期代表尚未评分时，可由更高优先级的新条目替换。已进入 L1 或完成的代表
+会保留，后续条目仍可并入该簇。未配置 Embedding 时按单条建簇，并报告
+`semantic_dedup=false`。
+
+## 3.2 L1 画像初筛
+
+L1 读取画像和最近最多各五条点赞、点踩样本，并以最多四个并发请求给各簇代表打分。
+画像缺失或空白时使用内置研究偏好。评分提示用具体的兼容性和运行时变更作为新颖度锚点。
+Pydantic 校验 `relevance`、`novelty`、理由和标签，应用端按
+`0.6 × relevance + 0.4 × novelty` 计算综合分。低于 6.5 的条目标为已过滤，合格条目
+进入待研读池。在本轮新条目评分结束后，从整个候选池按分数和 ID 降序选择最多
+八个簇。候选池默认覆盖评分后 30 天，历史行缺失评分时间时采用采集时间，
+超龄记录保留作查阅。单条 API 错误或结构校验错误会记在对应条目，已落盘评分可供后续复用。
+
+`xclaw digest --dry-run` 通过 SQLite Backup API 创建临时副本，在其中执行 L0 与 L1。
+预览表列出评分、筛选结果与理由，并在终端汇总模型报告的 Token 用量。
 
 ---
 

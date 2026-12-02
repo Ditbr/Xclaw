@@ -112,21 +112,75 @@ flowchart TD
 
 ---
 
-### Stage 3（第 3 周）：三级情报漏斗 + Heartbeat 主动心跳与断点续跑 ⬜ 待开始
-- [ ] **Embedding 抽象与 L0 语义聚类去重**（`src/xclaw/pipeline/dedup.py`）：
-  - 实现 `EmbeddingProvider`（支持 OpenAI 兼容 Embedding API 如 `BAAI/bge-m3`，并预留本地/Mock 实现）
-  - 基于标题+摘要向量计算余弦相似度，将多源重复报道归并为同一 `cluster`（记录代表条目与多来源链接）
-- [ ] **L1 轻量模型画像初筛**（`src/xclaw/pipeline/triage.py`）：
-  - 读取 `config/profile.md` + 近期 `feedback_events` 偏好样本
-  - 批量调用 L1 低价模型输出结构化 `{score: 0~10, novelty: 0~10, reason, tags}`，过滤低分噪音
-- [ ] **L2 旗舰模型关联历史深度研读**（`src/xclaw/pipeline/synthesize.py`）：
-  - 仅对高分聚类条目拉取更完整正文，**先检索本地知识库 Top-K 相关历史笔记**，再由 L2 生成带对比分析、要点拆解与双向链接的结构化 Markdown 笔记写入 `vault/notes/`
-  - 生成每日/每周 Digest 简报写入 `vault/digests/`
-- [ ] **Heartbeat 调度与 Durable Execution 断点续跑**（`src/xclaw/pipeline/heartbeat.py`）：
-  - 将每步状态写入 `pipeline_runs` 与 `checkpoints` 表
-  - 支持进程异常中断后通过 `run_id` 从最后成功 Checkpoint 无损恢复，不重复调 L2 模型、不重复发简报
-- [ ] **CLI 命令**：`xclaw digest`、`xclaw run-heartbeat`、`xclaw resume <run_id>`
-- **阶段验收标准（DoD）**：完整跑通 `collect -> L0 -> L1 -> L2 -> digest` 管道；模拟 L2 阶段中途强杀进程后，执行 `resume` 能跳过已完成条目并无缝续跑。
+### Stage 3（第 3 周）：三级情报漏斗 + Heartbeat 主动心跳与断点续跑 🟡 进行中
+
+> **核心目标**：把 Stage 1 采集到的原始 `raw_items`（目前已有 35 条真实数据）通过 **L0 语义聚类去重 → L1 轻量画像初筛 → L2 关联历史知识深度研读 → 日报 Digest** 转化为高质量知识笔记写入 `vault/notes/` 与 `documents(doc_tier='note')`，同时用 SQLite Checkpoint 实现**异常中断后无损续跑、绝不重复调 L2 模型**。
+
+#### 3.1 Embedding 抽象 + L0 语义聚类去重
+* **新增/修改文件**：`src/xclaw/llm/embeddings.py`、`src/xclaw/pipeline/dedup.py`、`src/xclaw/storage/db.py`
+* **具体任务**：
+  - [x] 定义 `EmbeddingProvider` 协议（`async def embed(texts, *, run_id) -> list[list[float]]`）与 `OpenAIEmbeddingProvider`（对接 `XCLAW_EMBED_BASE_URL` / `XCLAW_EMBED_MODEL`，支持分批请求、重试、以及将 Token/耗时写入 `traces`，`span_name="llm.embed"`）
+  - [x] 在 SQLite 新增向量缓存表 `raw_item_embeddings(raw_item_id, model, dim, vector_blob, created_at, PRIMARY KEY(raw_item_id, model))`，避免 `resume` 或跨轮重复付费；补充 `clusters` 创建/归并、按状态拉取 `raw_items`、加载近 `N` 天已有簇代表向量的 DB 方法
+  - [x] 实现 L0 贪心余弦相似度聚类（零重依赖纯 Python 计算，默认阈值 `0.86`、回看窗口 `7` 天）：
+    - 新条目先比对近 7 天已有 `cluster` 代表向量，再比对本批次新簇；命中则归入该簇并将非代表条目置 `status='deduped'`，`clusters.item_count += 1`
+    - 代表条目选择优先级：来源权重（`arxiv > github_releases > rss`）+ 正文长度
+    - 未配置 `XCLAW_EMBED_API_KEY` 时提供清晰可控的降级模式（跳过语义聚类按单条建簇，并在统计中显式标记 `semantic_dedup=false`）
+* **验收测试**：同主题改写标题被归并到同一 `cluster` 且非代表条目置 `deduped`；跨天重跑命中缓存不重复调用 Embedding API；无关条目分入独立簇。
+
+#### 3.2 L1 轻量模型画像初筛（Cost-Aware Triage）
+* **新增/修改文件**：`src/xclaw/pipeline/triage.py`
+* **具体任务**：
+  - [x] 定义严格 Pydantic 输出模型 `TriageDecision`（`relevance: int [0..10]`、`novelty: int [0..10]`、`reason: str`、`tags: list[str]`）；由代码确定性计算综合分 `0.6 * relevance + 0.4 * novelty` 并与 `XCLAW_L1_MIN_SCORE`（默认 `6.5`）比较，避免模型算分幻觉
+  - [x] 构造画像与反馈上下文：读取 `config/profile.md`，并查询 `feedback_events` 最近点赞/点踩样本（最多各 5 条）作为 Few-shot 偏好锚点注入 L1 Prompt（为 Stage 4 飞书反馈闭环预留完整接口）
+  - [x] 通过 `ModelRouter.complete_structured(..., tier="fast", response_format={"type": "json_object"}, run_id=run_id)` 配合 `asyncio.Semaphore(4)` 并发打分；单条 `ValidationError`/`APIError` 仅将该条记为 `status='failed'`，不中断整批
+  - [x] 入库落盘 `raw_items.l1_score`、`l1_reason`；未过阈值置 `status='filtered'`，过阈值进入独立候选池，每轮按分数与 ID 降序截断 Top `XCLAW_L2_MAX_ITEMS`（默认 `8`）。`--limit` 只计算未评分新条目，超龄候选退出待研读池
+* **验收测试**：高分 AI Agent 条目与低分噪音能正确区分并落库 `l1_score`/`status`；单条解析失败不影响同批其余条目；`traces` 表准确记录 `tier="fast"` 用量。
+
+#### 3.3 L2 旗舰模型关联历史深度研读（RAG-before-Synthesis）与 Digest
+* **新增/修改文件**：`src/xclaw/pipeline/synthesize.py`、`src/xclaw/storage/vault.py`
+* **具体任务**：
+  - [ ] **RAG-before-Synthesis**：对每个入选高分簇，先用代表条目标题 + L1 标签调用 `db.search_fts(..., include_inbox=False, limit=3)` 检索已有历史笔记（Stage 4 平滑升级为混合检索），将 Top-3 相关历史笔记摘要注入 L2 上下文
+  - [ ] 定义 `SynthesizedNote` Pydantic Schema（`title`、`summary`、`key_takeaways`、`technical_analysis`、`comparison_with_existing`、`related_doc_ids`、`tags`），由 `ModelRouter.complete_structured(..., tier="strong", run_id=run_id)` 生成，要求当存在相关历史笔记时必须显式对比演进并给出 `related_doc_ids`
+  - [ ] 扩展 `MarkdownVault`：
+    - `write_note()`：以确定性 `doc_id = f"note-{item.url_hash[:12]}"` 写入 `vault/notes/YYYY-MM-DD/<doc_id>-<slug>.md`（含 YAML Frontmatter、同簇多来源链接、Obsidian 双向链接 `[[doc-xxx]]`），并入库 `documents(doc_tier='note', cluster_id=...)` 与 `chunks_fts`
+    - `write_digest()`：汇总本轮全部新笔记 + 漏斗各层统计（抓取/去重/L1 过滤/L2 研读/Token 费用），写入 `vault/digests/YYYY-MM-DD-<run_id>.md` 并入库 `documents(doc_tier='digest')`
+    - 完成后将对应 `raw_items` 置 `status='synthesized'`
+* **验收测试**：已有历史笔记 A 时喂入同主题新条目 B，验证 L2 请求包含笔记 A 上下文、生成的 Markdown 含双向链接 `[[doc-A]]`，写入 `vault/notes/` 和 `vault/digests/`，且默认 `xclaw search`（不加 `--include-inbox`）可立即命中新笔记。
+
+#### 3.4 Durable Execution（Checkpoint 断点续跑）与 Heartbeat 编排
+* **新增/修改文件**：`src/xclaw/pipeline/heartbeat.py`、`src/xclaw/storage/db.py`
+* **具体任务**：
+  - [ ] 在 `Database` 封装 Checkpoint 读写方法：`save_checkpoint(run_id, step_name, state)`、`load_checkpoints(run_id)`、`get_latest_resumable_run()`
+  - [ ] 实现 5 步持久化状态机（每步完成立即写入 `checkpoints` 表）：
+    1. `collect`：保存本轮纳入处理的 `raw_item_ids`（`xclaw digest` 模式可跳过网络抓取直接纳入库内 `status='new' AND l1_score IS NULL` 条目）
+    2. `dedup`：保存本轮产出的 `cluster_ids` 与去重计数
+    3. `triage`：保存已打分与入选的 `selected_cluster_ids`（依托 `l1_score IS NOT NULL` 断点跳过已打分条目）
+    4. `synthesize`：**逐簇落盘更新** `completed_clusters: {cluster_id: doc_id}`；若第 K 个簇崩溃，重启 `resume` 严格跳过前 K-1 个簇，绝不重复调 L2 模型
+    5. `digest`：保存 `digest_doc_id` 与路径，更新 `pipeline_runs.status = 'completed'`
+  - [ ] 复用 POSIX `fcntl.flock` 实现单实例心跳锁（`data/.heartbeat.lock`），防止定时任务重叠并发执行；支持单次执行与 `--loop` 间隔循环（响应 `SIGINT`/`SIGTERM` 优雅停止并保留断点）
+* **验收测试（核心必测）**：故障注入测试——模拟 L2 合成第 2 个簇时抛出异常，验证 `pipeline_runs.status='failed'`、第 1 篇已安全落盘；调用 `resume(run_id)` 后断言第 1 篇**零重复调用 L2**，剩余 2 篇与 Digest 完整产出且无重复文档。
+
+#### 3.5 配置项、CLI 命令与文档收口
+* **修改文件**：`src/xclaw/config.py`、`.env.example`、`src/xclaw/cli.py`、`tests/test_pipeline.py`、`docs/learn.md`、`README.md`
+* **具体任务**：
+  - [ ] `Settings` 与 `.env.example` 新增漏斗可调参数：`dedup_similarity_threshold`（0.86）、`dedup_window_days`（7）、`l1_min_score`（6.5）、`l2_max_items`（8）、`heartbeat_interval_minutes`（360）
+  - [ ] 新增 3 条 CLI 命令：
+    - `xclaw digest [--dry-run] [--limit N]`：对库内未处理条目跑 `L0 -> L1 -> L2 -> digest`（`--dry-run` 只跑 L0+L1 输出漏斗预览表，不花 L2 费用）
+    - `xclaw run-heartbeat [--loop] [--interval MINUTES]`：跑完整 `collect -> L0 -> L1 -> L2 -> digest`
+    - `xclaw resume [RUN_ID | --latest]`：从指定或最近一次失败/中断的 `run_id` 无损续跑
+  - [ ] 补全离线单元测试 `tests/test_pipeline.py` 与本地真实 35 条数据的端到端实测验证，并同步沉淀 `docs/learn.md` Stage 3 详解与面试 Q&A
+
+* **启动进度（2026-12-02）**：3.1、3.2 与 `xclaw digest --dry-run` 已实现。离线验证覆盖模型分批与 Trace、跨日向量缓存、聚类代表选择、L1 阈值与失败隔离。用 35 条现有原始条目和本地模拟 L1 端点跑通了 CLI 预览，并核对源库条目状态未被预览修改。真实 DeepSeek L1 校准在同一批 35 条记录上验证了评分锚点。最终 11 条通过、24 条过滤（68.6%）、8 条入选、3 条递延，维持 6.5 门槛。语义阈值 0.86 待 Embedding 联网实测。详见 [FIX-015](fix.md)。
+
+* **Stage 3 渐进开发与校准建议**：
+  1. 先完成 **3.1（Embedding + L0 语义聚类）** 与 **3.2（L1 画像初筛）**，并提前接好 `xclaw digest --dry-run`（仅执行 L0 + L1，打印聚类归并、每条 `relevance`/`novelty`/综合分与过滤理由，不调用 L2 模型）。
+  2. 直接用本地 `data/xclaw.db` 现成的 **35 条真实条目** 跑一轮 `--dry-run` 人工复核：检查 0.86 相似度阈值是否出现误合并或漏合并，检查 L1 打分分布、权重（`0.6 * relevance + 0.4 * novelty`）与 `XCLAW_L1_MIN_SCORE=6.5` 的过滤比例（目标过滤约 50%~80% 非核心条目），必要时先微调 Prompt 与默认阈值并写回配置。
+  3. 确认 L0/L1 漏斗效果稳定后，再推进 **3.3（L2 深度研读）** 与 **3.4（Checkpoint 断点续跑）**，既省 L2 Token 成本又能尽早收敛筛选质量。
+
+* **Stage 3 总体 DoD**：
+  1. 用现有 `data/xclaw.db` 里的 35 条真实条目跑通 `xclaw digest --dry-run` 与正式 `xclaw digest`，生成 `vault/notes/` 高质量笔记与 `vault/digests/` 日报，并在 `xclaw chat` 中能直接检索问答；
+  2. 故障注入测试证明 L2 中途崩溃后 `xclaw resume` 跳过已完成簇、零重复调用 L2 模型；
+  3. 全量 `pytest` 与 `ruff check` 通过。
 
 ---
 

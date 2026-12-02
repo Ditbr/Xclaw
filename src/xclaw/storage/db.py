@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import struct
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -13,6 +14,17 @@ from pathlib import Path
 from typing import Any
 
 from xclaw.models import DocumentRecord, RawItem, RawItemStatus, SourceConfig
+
+_RAW_EMBEDDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS raw_item_embeddings (
+    raw_item_id INTEGER NOT NULL REFERENCES raw_items(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL CHECK(dim > 0),
+    vector_blob BLOB NOT NULL CHECK(length(vector_blob) = 8 * dim),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (raw_item_id, model)
+);
+"""
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -58,6 +70,10 @@ CREATE TABLE IF NOT EXISTS raw_items (
     status TEXT NOT NULL DEFAULT 'new',
     l1_score REAL,
     l1_reason TEXT,
+    l1_relevance INTEGER,
+    l1_novelty INTEGER,
+    l1_tags_json TEXT,
+    l1_scored_at TEXT,
     cluster_id INTEGER REFERENCES clusters(id) ON DELETE SET NULL,
     FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE
 );
@@ -65,6 +81,10 @@ CREATE TABLE IF NOT EXISTS raw_items (
 CREATE INDEX IF NOT EXISTS idx_raw_items_status ON raw_items(status);
 CREATE INDEX IF NOT EXISTS idx_raw_items_source_published
     ON raw_items(source_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_raw_items_unscored
+    ON raw_items(id) WHERE status = 'new' AND l1_score IS NULL;
+CREATE INDEX IF NOT EXISTS idx_raw_items_l2_queue
+    ON raw_items(l1_score DESC, id DESC) WHERE status = 'new' AND l1_score IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS documents (
     doc_id TEXT PRIMARY KEY,
@@ -136,7 +156,7 @@ CREATE TABLE IF NOT EXISTS traces (
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
-"""
+""" + _RAW_EMBEDDINGS_SCHEMA
 
 _HAN_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 _INSERT_FTS_CHUNK = """
@@ -205,6 +225,14 @@ class Database:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.execute("BEGIN IMMEDIATE")
+            raw_columns = {row["name"] for row in conn.execute("PRAGMA table_info(raw_items)")}
+            for name, kind in (
+                ("l1_relevance", "INTEGER"), ("l1_novelty", "INTEGER"), ("l1_tags_json", "TEXT"),
+                ("l1_scored_at", "TEXT"),
+            ):
+                if name not in raw_columns:
+                    conn.execute(f"ALTER TABLE raw_items ADD COLUMN {name} {kind}")
+            self._migrate_raw_embeddings(conn)
             source_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
             if "enabled_override" not in source_columns:
                 conn.execute(
@@ -231,6 +259,24 @@ class Database:
             ).fetchone()
             if not fts or "content='chunks'" in fts["sql"]:
                 self._rebuild_fts(conn)
+
+    @staticmethod
+    def _migrate_raw_embeddings(conn: sqlite3.Connection) -> None:
+        primary_key = {
+            row["name"] for row in conn.execute("PRAGMA table_info(raw_item_embeddings)")
+            if row["pk"]
+        }
+        if primary_key == {"raw_item_id"}:
+            conn.execute("ALTER TABLE raw_item_embeddings RENAME TO raw_item_embeddings_legacy")
+            conn.execute(_RAW_EMBEDDINGS_SCHEMA)
+            conn.execute(
+                """
+                INSERT INTO raw_item_embeddings (raw_item_id, model, dim, vector_blob, created_at)
+                SELECT raw_item_id, model, dim, vector_blob, created_at
+                FROM raw_item_embeddings_legacy
+                """
+            )
+            conn.execute("DROP TABLE raw_item_embeddings_legacy")
 
     @staticmethod
     def _rebuild_fts(conn: sqlite3.Connection) -> None:
@@ -371,6 +417,223 @@ class Database:
                 (item.url_hash,),
             ).fetchone()
             return (int(existing["id"]) if existing else None), False
+
+    def list_raw_items(
+        self,
+        *,
+        status: RawItemStatus | None = None,
+        item_ids: list[int] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if item_ids is not None:
+            if not item_ids:
+                return []
+            clauses.append(f"id IN ({','.join('?' for _ in item_ids)})")
+            params.extend(item_ids)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM raw_items{where} ORDER BY id LIMIT ?",
+                (*params, -1 if limit is None else limit),
+            )
+            return [dict(row) for row in rows]
+
+    def get_raw_embeddings(self, item_ids: list[int], model: str) -> dict[int, tuple[float, ...]]:
+        if not item_ids:
+            return {}
+        placeholders = ",".join("?" for _ in item_ids)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT raw_item_id, dim, vector_blob FROM raw_item_embeddings
+                WHERE model = ? AND raw_item_id IN ({placeholders})
+                """,
+                (model, *item_ids),
+            )
+            return {
+                row["raw_item_id"]: struct.unpack(f"<{row['dim']}d", row["vector_blob"])
+                for row in rows
+            }
+
+    def save_raw_embeddings(self, model: str, vectors: dict[int, list[float]]) -> None:
+        now = _iso(datetime.now(UTC))
+        with self.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO raw_item_embeddings (raw_item_id, model, dim, vector_blob, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(raw_item_id, model) DO UPDATE SET dim = excluded.dim,
+                    vector_blob = excluded.vector_blob, created_at = excluded.created_at
+                """,
+                (
+                    (item_id, model, len(vector), struct.pack(f"<{len(vector)}d", *vector), now)
+                    for item_id, vector in vectors.items()
+                ),
+            )
+
+    @staticmethod
+    def recent_cluster_embeddings(
+        conn: sqlite3.Connection, model: str, cutoff: datetime
+    ) -> list[tuple[int, tuple[float, ...]]]:
+        rows = conn.execute(
+            """
+            SELECT clusters.id, embeddings.dim, embeddings.vector_blob
+            FROM clusters
+            JOIN raw_item_embeddings embeddings
+              ON embeddings.raw_item_id = clusters.representative_item_id
+            WHERE clusters.created_at >= ? AND embeddings.model = ?
+            ORDER BY clusters.id
+            """,
+            (_iso(cutoff), model),
+        )
+        return [
+            (row["id"], struct.unpack(f"<{row['dim']}d", row["vector_blob"])) for row in rows
+        ]
+
+    @staticmethod
+    def pending_cluster_representative(
+        conn: sqlite3.Connection, cluster_id: int
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT raw_items.id, raw_items.source_type, raw_items.content FROM clusters
+            JOIN raw_items ON raw_items.id = clusters.representative_item_id
+            WHERE clusters.id = ? AND raw_items.status = 'new' AND raw_items.l1_score IS NULL
+            """,
+            (cluster_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def assign_raw_cluster(
+        conn: sqlite3.Connection, item_id: int, cluster_id: int | None, now: datetime,
+        *, replace_representative: int | None = None,
+    ) -> int:
+        """Assign an eligible item inside the caller's write transaction."""
+        if cluster_id is None:
+            cluster_id = conn.execute(
+                "INSERT INTO clusters (representative_item_id, created_at) VALUES (?, ?)",
+                (item_id, _iso(now)),
+            ).lastrowid
+            status = RawItemStatus.NEW
+        else:
+            conn.execute(
+                "UPDATE clusters SET item_count = item_count + 1 WHERE id = ?", (cluster_id,)
+            )
+            status = RawItemStatus.DEDUPED
+            if replace_representative is not None:
+                conn.execute(
+                    "UPDATE raw_items SET status = 'deduped' WHERE id = ?",
+                    (replace_representative,),
+                )
+                conn.execute(
+                    "UPDATE clusters SET representative_item_id = ? WHERE id = ?",
+                    (item_id, cluster_id),
+                )
+                status = RawItemStatus.NEW
+        conn.execute(
+            "UPDATE raw_items SET cluster_id = ?, status = ? WHERE id = ?",
+            (cluster_id, status, item_id),
+        )
+        return int(cluster_id)
+
+    def list_triage_representatives(self, cluster_ids: list[int]) -> list[dict[str, Any]]:
+        if not cluster_ids:
+            return []
+        placeholders = ",".join("?" for _ in cluster_ids)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT raw_items.* FROM clusters
+                JOIN raw_items ON raw_items.id = clusters.representative_item_id
+                WHERE clusters.id IN ({placeholders})
+                  AND raw_items.status IN ('new', 'filtered', 'failed')
+                ORDER BY clusters.id
+                """,
+                cluster_ids,
+            )
+            return [dict(row) for row in rows]
+
+    def list_unscored_raw_items(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Read the new-item budget independently of the pending L2 queue."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM raw_items WHERE status = 'new' AND l1_score IS NULL "
+                "ORDER BY id LIMIT ?",
+                (-1 if limit is None else limit,),
+            )
+            return [dict(row) for row in rows]
+
+    def list_l2_candidates(
+        self, *, min_score: float, cutoff: datetime, limit: int
+    ) -> list[dict[str, Any]]:
+        """Rank active scored representatives and leave expired scores in storage."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT raw_items.* FROM raw_items
+                JOIN clusters ON clusters.id = raw_items.cluster_id
+                             AND clusters.representative_item_id = raw_items.id
+                WHERE raw_items.status = 'new' AND raw_items.l1_score >= ?
+                  AND COALESCE(raw_items.l1_scored_at, raw_items.fetched_at) >= ?
+                ORDER BY raw_items.l1_score DESC, raw_items.id DESC LIMIT ?
+                """,
+                (min_score, _iso(cutoff), limit),
+            )
+            return [dict(row) for row in rows]
+
+    def recent_feedback_examples(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                WITH recent AS (
+                    SELECT feedback_events.action,
+                           COALESCE(documents.title, raw_items.title, '') AS title,
+                           feedback_events.note,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY feedback_events.action
+                               ORDER BY feedback_events.created_at DESC, feedback_events.id DESC
+                           ) AS position
+                    FROM feedback_events
+                    LEFT JOIN documents ON documents.doc_id = feedback_events.doc_id
+                    LEFT JOIN raw_items ON raw_items.id = feedback_events.raw_item_id
+                    WHERE feedback_events.action IN ('like', 'dislike')
+                )
+                SELECT action, title, note FROM recent WHERE position <= 5
+                ORDER BY action, position
+                """
+            )
+            return [dict(row) for row in rows]
+
+    def save_triage_result(
+        self,
+        item_id: int,
+        *,
+        status: RawItemStatus,
+        score: float | None,
+        reason: str,
+        relevance: int | None = None,
+        novelty: int | None = None,
+        tags: list[str] | None = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE raw_items SET status = ?, l1_score = ?, l1_reason = ?, l1_relevance = ?,
+                    l1_novelty = ?, l1_tags_json = ?, l1_scored_at = ?
+                WHERE id = ? AND status = 'new' AND l1_score IS NULL
+                """,
+                (
+                    status, score, reason, relevance, novelty,
+                    json.dumps(tags or [], ensure_ascii=False),
+                    _iso(datetime.now(UTC)) if score is not None else None, item_id,
+                ),
+            )
 
     def get_inbox_metadata(self, raw_item_id: int) -> dict[str, Any]:
         """Return the persisted fields used to locate a duplicate item's Markdown file."""

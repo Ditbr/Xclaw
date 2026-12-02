@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     embed_api_key: str = ""
     embed_model: str = "BAAI/bge-m3"
 
+    dedup_similarity_threshold: float = Field(default=0.86, gt=0, le=1)
+    dedup_window_days: int = Field(default=7, ge=1)
+    l1_min_score: float = Field(default=6.5, ge=0, le=10)
+    l2_max_items: int = Field(default=8, ge=1)
+    l2_candidate_window_days: int = Field(default=30, ge=1)
+
     # Collector settings
     github_token: str = ""
     http_timeout_seconds: float = 20.0

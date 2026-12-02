@@ -31,6 +31,10 @@
 | [FIX-011](#fix-011-mcp-拼接工具名超过-64-字符会中断整个-server-发现) | P1 | `VERIFIED` | Tools / MCP | `mcp_{server}_{tool}` 超过 64 字符会触发 `ToolRegistry` 名称正则报错，导致整个 MCP Server 加载失败 | `src/xclaw/tools/mcp.py`, `src/xclaw/tools/registry.py` |
 | [FIX-012](#fix-012-contextmanager-落盘的-tool_outputs-临时文件缺少清理机制) | P2 | `VERIFIED` | Agent / Context | `data/tool_outputs/` 每次折叠创建 `delete=False` 文件且从未清理，长期常驻运行会导致磁盘持续增长 | `src/xclaw/agent/context.py`, `src/xclaw/agent/chat.py` |
 | [FIX-013](#fix-013-补齐-xclaw-chat-cli-入口单测并提交推送-stage-2-代码) | P2 | `VERIFIED` | CLI / Git | `tests/test_cli.py` 尚未覆盖 `xclaw chat` 参数校验与缺 Key 提示；Stage 2 新增改动尚未提交至 GitHub/Gitee | `tests/test_cli.py`, `git` |
+| [FIX-014](#fix-014-deferred-高分条目与未打分新条目共用-statusnew-可能导致新条目饥饿) | P1 | `VERIFIED` | Pipeline / Storage | 过 L1 阈值但被 `l2_max_items` 截断的条目仍为 `status='new'`，后续按 `id` 分批拉取时可能占满 `limit` 导致新抓取条目饥饿 | `src/xclaw/pipeline/triage.py`, `src/xclaw/storage/db.py` |
+| [FIX-015](#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑-dry-run-校准) | P1 | `VERIFIED` | Pipeline / Tuning | `run_triage` 直接读 `profile.md` 无缺失兜底；尚未用真实 L1/Embedding API 对本地 35 条真实条目跑 `--dry-run` 校准阈值与 Prompt | `src/xclaw/pipeline/triage.py`, `config/profile.md`, `src/xclaw/config.py` |
+| [FIX-016](#fix-016-l1_tags_json-缺少-ensure_ascii-且向量缓存表主键未区分-model) | P2 | `VERIFIED` | Storage / DB | `save_triage_result` 未传 `ensure_ascii=False` 影响中文标签可读性；`raw_item_embeddings` 主键未含 `model`，后续多模型对比会覆盖缓存 | `src/xclaw/storage/db.py` |
+| [FIX-017](#fix-017-提交并同步-stage-3132-阶段性改动至双端仓库) | P2 | `FIXED` | Engineering / Git | Stage 3.1/3.2 新增与修改文件尚未提交，需在校准与微调收口后打干净 Commit 并同步 GitHub/Gitee | `git` |
 
 ---
 
@@ -254,6 +258,75 @@
 * **验证计划**：
   * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
 * **修复结果**：CLI 离线回归已覆盖缺 Key、非法档位和空白单问。40 项测试、Ruff 和差异检查均通过，Stage 2 提交 `edf9951` 已同步到 GitHub 与 Gitee 的 `main`，工作区干净。
+
+---
+
+### FIX-014: `deferred` 高分条目与未打分新条目共用 `status='new'`，可能导致新条目饥饿
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/pipeline/triage.py:92-120`、`src/xclaw/storage/db.py:393-416`
+* **现象与复现**：
+  * 通过 `XCLAW_L1_MIN_SCORE` 但排在 Top `l2_max_items`（默认 8）之后的代表条目仍保持 `status='new'`（且 `l1_score IS NOT NULL`）。
+  * 进入 Stage 3.3/3.4 后，若每次执行 `xclaw digest --limit N` 按 `WHERE status='new' ORDER BY id LIMIT N` 拉取，较旧的未合成 `deferred` 条目会持续占据靠前的 `LIMIT` 名额，导致新采集条目被饥饿或反复挤占批次。
+* **根因分析**：
+  * Stage 3.1/3.2 仅实现了 `--dry-run` 预览，尚未接入 3.3 的 L2 消费闭环，未区分“待 L0/L1 处理的新条目（`status='new' AND l1_score IS NULL`）”与“已过 L1 待 L2 研读的候选池”。
+* **拟定修复方案**：
+  1. 在 `db.py` 明确区分“未打分新条目查询（`status='new' AND l1_score IS NULL`）”与“待 L2 候选池查询（`status='new' AND l1_score >= min_score ORDER BY l1_score DESC, id DESC`）”；
+  2. 结合 Stage 3.3/3.4 明确超龄 `deferred` 条目的过期归档策略，防止历史积压拖慢后续批次。
+* **验证计划**：
+  * 在 `tests/test_pipeline.py` 补充测试：构造 > `l2_max_items` 条高分旧条目 + 一批新采集条目，验证带 `--limit` 运行时新条目仍能正常进入 L0/L1 而不被旧 `deferred` 条目饿死。
+* **修复结果**：L0/L1 的 `--limit` 只计算未评分新条目。L2 另从已评分簇代表中按分数、ID 降序挑选，默认保留评分后 30 天，旧库无评分时间时用采集时间。超龄条目退出待研读池，原始数据和评分仍保留。回归验证了积压超过 L2 上限、同分排序和超龄排除。
+
+---
+
+### FIX-015: 补充 `profile.md` 缺失兜底，并用真实模型对本地 35 条数据跑 `--dry-run` 校准
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/pipeline/triage.py:53`、`config/profile.md`、`src/xclaw/config.py`
+* **现象与复现**：
+  * `run_triage()` 直接执行 `settings.profile_path.read_text(encoding="utf-8")`，若自定义环境未提供 `config/profile.md` 会直接抛出 `FileNotFoundError`。
+  * 目前 3.1/3.2 仅用本地模拟 L1 端点验证通过，尚未用真实 L1（及可选 Embedding）API 对 `data/xclaw.db` 现有的 35 条真实条目跑 `xclaw digest --dry-run` 校准默认阈值（`0.86` / `6.5`）与 Prompt。
+* **根因分析**：
+  * 首版优先保证了主链路与离线单测闭环，尚未做缺失文件防御及真实模型打分分布校准。
+* **拟定修复方案**：
+  1. 在 `triage.py` 为 `profile.md` 增加内置默认研究画像兜底（文件不存在或为空时回退默认值并保持可测试）。
+  2. 配置本地 `.env` 的 `XCLAW_L1_API_KEY`（及可选 `XCLAW_EMBED_API_KEY`），对本地 35 条真实数据运行 `uv run xclaw digest --dry-run`，复核：
+     * L0 聚簇结果与 0.86 相似度阈值是否误合并/漏合并；
+     * L1 `relevance`/`novelty`/综合分分布、过滤比例（目标 50%~80%）与 `reason` 质量；
+     * 如有偏差则微调 Prompt 或 `config.py` 默认阈值并记录校准数据。
+* **验证计划**：
+  * 补充缺失 `profile.md` 的单测；记录 35 条真实数据 `--dry-run` 的聚簇数、L1 通过数、过滤比例及实际 Token 消耗。
+* **修复结果**：缺失或空白画像回退到内置研究画像。使用本地 DeepSeek L1 对 35 条真实记录跑两次 `--dry-run`。基线 7 条入选、28 条过滤（80.0%），输入/输出 21,325/3,258 Token。加入评分锚点后 11 条通过，8 条入选、3 条递延、24 条过滤（68.6%），综合分 1.6–8.6，输入/输出 24,545/3,328 Token。MCP SDK v2.3.0 的兼容性变更从 6.4 分提升到 7.2 分，默认门槛保持 6.5。Embedding 未配置，L0 建 35 个单条簇，0.86 仅通过离线聚类回归验证。
+
+---
+
+### FIX-016: `l1_tags_json` 缺少 `ensure_ascii=False` 且向量缓存表主键未区分 `model`
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **影响位置**：`src/xclaw/storage/db.py:440-448`、`src/xclaw/storage/db.py:575`
+* **现象与复现**：
+  * `save_triage_result()` 写入 `l1_tags_json` 时调用 `json.dumps(tags or [])` 未设 `ensure_ascii=False`，中文标签在 SQLite 中存为 `\uXXXX` 转义串，与其他 `*_json` 列风格不一致。
+  * `raw_item_embeddings` 当前主键仅为 `raw_item_id`，后续在 Stage 5 Eval 中若切换不同 Embedding 模型做对比实验，后跑的模型会覆盖先跑模型的向量缓存。
+* **根因分析**：
+  * 序列化参数遗漏；向量缓存表初版按单模型设计。
+* **拟定修复方案**：
+  1. `save_triage_result()` 统一使用 `json.dumps(tags or [], ensure_ascii=False)`。
+  2. 将 `raw_item_embeddings` 主键升级为复合主键 `PRIMARY KEY (raw_item_id, model)`（兼容旧库无损迁移），支持多模型向量缓存共存。
+* **验证计划**：
+  * 在 `tests/test_storage.py` 或 `tests/test_pipeline.py` 验证中文标签明文落库，以及同一 `raw_item_id` 分别保存两个不同 `model` 向量后互不覆盖。
+* **修复结果**：中文标签以 Unicode 明文保存。向量缓存升级至 `PRIMARY KEY (raw_item_id, model)`，以事务迁移旧表并保留向量和时间戳。回归验证了重复初始化与多模型写入互不覆盖。
+
+---
+
+### FIX-017: 提交并同步 Stage 3.1/3.2 阶段性改动至双端仓库
+* **状态**：`FIXED` | **优先级**：`P2` | **发现日期**：2026-12-02
+* **影响位置**：Git 工作区（Stage 3.1/3.2 相关文件与 `docs/`）
+* **现象与复现**：
+  * 当前工作区存在 7 个修改文件以及 `src/xclaw/llm/embeddings.py`、`src/xclaw/pipeline/`、`tests/test_pipeline.py` 未提交。
+* **根因分析**：
+  * 处于 Stage 3 渐进开发中间态，尚未完成 3.1/3.2 校准与阶段提交。
+* **拟定修复方案**：
+  1. 完成 `FIX-014` ~ `FIX-016`（含真实 `--dry-run` 校准记录）后，运行全量 `pytest` 与 `ruff check`，整理清晰 Commit 推送至 GitHub 与 Gitee，再进入 Stage 3.3/3.4。
+* **验证计划**：
+  * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
+* **修复结果**：完成 35 条真实数据的 L1 预览校准。全量 49 项测试、Ruff 与差异检查通过，待核验双端提交同步。
 
 ---
 
