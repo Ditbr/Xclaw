@@ -49,9 +49,13 @@ async def run_collection(
     timeout_seconds: float = 20.0,
     max_concurrency: int = 4,
     write_vault: bool = True,
+    index_inbox: bool = False,
     client: httpx.AsyncClient | None = None,
 ) -> list[CollectionStats]:
     """Run all enabled collectors concurrently with semaphore throttling and DB persistence."""
+    if index_inbox and not write_vault:
+        raise ValueError("Indexing inbox requires writing the vault")
+    mode = "index" if index_inbox else "vault" if write_vault else "raw"
     run_id = f"collect-{uuid.uuid4().hex[:12]}"
     db.record_pipeline_run(run_id, "collect", "running")
 
@@ -68,19 +72,41 @@ async def run_collection(
         async with semaphore:
             try:
                 collector = registry.get(source.type)
-                items = await collector.fetch(source, http_client)
+                cache_key = None
+                repo_etags = None
+                if isinstance(collector, GitHubReleasesCollector):
+                    cache_key = collector.cache_key(source, mode)
+                    releases = await collector.fetch_releases(
+                        source, http_client, etags=db.get_source_etags(source.id, cache_key)
+                    )
+                    items = releases.items
+                    repo_etags = releases.etags
+                    stats.repo_errors = releases.repo_errors
+                    if stats.repo_errors and not repo_etags:
+                        stats.error = "All GitHub repository requests failed"
+                        return stats
+                else:
+                    items = await collector.fetch(source, http_client)
                 stats.fetched = len(items)
                 for item in items:
                     row_id, inserted = db.insert_raw_item(item)
                     if inserted:
                         stats.inserted += 1
-                        if write_vault:
-                            doc, chunks = vault.write_inbox_note(item, raw_item_id=row_id)
-                            db.upsert_document_with_chunks(doc, chunks)
-                            stats.vault_written += 1
                     else:
                         stats.skipped_duplicate += 1
-                db.mark_source_fetched(source.id)
+                    if row_id is None:
+                        raise RuntimeError(f"Could not store raw item {item.url}")
+                    if not write_vault:
+                        continue
+                    if not inserted:
+                        item = item.model_copy(update=db.get_inbox_metadata(row_id))
+                    needs_index = index_inbox and not db.has_document(vault.inbox_doc_id(item))
+                    if needs_index or not vault.inbox_path(item).is_file():
+                        doc, chunks = vault.write_inbox_note(item, raw_item_id=row_id)
+                        stats.vault_written += 1
+                        if needs_index:
+                            db.upsert_document_with_chunks(doc, chunks)
+                db.mark_source_fetched(source.id, cache_key=cache_key, repo_etags=repo_etags)
             except Exception as exc:
                 stats.error = f"{type(exc).__name__}: {exc}"
         return stats
@@ -103,7 +129,7 @@ async def run_collection(
         "inserted": sum(s.inserted for s in all_stats),
         "skipped_duplicate": sum(s.skipped_duplicate for s in all_stats),
         "vault_written": sum(s.vault_written for s in all_stats),
-        "errors": [s.model_dump() for s in all_stats if s.error],
+        "errors": [s.model_dump() for s in all_stats if s.error or s.repo_errors],
     }
     status = "completed" if not summary["errors"] else "completed_with_errors"
     db.record_pipeline_run(run_id, "collect", status, stats=summary)
