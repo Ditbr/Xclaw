@@ -460,6 +460,35 @@ class Database:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def record_trace(
+        self,
+        *,
+        run_id: str | None,
+        span_name: str,
+        model: str,
+        latency_ms: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_usd: float = 0.0,
+        status: str = "ok",
+        metadata: dict[str, Any],
+    ) -> None:
+        """Record metrics for a provider call."""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO traces (
+                    run_id, span_name, model, prompt_tokens, completion_tokens, cost_usd,
+                    latency_ms, status, meta_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id, span_name, model, prompt_tokens, completion_tokens, cost_usd,
+                    latency_ms, status, json.dumps(metadata), _iso(datetime.now(UTC)),
+                ),
+            )
+
     def record_pipeline_run(
         self,
         run_id: str,

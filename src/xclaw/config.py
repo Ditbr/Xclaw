@@ -29,10 +29,14 @@ class Settings(BaseSettings):
     l1_base_url: str = "https://api.deepseek.com/v1"
     l1_api_key: str = ""
     l1_model: str = "deepseek-chat"
+    l1_input_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    l1_output_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     l2_base_url: str = "https://api.deepseek.com/v1"
     l2_api_key: str = ""
     l2_model: str = "deepseek-reasoner"
+    l2_input_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    l2_output_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     embed_base_url: str = "https://api.siliconflow.cn/v1"
     embed_api_key: str = ""
