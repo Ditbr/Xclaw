@@ -102,9 +102,9 @@ class Heartbeat:
             yield
 
     async def run_once(
-        self, *, limit: int | None = None, digest_only: bool = False
+        self, *, limit: int | None = None, digest_only: bool = False, handle_signals: bool = True
     ) -> DigestResult:
-        with self._lock(), _handle_stop_signals():
+        with self._lock(), (_handle_stop_signals() if handle_signals else nullcontext()):
             return await self._start(limit, digest_only=digest_only)
 
     async def run_forever(
@@ -114,6 +114,7 @@ class Heartbeat:
         limit: int | None = None,
         on_result: Callable[[DigestResult], Awaitable[None] | None] | None = None,
         handle_signals: bool = True,
+        lock_between_runs: bool = True,
     ) -> None:
         interval = (
             self.settings.heartbeat_interval_minutes
@@ -122,9 +123,13 @@ class Heartbeat:
         )
         if interval < 1:
             raise ValueError("Heartbeat interval must be at least one minute.")
-        with self._lock(), (_handle_stop_signals() if handle_signals else nullcontext()):
+        with (
+            self._lock() if lock_between_runs else nullcontext(),
+            _handle_stop_signals() if handle_signals else nullcontext(),
+        ):
             while True:
-                result = await self._start(limit, digest_only=False)
+                with nullcontext() if lock_between_runs else self._lock():
+                    result = await self._start(limit, digest_only=False)
                 if on_result is not None:
                     delivery = on_result(result)
                     if inspect.isawaitable(delivery):

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from sqlite3 import IntegrityError
 
 import pytest
 
 from xclaw.models import (
     DocumentRecord,
+    DocumentTier,
     RawItem,
     SourceConfig,
     SourceType,
@@ -154,6 +156,72 @@ def test_existing_index_is_rebuilt_and_legacy_inbox_is_hidden(tmp_path: Path) ->
     assert [row["doc_id"] for row in db.search_fts("替换")] == ["old-note"]
     remaining = db.search_fts("信息情报", include_inbox=True)
     assert [row["doc_id"] for row in remaining] == ["old-digest"]
+
+
+def test_chat_memory_and_app_settings_migrate_idempotently(tmp_path: Path) -> None:
+    db = Database(tmp_path / "db.sqlite")
+    with db.connect() as conn:
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("DROP TABLE chat_messages")
+        conn.execute("DROP TABLE app_settings")
+    db.init_schema()
+
+    first = db.append_chat_message("one", "user", "你好")
+    second = db.append_chat_message("one", "assistant", "欢迎")
+    assert first < second
+    db.append_chat_turn("two", "Question", "Answer")
+    db.append_chat_turn("one", "Another question", "Another answer")
+    with pytest.raises(IntegrityError):
+        db.append_chat_message("one", "system", "invalid role")
+    db.set_app_setting("profile_override", "Old profile")
+    db.set_app_setting("profile_override", "New profile")
+
+    db.init_schema()
+    reopened = Database(db.db_path)
+    assert reopened.get_app_setting("profile_override") == "New profile"
+    assert reopened.delete_app_setting("profile_override") is True
+    assert reopened.delete_app_setting("profile_override") is False
+    assert reopened.get_app_setting("profile_override") is None
+    assert reopened.list_recent_chat_messages("one", limit=3) == [
+        {"role": "assistant", "content": "欢迎"},
+        {"role": "user", "content": "Another question"},
+        {"role": "assistant", "content": "Another answer"},
+    ]
+    assert reopened.list_recent_chat_messages("one", limit=0) == []
+    assert reopened.clear_chat_messages("one") == 4
+    assert reopened.clear_chat_messages("one") == 0
+    assert len(reopened.list_recent_chat_messages("two")) == 2
+
+
+def test_latest_digest_uses_creation_time_and_digest_tier(tmp_path: Path) -> None:
+    db = Database(tmp_path / "db.sqlite")
+    db.init_schema()
+    assert db.get_latest_digest() is None
+    newest = DocumentRecord(
+        doc_id="digest-new",
+        doc_tier="digest",
+        title="Newest",
+        source_type="digest",
+        source_url="",
+        summary="Summary",
+        body_markdown="Content",
+        tags=["digest"],
+        vault_path="digests/new.md",
+        created_at=datetime(2026, 12, 2, tzinfo=UTC),
+    )
+    older = newest.model_copy(
+        update={"doc_id": "digest-old", "created_at": datetime(2026, 12, 1, tzinfo=UTC)}
+    )
+    note = newest.model_copy(
+        update={
+            "doc_id": "note-new",
+            "doc_tier": DocumentTier.NOTE,
+            "created_at": datetime(2026, 12, 3, tzinfo=UTC),
+        }
+    )
+    for doc in (newest, older, note):
+        db.upsert_document_with_chunks(doc, [])
+    assert db.get_latest_digest() == newest
 
 
 def test_chunk_text_splits_long_content_with_overlap() -> None:

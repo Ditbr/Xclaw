@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from xclaw.config import Settings, load_sources
+from xclaw.agent.rag import AgenticRAG
+from xclaw.config import (
+    FEISHU_DIGEST_CHAT_KEY,
+    PROFILE_OVERRIDE_KEY,
+    Settings,
+    load_effective_profile,
+    load_sources,
+)
 from xclaw.llm.embeddings import EmbeddingProvider
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, RetrievalMode
 from xclaw.tools.registry import ToolError, ToolRegistry
+
+if TYPE_CHECKING:
+    from xclaw.llm.router import ModelRouter
+
+PROFILE_MAX_LENGTH = 4000
 
 
 class ToolArguments(BaseModel):
@@ -45,6 +57,41 @@ class FeedbackArguments(ToolArguments):
     note: Annotated[str, Field(max_length=300)] = ""
 
 
+class ProfileArguments(ToolArguments):
+    content: Annotated[str, Field(min_length=1, max_length=PROFILE_MAX_LENGTH)]
+
+
+class KnowledgeQuestion(ToolArguments):
+    question: Annotated[str, Field(min_length=1)]
+
+
+def manage_sources(db: Database, sources_path: Path, args: SourceArguments) -> list[dict] | dict:
+    sources = {source.id: source for source in load_sources(sources_path)}
+    if args.action == "list":
+        return [
+            {
+                "id": source.id,
+                "name": source.name,
+                "type": source.type.value,
+                "enabled": db.upsert_source(source),
+            }
+            for source in sources.values()
+        ]
+    if args.source_id not in sources:
+        raise ToolError("Provide an existing source_id")
+    source = sources[args.source_id]
+    db.upsert_source(source)
+    override = {"enable": True, "disable": False, "reset": None}[args.action]
+    db.set_source_enabled(source, override)
+    return {"id": source.id, "enabled": source.enabled if override is None else override}
+
+
+def save_profile_override(db: Database, content: str) -> None:
+    if not content.strip() or len(content) > PROFILE_MAX_LENGTH:
+        raise ToolError(f"Profile must contain 1 to {PROFILE_MAX_LENGTH} characters")
+    db.set_app_setting(PROFILE_OVERRIDE_KEY, content.strip())
+
+
 def register_knowledge_tools(
     registry: ToolRegistry,
     db: Database,
@@ -52,8 +99,10 @@ def register_knowledge_tools(
     *,
     settings: Settings | None = None,
     provider: EmbeddingProvider | None = None,
+    channel: str = "cli",
+    retriever: HybridRetriever | None = None,
 ) -> None:
-    retriever = HybridRetriever(db, settings or Settings(_env_file=None))
+    retriever = retriever or HybridRetriever(db, settings or Settings(_env_file=None))
 
     async def search(args: SearchArguments) -> list[dict]:
         if args.mode == "vector" and provider is None:
@@ -88,30 +137,13 @@ def register_knowledge_tools(
         return db.list_recent_items(args.limit)
 
     async def manage(args: SourceArguments) -> list[dict] | dict:
-        sources = {source.id: source for source in load_sources(sources_path)}
-        if args.action == "list":
-            return [
-                {
-                    "id": source.id,
-                    "name": source.name,
-                    "type": source.type.value,
-                    "enabled": db.upsert_source(source),
-                }
-                for source in sources.values()
-            ]
-        if args.source_id not in sources:
-            raise ToolError("Provide an existing source_id")
-        source = sources[args.source_id]
-        db.upsert_source(source)
-        override = {"enable": True, "disable": False, "reset": None}[args.action]
-        db.set_source_enabled(source, override)
-        return {"id": source.id, "enabled": source.enabled if override is None else override}
+        return manage_sources(db, sources_path, args)
 
     async def feedback(args: FeedbackArguments) -> dict:
         if db.get_document(args.doc_id, include_inbox=True) is None:
             raise ToolError(f"Unknown document ID: {args.doc_id}")
         event_id = db.record_feedback(
-            doc_id=args.doc_id, action=args.action, channel="cli", note=args.note
+            doc_id=args.doc_id, action=args.action, channel=channel, note=args.note
         )
         return {"event_id": event_id, "doc_id": args.doc_id, "action": args.action}
 
@@ -143,4 +175,67 @@ def register_knowledge_tools(
         "Record user feedback (like, dislike, or bookmark) on a document ID.",
         FeedbackArguments,
         feedback,
+    )
+
+
+def register_assistant_tools(
+    registry: ToolRegistry,
+    db: Database,
+    settings: Settings,
+    router: ModelRouter,
+    *,
+    retriever: HybridRetriever,
+    provider: EmbeddingProvider | None = None,
+) -> None:
+    async def system_status(args: ToolArguments) -> dict:
+        stats = db.get_stats()
+        return {
+            "sources_count": stats["sources_count"],
+            "raw_items_count": stats["raw_items_count"],
+            "documents_count": stats["documents_count"],
+            "chunks_count": stats["chunks_count"],
+            "bound_digest_chat": bool(
+                settings.feishu_default_chat_id.strip()
+                or (db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) or "").strip()
+            ),
+        }
+
+    async def read_profile(args: ToolArguments) -> str:
+        return load_effective_profile(settings, db)
+
+    async def update_profile(args: ProfileArguments) -> dict:
+        save_profile_override(db, args.content)
+        return {"updated": True}
+
+    async def ask_knowledge_base(args: KnowledgeQuestion) -> dict:
+        rag = AgenticRAG(db, router, settings, retriever=retriever)
+        grounded = await rag.answer(args.question, provider=provider)
+        return {
+            "answer": grounded.answer,
+            "citations": [
+                source for source in grounded.sources if source["doc_id"] in grounded.cited_doc_ids
+            ],
+            "doc_ids": grounded.cited_doc_ids,
+        }
+
+    registry.register(
+        "get_system_status",
+        "Show knowledge-base counts and whether digest delivery has a chat destination.",
+        ToolArguments,
+        system_status,
+    )
+    registry.register(
+        "read_profile", "Read the current user interest profile.", ToolArguments, read_profile
+    )
+    registry.register(
+        "update_profile",
+        "Replace the interest profile only when the user explicitly requests a change.",
+        ProfileArguments,
+        update_profile,
+    )
+    registry.register(
+        "ask_knowledge_base",
+        "Run multi-hop retrieval and grounded synthesis for a complex knowledge-base question.",
+        KnowledgeQuestion,
+        ask_knowledge_base,
     )

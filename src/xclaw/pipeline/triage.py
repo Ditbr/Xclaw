@@ -6,12 +6,11 @@ import asyncio
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from xclaw.config import Settings
+from xclaw.config import Settings, load_effective_profile
 from xclaw.models import RawItemStatus
 from xclaw.storage.db import Database
 
@@ -25,13 +24,6 @@ DEFAULT_PROFILE = (
     "long-term memory, agentic RAG, model evaluation and reproducible implementation results. "
     "Deprioritize general technology news, marketing and releases with no relevant changes."
 )
-
-
-def _read_profile(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8").strip() or DEFAULT_PROFILE
-    except FileNotFoundError:
-        return DEFAULT_PROFILE
 
 
 class TriageDecision(BaseModel):
@@ -67,7 +59,7 @@ async def run_triage(
         item for item in items if item["status"] == RawItemStatus.NEW and item["l1_score"] is None
     ]
     if pending:
-        profile = _read_profile(settings.profile_path)
+        profile = load_effective_profile(settings, db) or DEFAULT_PROFILE
         feedback = db.recent_feedback_examples()
         system = (
             "Score the item from 0 to 10 for relevance to the user profile and novelty. "

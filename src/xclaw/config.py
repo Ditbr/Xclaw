@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from xclaw.models import SourceConfig, SourcesFile
+
+if TYPE_CHECKING:
+    from xclaw.storage.db import Database
+
+PROFILE_OVERRIDE_KEY = "profile_override"
+FEISHU_DIGEST_CHAT_KEY = "feishu_digest_chat_id"
 
 
 def has_api_key(value: str) -> bool:
@@ -83,6 +90,18 @@ class Settings(BaseSettings):
         (self.vault_dir / "inbox").mkdir(parents=True, exist_ok=True)
         (self.vault_dir / "notes").mkdir(parents=True, exist_ok=True)
         (self.vault_dir / "digests").mkdir(parents=True, exist_ok=True)
+
+
+def load_effective_profile(settings: Settings, db: Database | None = None) -> str:
+    """Prefer a runtime override to the profile in the config directory."""
+    if db is not None:
+        override = db.get_app_setting(PROFILE_OVERRIDE_KEY)
+        if override and override.strip():
+            return override.strip()
+    try:
+        return settings.profile_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
 
 
 def load_sources(path: Path) -> list[SourceConfig]:

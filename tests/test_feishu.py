@@ -6,16 +6,20 @@ import signal
 from datetime import UTC, datetime
 
 import pytest
+from test_agent import ScriptedRouter, call_chunks, choice
+from test_rag import ScriptedRouter as RAGRouter
 
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.channels import feishu
 from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_digest_card
 from xclaw.config import Settings
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig
-from xclaw.pipeline.heartbeat import DigestResult, Heartbeat
+from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
+from xclaw.tools.knowledge import register_assistant_tools
+from xclaw.tools.registry import ToolRegistry
 
 
 class Messenger:
@@ -40,12 +44,17 @@ def workspace(tmp_path):
         _env_file=None,
         data_dir=tmp_path / "data",
         vault_dir=tmp_path / "vault",
+        sources_config=tmp_path / "sources.yaml",
+        profile_path=tmp_path / "profile.md",
         feishu_default_chat_id=" default-chat ",
         embed_api_key="",
         retrieval_time_decay_weight=0,
     )
     db = Database(settings.db_path)
     db.init_schema()
+    settings.sources_config.write_text(
+        "sources:\n  - id: demo\n    name: Demo\n    type: rss\n", encoding="utf-8"
+    )
     source = SourceConfig(id="demo", name="Demo", type="rss")
     db.upsert_source(source)
     raw_id, _ = db.insert_raw_item(
@@ -162,12 +171,281 @@ async def test_text_commands_mentions_dedup_and_rag_reply(workspace, monkeypatch
     assert await send("6", "/like note-missing")
     assert "未找到" in messenger.texts[-1][1]
     assert await send("7", f"/dive {note.doc_id}")
-    assert await send("8", "How does @_user_1 replay work?")
+    assert await send("usage", "/ask")
+    assert "用法" in messenger.texts[-1][1]
+    assert await send("8", "/ask How does @_user_1 replay work?")
     assert calls == [("dive", note.doc_id), ("answer", "How does replay work?")]
     assert [message_id for message_id, _ in messenger.replies] == ["7", "8"]
     for _, card in messenger.replies:
         assert f"[{note.doc_id}]" in card["elements"][0]["content"]
     assert db.get_feedback_scores([note.doc_id]) == {note.doc_id: 0}
+    assert not db.list_recent_chat_messages("chat")
+
+
+async def test_ask_uses_strict_rag_and_repairs_citation(workspace):
+    db, settings, [note, _] = workspace
+    settings.l1_api_key = "offline-fast"
+    settings.l2_api_key = "offline-strong"
+    router = RAGRouter(
+        plans=[{"sub_queries": ["cursor"]}, {"sufficient": True}],
+        answers=[f"Use [{note.doc_id}] and [doc-fake].", f"Use [{note.doc_id}]."],
+    )
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+    assert await service.handle_text_message(chat_id="chat", message_id="ask", text="/ask cursor?")
+    [(_, card)] = messenger.replies
+    assert card["elements"][0]["content"] == f"Use [{note.doc_id}]."
+    assert "100%" in card["elements"][-1]["elements"][0]["content"]
+    assert len(router.requests) == 4
+    assert not db.list_recent_chat_messages("chat")
+
+
+async def test_assistant_tools_and_memory_survive_restart(workspace):
+    db, settings, [note, _] = workspace
+    note.body_markdown = "回放详情" * 2000
+    db.upsert_document_with_chunks(note, ["Cursor replay"])
+    router = ScriptedRouter(
+        [
+            call_chunks("get_document", json.dumps({"doc_id": note.doc_id}), "read"),
+            call_chunks(
+                "record_feedback", json.dumps({"doc_id": note.doc_id, "action": "like"}), "fb"
+            ),
+            [choice({"content": f"使用回放 [{note.doc_id}]。"}, "stop")],
+            [choice({"content": "上一轮聊的是游标回放。"}, "stop")],
+            [choice({"content": "你好！"}, "stop")],
+            [choice({"content": "我们可以开始新话题。"}, "stop")],
+        ]
+    )
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+    first = "帮我查一下回放，并给第一条笔记点赞"
+    assert await service.handle_text_message(chat_id="chat", message_id="1", text=first)
+    _, card = messenger.replies[0]
+    [row] = [element for element in card["elements"] if element["tag"] == "action"]
+    assert row["actions"][0]["value"]["doc_id"] == note.doc_id
+    messages, options = router.requests[0]
+    assert messages[0]["role"] == "system" and "飞书" in messages[0]["content"]
+    assert options["tier"] == "fast"
+    assert {tool["function"]["name"] for tool in options["tools"]} == {
+        "search_knowledge", "get_document", "list_recent_items", "manage_sources",
+        "record_feedback", "get_system_status", "read_profile", "update_profile",
+        "ask_knowledge_base", "read_tool_output",
+    }
+    assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
+    assert not list((settings.data_dir / "tool_outputs").iterdir())
+    with db.connect() as conn:
+        assert conn.execute("SELECT channel FROM feedback_events").fetchone()["channel"] == "feishu"
+
+    restarted = FeishuBotService(Database(settings.db_path), settings, messenger, router=router)
+    assert await restarted.handle_text_message(chat_id="chat", message_id="2", text="上一轮呢？")
+    assert router.requests[3][0][1:] == [
+        {"role": "user", "content": first},
+        {"role": "assistant", "content": f"使用回放 [{note.doc_id}]。"},
+        {"role": "user", "content": "上一轮呢？"},
+    ]
+    assert await restarted.handle_text_message(chat_id="other", message_id="3", text="你好")
+    assert router.requests[4][0][1:] == [{"role": "user", "content": "你好"}]
+    assert await restarted.handle_text_message(chat_id="chat", message_id="4", text="/clear")
+    assert await restarted.handle_text_message(chat_id="chat", message_id="5", text="还记得吗？")
+    assert router.requests[5][0][1:] == [{"role": "user", "content": "还记得吗？"}]
+    assert len(db.list_recent_chat_messages("chat")) == 2
+    assert len(db.list_recent_chat_messages("other")) == 2
+
+
+async def test_turns_serialize_per_chat_while_other_chats_continue(workspace, monkeypatch):
+    db, settings, _ = workspace
+    service = FeishuBotService(db, settings, Messenger())
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def run(chat_id, question):
+        calls.append(question)
+        if question == "first":
+            started.set()
+            await release.wait()
+        if question == "second":
+            assert db.list_recent_chat_messages(chat_id)[-1]["content"] == "answer first"
+        return f"answer {question}"
+
+    monkeypatch.setattr(service, "_run_agent", run)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        group.create_task(
+            service.handle_text_message(chat_id="chat", message_id="1", text="first")
+        )
+        await started.wait()
+        group.create_task(
+            service.handle_text_message(chat_id="chat", message_id="2", text="second")
+        )
+        await service.handle_text_message(chat_id="other", message_id="3", text="independent")
+        assert calls == ["first", "independent"]
+        release.set()
+    assert calls == ["first", "independent", "second"]
+    assert len(db.list_recent_chat_messages("chat")) == 4
+
+
+async def test_assistant_operational_tools_and_rag_delegation(workspace):
+    db, settings, [note, _] = workspace
+    settings.feishu_default_chat_id = ""
+    db.set_app_setting("feishu_digest_chat_id", "chat")
+    settings.l1_api_key = "offline-fast"
+    router = RAGRouter(
+        plans=[{"sub_queries": ["cursor"]}, {"sufficient": True}],
+        answers=[f"Use [{note.doc_id}]."],
+    )
+    registry = ToolRegistry()
+    register_assistant_tools(
+        registry, db, settings, router, retriever=HybridRetriever(db, settings)
+    )
+    status = await registry.call("get_system_status", {})
+    assert status["result"] == {
+        "sources_count": 1,
+        "raw_items_count": 1,
+        "documents_count": 2,
+        "chunks_count": 2,
+        "bound_digest_chat": True,
+    }
+    assert (await registry.call("read_profile", {}))["result"] == ""
+    for invalid in ("", "  ", "长" * 4001):
+        assert not (await registry.call("update_profile", {"content": invalid}))["ok"]
+    assert (await registry.call("update_profile", {"content": "多轮对话"}))["ok"]
+    assert (await registry.call("read_profile", {}))["result"] == "多轮对话"
+    result = (await registry.call("ask_knowledge_base", {"question": "cursor?"}))["result"]
+    assert result["answer"] == f"Use [{note.doc_id}]."
+    assert result["doc_ids"] == [note.doc_id]
+    assert [entry["source_url"] for entry in result["citations"]] == [note.source_url]
+
+
+async def test_assistant_only_persists_delivered_turns_with_chat_ids(workspace, monkeypatch):
+    db, settings, _ = workspace
+    router = ScriptedRouter(
+        [
+            [choice({"content": "Incomplete"}, "length")],
+            [choice({"content": "Undelivered"}, "stop")],
+            [choice({"content": "No chat ID"}, "stop")],
+        ]
+    )
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+    assert await service.handle_text_message(chat_id="chat", message_id="1", text="first")
+    assert "暂时无法完成回答" in messenger.texts[-1][1]
+
+    def failed_delivery(message_id, card):
+        raise RuntimeError("delivery failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(messenger, "reply_card", failed_delivery)
+        with pytest.raises(RuntimeError, match="delivery failed"):
+            await service.handle_text_message(chat_id="chat", message_id="2", text="second")
+    assert await service.handle_text_message(chat_id="", message_id="3", text="third")
+    assert len(messenger.replies) == 1
+    assert not db.list_recent_chat_messages("chat")
+    assert not db.list_recent_chat_messages("")
+
+
+async def test_operational_commands(workspace):
+    db, settings, notes = workspace
+    settings.profile_path.write_text("来自文件的画像", encoding="utf-8")
+    settings.profile_path.chmod(0o444)
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+
+    async def send(text, chat_id="chat"):
+        message_id = str(len(messenger.texts) + len(messenger.replies))
+        assert await service.handle_text_message(chat_id=chat_id, message_id=message_id, text=text)
+
+    await send("/help")
+    assert "/collect" in messenger.replies[-1][1]["elements"][0]["content"]
+    await send("/bind", chat_id="")
+    assert "chat_id" in messenger.texts[-1][1]
+    await send("/bind")
+    assert db.get_app_setting("feishu_digest_chat_id") == "chat"
+    await send("/unbind")
+    assert db.get_app_setting("feishu_digest_chat_id") is None
+    await send("/digest")
+    assert "暂无" in messenger.texts[-1][1]
+    doc, chunks = MarkdownVault(settings.vault_dir).build_digest(
+        "hb-offline", notes, DigestStats(synthesized=2), now=datetime.now(UTC)
+    )
+    db.upsert_document_with_chunks(doc, chunks)
+    await send("/digest")
+    body = messenger.replies[-1][1]["elements"][0]["content"]
+    assert "Funnel stats" in body and doc.summary in body
+    assert "doc_tier: digest" not in body
+
+    await send("/profile")
+    assert messenger.texts[-1][1] == "来自文件的画像"
+    await send("/profile 跟踪记忆系统\n关注向量检索")
+    await send("/profile")
+    assert messenger.texts[-1][1] == "跟踪记忆系统\n关注向量检索"
+    await send("/profile " + "长" * 4001)
+    assert "4000" in messenger.texts[-1][1]
+    assert db.get_app_setting("profile_override") == "跟踪记忆系统\n关注向量检索"
+    assert settings.profile_path.read_text(encoding="utf-8") == "来自文件的画像"
+
+    for command, expected in (
+        ("/sources", "Demo · 已启用"),
+        ("/sources disable demo", "已禁用"),
+        ("/sources", "Demo · 已禁用"),
+        ("/sources enable demo", "已启用"),
+        ("/sources disable demo", "已禁用"),
+        ("/sources reset demo", "已启用"),
+        ("/sources enable missing", "检查信源 ID"),
+        ("/sources reset", "用法"),
+    ):
+        await send(command)
+        assert expected in messenger.texts[-1][1]
+    assert not db.list_recent_chat_messages("chat")
+
+
+@pytest.mark.parametrize("outcome", ["notes", "empty", "busy"])
+async def test_collect_acknowledges_before_bounded_background_run(workspace, monkeypatch, outcome):
+    db, settings, notes = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    started, release = asyncio.Event(), asyncio.Event()
+    answering, finish_answer = asyncio.Event(), asyncio.Event()
+
+    async def run_agent(chat_id, question):
+        answering.set()
+        await finish_answer.wait()
+        return "Chat reply"
+
+    async def run_once(self, *, limit, handle_signals):
+        assert limit == 10 and handle_signals is False
+        assert messenger.texts == [("collect", "正在触发采集与情报漏斗，完成后自动推送结果...")]
+        started.set()
+        await release.wait()
+        if outcome == "busy":
+            raise HeartbeatBusy("offline busy")
+        return digest(notes if outcome == "notes" else [])
+
+    monkeypatch.setattr(Heartbeat, "run_once", run_once)
+    monkeypatch.setattr(service, "_run_agent", run_agent)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        group.create_task(service.handle_text_message(chat_id="chat", message_id="chat", text="hi"))
+        await answering.wait()
+        assert await service.handle_text_message(
+            chat_id="chat", message_id="collect", text="/collect"
+        )
+        await started.wait()
+        [task] = service._background_tasks
+        assert not messenger.cards and not messenger.replies
+        release.set()
+        await task
+        finish_answer.set()
+    if outcome == "notes":
+        [(target, card)] = messenger.cards
+        assert target == "chat" and "2 篇新笔记" in card["header"]["title"]["content"]
+    else:
+        assert not messenger.cards
+        assert ("没有新增" if outcome == "empty" else "正在运行") in messenger.texts[-1][1]
+
+
+def test_agent_card_truncates_long_markdown():
+    text = "代码如下\n\n```python\n" + "中" * 5000 + "\n```"
+    card = feishu.build_agent_reply_card(text)
+    body = card["elements"][0]["content"]
+    assert len(body) <= 3500 and body.endswith("\n```\n\n…")
 
 
 async def test_card_feedback_is_idempotent_and_shifts_retrieval_and_l1(workspace):
@@ -260,11 +538,14 @@ def test_push_digest_requires_notes_and_a_target(workspace):
     messenger = Messenger()
     service = FeishuBotService(db, settings, messenger)
     assert not service.push_digest(digest([]))
+    db.set_app_setting("feishu_digest_chat_id", "bound-chat")
     assert service.push_digest(digest(notes))
     assert service.push_digest(digest(notes), chat_id="override")
     settings.feishu_default_chat_id = ""
+    assert service.push_digest(digest(notes), chat_id=" ")
+    db.delete_app_setting("feishu_digest_chat_id")
     assert not service.push_digest(digest(notes))
-    assert [chat for chat, _ in messenger.cards] == ["default-chat", "override"]
+    assert [chat for chat, _ in messenger.cards] == ["default-chat", "override", "bound-chat"]
 
 
 async def test_openapi_messenger_builds_send_and_reply_requests(monkeypatch):
@@ -306,8 +587,11 @@ def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch):
     original_handler = signal.getsignal(signal.SIGTERM)
     monkeypatch.setattr(feishu, "LarkAPIMessenger", lambda *a, **kw: messenger)
 
-    async def run_heartbeat(self, *, interval_minutes, on_result, handle_signals):
+    async def run_heartbeat(
+        self, *, interval_minutes, on_result, handle_signals, lock_between_runs
+    ):
         assert interval_minutes == 5 and handle_signals is False
+        assert lock_between_runs is False
         try:
             await on_result(digest([note]))
             calls.append("heartbeat")

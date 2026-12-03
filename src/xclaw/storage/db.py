@@ -199,6 +199,21 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     UNIQUE(run_id, step_name)
 );
 
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON chat_messages(chat_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT,
@@ -213,6 +228,10 @@ CREATE TABLE IF NOT EXISTS traces (
     created_at TEXT NOT NULL
 );
 """ + _RAW_EMBEDDINGS_SCHEMA
+
+_INSERT_CHAT_MESSAGE = """
+    INSERT INTO chat_messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)
+"""
 
 _HAN_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 _INSERT_FTS_CHUNK = """
@@ -266,6 +285,12 @@ def raw_item_from_row(row: Mapping[str, Any]) -> RawItem:
             "extra": json.loads(row["extra_json"]),
         }
     )
+
+
+def _document_from_row(row: sqlite3.Row | None) -> DocumentRecord | None:
+    if row is None:
+        return None
+    return DocumentRecord.model_validate({**dict(row), "tags": json.loads(row["tags_json"])})
 
 
 class Database:
@@ -1056,9 +1081,15 @@ class Database:
     def get_document_record(self, doc_id: str) -> DocumentRecord | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-        if row is None:
-            return None
-        return DocumentRecord.model_validate({**dict(row), "tags": json.loads(row["tags_json"])})
+        return _document_from_row(row)
+
+    def get_latest_digest(self) -> DocumentRecord | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM documents WHERE doc_tier = 'digest' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        return _document_from_row(row)
 
     def get_cluster_representative(self, cluster_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -1250,6 +1281,56 @@ class Database:
                 (limit,),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def append_chat_message(self, chat_id: str, role: str, content: str) -> int:
+        with self.connect() as conn:
+            cursor = conn.execute(
+                _INSERT_CHAT_MESSAGE, (chat_id, role, content, _iso(datetime.now(UTC)))
+            )
+            assert cursor.lastrowid is not None
+            return cursor.lastrowid
+
+    def append_chat_turn(self, chat_id: str, question: str, answer: str) -> None:
+        """Persist a complete turn atomically."""
+        now = _iso(datetime.now(UTC))
+        with self.connect() as conn:
+            conn.executemany(
+                _INSERT_CHAT_MESSAGE,
+                [(chat_id, "user", question, now), (chat_id, "assistant", answer, now)],
+            )
+
+    def list_recent_chat_messages(self, chat_id: str, limit: int = 12) -> list[dict[str, str]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT role, content FROM chat_messages WHERE chat_id = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (chat_id, max(0, limit)),
+            ).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def clear_chat_messages(self, chat_id: str) -> int:
+        with self.connect() as conn:
+            return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
+
+    def get_app_setting(self, key: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row is not None else None
+
+    def set_app_setting(self, key: str, value: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, _iso(datetime.now(UTC))),
+            )
+
+    def delete_app_setting(self, key: str) -> bool:
+        with self.connect() as conn:
+            return conn.execute("DELETE FROM app_settings WHERE key = ?", (key,)).rowcount > 0
 
     def get_stats(self) -> dict[str, Any]:
         with self.connect() as conn:

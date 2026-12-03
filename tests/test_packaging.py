@@ -11,19 +11,36 @@ DASHBOARD_COMMAND = ["xclaw", "dashboard", "--host", "0.0.0.0", "--port", "8000"
 
 
 def test_dockerfile_installs_the_runtime_as_non_root():
-    logical_lines = (ROOT / "Dockerfile").read_text().replace("\\\n", " ").splitlines()
-    instructions = [
-        line.split(maxsplit=1)
-        for line in logical_lines
-        if line.strip() and not line.startswith("#")
-    ]
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    logical_lines = iter(dockerfile.replace("\\\n", " ").splitlines())
+    instructions = []
+    run_lines = []
+    for line in logical_lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        op, args = line.split(maxsplit=1)
+        if op == "RUN" and args.startswith("<<"):
+            delimiter, = shlex.split(args.removeprefix("<<"))
+            for body_line in logical_lines:
+                if body_line == delimiter:
+                    break
+                run_lines.append(body_line)
+            else:
+                raise AssertionError(f"Unterminated RUN heredoc: {delimiter}")
+        else:
+            instructions.append([op, args])
+            if op == "RUN":
+                run_lines.append(args)
+
     assert instructions[0] == ["FROM", "python:3.13-slim"]
     assert ["WORKDIR", "/app"] in instructions
     copies = {source for op, args in instructions if op == "COPY" for source in args.split()[:-1]}
     assert {"pyproject.toml", "uv.lock", "README.md", "src/", "config/", "evals/"} <= copies
 
     commands = [shlex.split(args) for op, args in instructions if op == "RUN"]
-    sync = next(command for command in commands if command[:2] == ["uv", "sync"])
+    sync = next(
+        shlex.split(line) for line in run_lines if line.split(maxsplit=2)[:2] == ["uv", "sync"]
+    )
     assert {"--frozen", "--no-dev"} <= set(sync)
     assert {sync[i + 1] for i, arg in enumerate(sync) if arg == "--extra"} == {
         "llm", "vec", "feishu", "web",
@@ -46,7 +63,8 @@ def test_dockerignore_excludes_workspace_state_and_caches():
 def test_compose_uses_loopback_and_shared_workspace():
     services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
     dashboard, bot = services["dashboard"], services["bot"]
-    assert dashboard["build"] == "."
+    assert dashboard["build"]["context"] == "."
+    assert dashboard["build"]["args"]["PYPI_INDEX_URL"] == "${PYPI_INDEX_URL:-}"
     assert dashboard["ports"] == ["127.0.0.1:8000:8000"]
     assert "profiles" not in dashboard
     assert bot["profiles"] == ["feishu"]

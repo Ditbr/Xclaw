@@ -136,6 +136,31 @@ async def test_agent_repairs_tool_errors_and_keeps_whole_turns(tmp_path: Path) -
     context.cleanup()
 
 
+async def test_agent_hydrates_copied_history_and_uses_custom_prompt(tmp_path: Path) -> None:
+    pytest.importorskip("openai")
+    from xclaw.agent.context import ContextManager
+    from xclaw.agent.loop import AgentLoop
+
+    router = ScriptedRouter([[choice({"content": "New answer"}, "stop")]])
+    history = [
+        [
+            {"role": "user", "content": "Old question"},
+            {"role": "assistant", "content": "Old answer"},
+        ]
+    ]
+    with ContextManager(tmp_path) as context:
+        agent = AgentLoop(router, context, system_prompt="Custom prompt", initial_history=history)
+        history[0][-1]["content"] = "Changed externally"
+        assert (await agent.run("New question", ToolRegistry())).text == "New answer"
+    assert len(history) == 1
+    assert router.requests[0][0] == [
+        {"role": "system", "content": "Custom prompt"},
+        {"role": "user", "content": "Old question"},
+        {"role": "assistant", "content": "Old answer"},
+        {"role": "user", "content": "New question"},
+    ]
+
+
 async def test_agent_omits_empty_tool_list(tmp_path: Path) -> None:
     pytest.importorskip("openai")
     from xclaw.agent.context import ContextManager

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import uuid4
@@ -110,6 +111,8 @@ class AgentLoop:
         tier: ModelTier = "strong",
         max_steps: int = 6,
         token_budget: int = 32_000,
+        system_prompt: str | None = None,
+        initial_history: list[list[ChatCompletionMessageParam]] | None = None,
     ) -> None:
         if max_steps < 1 or token_budget < 1:
             raise ValueError("Agent limits must be positive")
@@ -118,7 +121,8 @@ class AgentLoop:
         self._tier = tier
         self._max_steps = max_steps
         self._token_budget = token_budget
-        self._history: list[list[ChatCompletionMessageParam]] = []
+        self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
+        self._history = deepcopy(initial_history) if initial_history is not None else []
 
     def _request(
         self,
@@ -126,7 +130,7 @@ class AgentLoop:
         tools: list[ChatCompletionToolParam],
         remaining: int,
     ) -> tuple[list[ChatCompletionMessageParam], int, int]:
-        system: ChatCompletionMessageParam = {"role": "system", "content": SYSTEM_PROMPT}
+        system: ChatCompletionMessageParam = {"role": "system", "content": self._system_prompt}
         estimated = _size([system, *active]) + _size(tools)
         if remaining - estimated < MIN_COMPLETION_TOKENS:
             raise AgentStop("Turn token budget exhausted before the next model request")

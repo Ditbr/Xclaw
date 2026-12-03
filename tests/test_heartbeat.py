@@ -203,6 +203,39 @@ async def test_heartbeat_lock_contention(heartbeat) -> None:
     assert heartbeat.db.get_pipeline_run(result.run_id)["status"] == "completed"
 
 
+async def test_scheduler_can_release_lock_between_runs(heartbeat, monkeypatch) -> None:
+    from xclaw.pipeline.heartbeat import HeartbeatBusy
+
+    running, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def start(limit, *, digest_only):
+        calls.append(limit)
+        if limit is None:
+            running.set()
+            await release.wait()
+
+    monkeypatch.setattr(heartbeat, "_start", start)
+    scheduled = asyncio.create_task(
+        heartbeat.run_forever(
+            handle_signals=False, lock_between_runs=False, on_result=lambda result: delivered.set()
+        )
+    )
+    try:
+        async with asyncio.timeout(2):
+            await running.wait()
+            with pytest.raises(HeartbeatBusy):
+                await heartbeat.run_once(limit=10, handle_signals=False)
+            release.set()
+            await delivered.wait()
+            await heartbeat.run_once(limit=10, handle_signals=False)
+        assert calls == [None, 10]
+    finally:
+        scheduled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scheduled
+
+
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 async def test_heartbeat_signal_preserves_partial_triage(heartbeat, monkeypatch, signum) -> None:
     from xclaw.llm.router import ModelRouter

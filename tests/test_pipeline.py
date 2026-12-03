@@ -130,7 +130,10 @@ async def test_embedding_provider_batches_restores_order_and_records_trace(tmp_p
     assert sum(row["prompt_tokens"] for row in traces) == count
 
 
-async def test_l1_filters_selects_and_isolates_invalid_outputs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("override", [None, "Focus on runtime overrides."])
+async def test_l1_filters_selects_and_isolates_invalid_outputs(
+    tmp_path: Path, override: str | None
+) -> None:
     pytest.importorskip("openai")
     db = Database(tmp_path / "db.sqlite")
     db.init_schema()
@@ -138,6 +141,8 @@ async def test_l1_filters_selects_and_isolates_invalid_outputs(tmp_path: Path) -
         raw_item(db, title)
     profile = tmp_path / "profile.md"
     profile.write_text("Prefer practical AI agent techniques.")
+    if override:
+        db.set_app_setting("profile_override", override)
     settings = Settings(profile_path=profile, l2_max_items=1)
     dedup = await run_dedup(db, None, model="test", run_id="l1")
     assert (dedup.semantic_dedup, dedup.created, dedup.merged) == (False, 4, 0)
@@ -145,7 +150,9 @@ async def test_l1_filters_selects_and_isolates_invalid_outputs(tmp_path: Path) -
 
     class MockRouter:
         async def complete_structured(self, messages, schema, **options):
-            assert "Prefer practical AI agent techniques" in messages[0]["content"]
+            assert (override or "Prefer practical AI agent techniques.") in messages[0]["content"]
+            if override:
+                assert "Prefer practical AI agent techniques." not in messages[0]["content"]
             assert options == {
                 "tier": "fast",
                 "response_format": {"type": "json_object"},
