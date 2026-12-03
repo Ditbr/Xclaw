@@ -25,7 +25,14 @@ docker compose run --rm dashboard xclaw collect
 docker compose run --rm dashboard xclaw digest
 ```
 
-For the Feishu bot, create `.env` from `.env.example`, fill in the Feishu app credentials and model settings, and follow the [Feishu setup](../README.md#feishu). Set `XCLAW_FEISHU_DEFAULT_CHAT_ID` for scheduled digest delivery.
+### Feishu bot
+
+Create `.env` from `.env.example`, fill in the Feishu app credentials and model settings, and follow the [Feishu setup](../README.md#feishu). Run `/bind` in the target chat to set the scheduled digest destination at runtime without editing `.env`. Use `/unbind` to remove the binding. `XCLAW_FEISHU_DEFAULT_CHAT_ID` takes precedence when set.
+
+| Optional `.env` variable | Behavior |
+| --- | --- |
+| `XCLAW_TAVILY_API_KEY`, `XCLAW_BOCHA_API_KEY` | Enable general web search. Xclaw tries Tavily first, then Bocha, then the zero-key arXiv, GitHub, and Hacker News fallback. |
+| `XCLAW_FEISHU_REPLY_PREFIX` | Sets the default prefix for bot text and cards. Use `/prefix <text>` to set a stored override, and `/prefix clear` to restore the environment default. |
 
 ```bash
 docker compose --profile feishu up -d

@@ -2,9 +2,11 @@
 
 Xclaw is a local-first Python agent that turns recurring technical feeds into a searchable knowledge base and answers questions with source citations.
 
-- **Proactive intelligence.** Heartbeat collects arXiv, GitHub Releases, and RSS/Atom. An L0/L1/L2 funnel deduplicates, scores against a user profile, and synthesizes selected items with historical notes.
+- **Proactive intelligence.** Heartbeat runs an L0/L1/L2 funnel to deduplicate, score against a user profile, and synthesize selected items with historical notes. The five default sources are arXiv AI & Agents, a GitHub Releases feed covering seven agent ecosystem repos, Lil'Log, Simon Willison's Weblog, and OpenAI News.
 - **Local knowledge base and multi-hop RAG.** An Obsidian-compatible Markdown Vault and SQLite share document IDs. FTS5 and vector retrieval feed bounded follow-up searches and citation checks.
-- **Async runtime and Feishu.** A Python tool-calling loop streams responses, folds oversized tool results, and discovers MCP tools. A Feishu WebSocket bot delivers digests and feeds votes back into triage and ranking.
+- **Multi-turn Feishu assistant.** The async `AgentLoop` keeps per-chat memory in SQLite (`chat_messages`) and stores runtime settings in `app_settings`. The WebSocket bot delivers digests and uses card votes to inform triage and ranking. CLI chat supports streaming, tool-result folding, and MCP discovery.
+- **Live research and instant ingest.** `web_search` accepts `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` provide read-only research. SSRF-hardened ingest turns arXiv papers, GitHub repos, and HTML pages into L2 notes in the Vault and SQLite, with vector indexing when embeddings are configured.
+- **Topic watches and reminders.** Create scheduled jobs in natural language using Beijing time. Jobs persist in `watch_jobs` and deliver Feishu cards with controls to run a watch, pause a recurring job, or delete a job.
 - **Inspectable runs.** SQLite checkpoints support resume. A read-only dashboard exposes the funnel, per-run trace timeline and token usage, alongside reproducible offline evaluations.
 
 ## System architecture
@@ -17,15 +19,23 @@ flowchart LR
     L1 --> L2["L2 · Synthesis and digest"]
     L2 --> Vault["Markdown Vault"]
     L2 --> DB["SQLite · WAL, FTS5, vectors"]
+    CLI["CLI"] --> Ingest["URL ingest · arXiv, GitHub, HTML"]
+    Feishu["Feishu WebSocket"] --> Ingest
+    Ingest --> L2
     DB -->|Historical evidence| L2
     Collect -->|Checkpoints| DB
     DB --> Search["Hybrid retrieval · RRF"]
     Search --> RAG["Multi-hop RAG · Citation checks"]
-    Chat["Async chat · Tool folding"] --> Search
+    Chat["Async AgentLoop · Tool folding"] --> Search
     Chat <--> MCP["MCP tools"]
-    CLI["CLI"] --> Chat
+    Chat --> Web["Live search · URL and repo readers"]
+    CLI --> Chat
     CLI --> RAG
-    Feishu["Feishu WebSocket"] --> RAG
+    Feishu --> Chat
+    Feishu -->|/ask| RAG
+    Feishu <-->|Chat memory and runtime settings| DB
+    DB <-->|Watch jobs and reminders| Scheduler["Job scheduler"]
+    Scheduler -->|Job cards| Feishu
     L2 --> Feishu
     Feishu -->|Feedback| DB
     DB -->|Preference examples| L1
@@ -103,13 +113,22 @@ The dashboard is published at `127.0.0.1:8000`. To include the bot after configu
 
 ### Feishu
 
-Enable bot capability for a Feishu custom app with permissions to send and receive messages. Select long-connection delivery and subscribe to `im.message.receive_v1` and `card.action.trigger`. Set `XCLAW_FEISHU_APP_ID`, `XCLAW_FEISHU_APP_SECRET` and, for digest delivery, `XCLAW_FEISHU_DEFAULT_CHAT_ID` in `.env`. Start the bot when the console asks for a connection, then publish the app. [Feishu event setup](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
+Enable bot capability for a Feishu custom app with permissions to send and receive messages. Select long-connection delivery and subscribe to `im.message.receive_v1` and `card.action.trigger`. Set `XCLAW_FEISHU_APP_ID` and `XCLAW_FEISHU_APP_SECRET` in `.env`. Start the bot when the console asks for a connection, then publish the app. For scheduled digests, send `/bind` in the target chat or set `XCLAW_FEISHU_DEFAULT_CHAT_ID`, which takes precedence. [Feishu event setup](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
 
 ```bash
 uv run --no-sync xclaw serve --with-heartbeat
 ```
 
-Ask a question, use `/status` or `/search QUERY`, or click a digest card's vote or deep-dive button. Use `xclaw run-heartbeat --loop` for standalone scheduling, and `xclaw resume --latest` to recover an interrupted checkpointed run.
+Ask a question in a direct message or @mention the bot in a group. Follow-up questions use the same chat's history. Use `/help` for the command list, or use a digest card to vote or request a deep dive.
+
+| Task | Commands |
+| --- | --- |
+| Chat and settings | `/clear` clears chat memory. `/bind` and `/unbind` manage the runtime digest target. `/profile` and `/prefix` show or update settings. `/sources` lists sources and toggles them. |
+| Collect and query | `/collect` runs collection and synthesis. `/digest` shows the latest saved digest. `/ask <question>` runs local multi-hop RAG. `/search <query>`, `/recent`, and `/status` inspect the workspace. |
+| Research and save links | `/web <query>` searches live sources. `/ingest <url>` or a standalone link, including a Feishu rich-text `post` link, archives a note. Use `xclaw ingest <url>` from the CLI. |
+| Schedule | `/watch` and `/remind` create jobs. `/jobs` lists them, `/runjob <id>` runs a job now, and `/unjob <id>` deletes a job. |
+
+Use `xclaw run-heartbeat --loop` for standalone Heartbeat scheduling and `xclaw resume --latest` to recover an interrupted checkpointed run.
 
 ## Reproduce the evaluation
 
@@ -131,8 +150,10 @@ Run `eval triage` or `eval rag` to isolate a track. Both accept `--sample N`. Li
 
 ## Development
 
+The offline test suite passed all **290 tests**.
+
 ```bash
-.venv/bin/pytest -v
+.venv/bin/pytest -q
 .venv/bin/ruff check src tests evals
 git diff --check
 ```

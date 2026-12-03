@@ -80,7 +80,7 @@ flowchart TD
 
 ---
 
-## 4. 六阶段详细路线图与进度追踪
+## 4. 详细路线图与进度追踪
 
 ### Stage 1（第 1 周）：工程骨架 + 多源异步采集 + 双写落盘 ✅ 已完成
 - [x] `uv` 项目脚手架、Python 3.13 锁定、Pydantic Settings 强类型配置（`pyproject.toml`, `src/xclaw/config.py`）
@@ -252,6 +252,18 @@ export COVERAGE_FILE="$(mktemp -d)/xclaw.coverage"
 uv run --frozen --no-sync --with coverage==7.18.0 python -m coverage run --branch --source=src/xclaw -m pytest -q
 uv run --frozen --no-sync --with coverage==7.18.0 python -m coverage report -m
 ```
+
+---
+
+### Stage 7: Feishu Super-Assistant & Live Research Upgrade (Completed)
+
+- [x] **7A · 飞书多轮助手**　接入 `AgentLoop`，按会话将历史写入 SQLite `chat_messages`，由 `/clear` 清除。`app_settings` 保存运行时配置。`/bind`、`/unbind` 管理简报推送目标，`/digest`、`/collect`、`/ask`、`/profile`、`/sources`、`/help` 提供日常操作入口。
+- [x] **7B · 链接即时归档与联网检索**　`xclaw ingest <url>`、`/ingest <url>` 和单链接消息接入带 SSRF 防护的 arXiv、GitHub 和 HTML 抓取。L2 研读生成笔记并写入 Vault 与 SQLite，配置 Embedding 后同步更新向量索引。`web_search` 依次尝试 Tavily、Bocha 和免密钥的 arXiv、GitHub、Hacker News 技术检索。
+- [x] **7C · 主题关注与定时提醒**　`watch_jobs` 持久化会话任务，Agent 注入当前北京时间以理解自然语言日程。支持一次性、每日和每周调度，以及 `/jobs`、`/watch`、`/remind`、`/runjob`、`/unjob` 和卡片上的立即运行、暂停、删除操作。
+- [x] **7D · 实时研究工具与信源扩展**　`web_search` 支持 `time_range`，免密钥模式仅对 GitHub 和 Hacker News 应用时间筛选。只读工具 `read_url` 和 `github_repo_updates` 分别用于快速阅读链接和查询仓库元数据及发布记录。默认启用 5 个信源，覆盖 arXiv AI & Agents、7 个 Agent 生态仓库的 GitHub Releases、Lil'Log、Simon Willison's Weblog 和 OpenAI News。
+- [x] **生产加固**　处理 URL 与相邻中日韩文字的边界，并提取飞书富文本 `post` 中的链接。提高多工具调用预算，保留最后一步用于综合。每轮注入已配置的搜索后端状态，并要求实时问题在当前轮调用工具。飞书文本和卡片支持配置回复前缀，可用 `/prefix` 在运行时更新。
+
+**验收记录**　Stage 7A–7D 已上线并完成联机验收。离线回归执行 `.venv/bin/pytest -q`，290 项全部通过（`290 passed`）。
 
 ---
 
