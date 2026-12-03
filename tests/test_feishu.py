@@ -3,6 +3,7 @@
 import asyncio
 import json
 import signal
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,7 +13,7 @@ from test_rag import ScriptedRouter as RAGRouter
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.channels import feishu
 from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_digest_card
-from xclaw.config import Settings
+from xclaw.config import FEISHU_REPLY_PREFIX_KEY, Settings
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig, SourceType
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.pipeline.ingest import FetchedPage, IngestError, IngestResult
@@ -201,6 +202,110 @@ async def test_ask_uses_strict_rag_and_repairs_citation(workspace):
     assert "100%" in card["elements"][-1]["elements"][0]["content"]
     assert len(router.requests) == 4
     assert not db.list_recent_chat_messages("chat")
+
+
+async def test_reply_prefix_on_text_and_cards_preserves_history(workspace, monkeypatch):
+    db, settings, [note, _] = workspace
+    prefix = "(∠・ω・)⌒☆.*･ﾟ Ciallo～! .ﾟ･*."
+    assistant_reply = f"使用回放 [{note.doc_id}]。"
+    router = ScriptedRouter([[choice({"content": assistant_reply}, "stop")]])
+    answer = grounded_answer("cursor?", note)
+    base_answer_card = build_answer_card(answer)
+
+    async def rag_answer(self, question, *, provider):
+        return answer
+
+    monkeypatch.setattr(AgenticRAG, "answer", rag_answer)
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+
+    async def send(text):
+        message_id = str(len(messenger.texts) + len(messenger.replies))
+        assert await service.handle_text_message(chat_id="chat", message_id=message_id, text=text)
+
+    await send("/prefix")
+    assert messenger.texts[-1][1] == "当前未设置回复前缀。"
+    await send("/ask")
+    assert messenger.texts[-1][1] == "用法：/ask 问题"
+    await send(f"/prefix {prefix}")
+    assert db.get_app_setting(FEISHU_REPLY_PREFIX_KEY) == prefix
+    assert messenger.texts[-1][1] == f"{prefix}\n已设置回复前缀。"
+    await send("/prefix")
+    assert messenger.texts[-1][1] == prefix
+    await send("/ask")
+    assert messenger.texts[-1][1] == f"{prefix}\n用法：/ask 问题"
+
+    first_element = {"tag": "markdown", "content": prefix}
+    await send("/help")
+    assert messenger.replies[-1][1]["elements"][0] == first_element
+    assert "/prefix" in messenger.replies[-1][1]["elements"][1]["content"]
+    await send("如何回放？")
+    assert messenger.replies[-1][1]["elements"][:2] == [
+        first_element, {"tag": "markdown", "content": assistant_reply},
+    ]
+    await send("/ask cursor?")
+    assert messenger.replies[-1][1]["elements"] == [first_element, *base_answer_card["elements"]]
+
+    answer = replace(answer, answer=f"  {prefix}\n{answer.answer}")
+    await send("/ask cursor?")
+    assert messenger.replies[-1][1] == build_answer_card(answer)
+    assert [(row["role"], row["content"]) for row in db.list_recent_chat_messages("chat")] == [
+        ("user", "如何回放？"),
+        ("assistant", assistant_reply),
+    ]
+
+    await send("/prefix off")
+    assert db.get_app_setting(FEISHU_REPLY_PREFIX_KEY) is None
+    assert messenger.texts[-1][1] == "已清除运行时回复前缀。"
+    await send("/ask")
+    assert messenger.texts[-1][1] == "用法：/ask 问题"
+
+
+async def test_reply_prefix_override_and_environment_fallback(workspace, monkeypatch):
+    db, settings, _ = workspace
+    monkeypatch.setenv("XCLAW_FEISHU_REPLY_PREFIX", "  环境前缀  ")
+    settings.feishu_reply_prefix = Settings(_env_file=None).feishu_reply_prefix
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+
+    async def send(text):
+        assert await service.handle_text_message(
+            chat_id="chat", message_id=str(len(messenger.texts)), text=text
+        )
+        return messenger.texts[-1][1]
+
+    assert await send("/prefix") == "环境前缀"
+    db.set_app_setting(FEISHU_REPLY_PREFIX_KEY, "")
+    assert await send("/prefix") == "环境前缀"
+    override = "长" * 200
+    assert await send(f"/prefix {override}") == f"{override}\n已设置回复前缀。"
+    assert await send(f"/prefix {override}字") == f"{override}\n回复前缀最多 200 字。"
+    assert await send("/prefix") == override
+    assert await send("/prefix clear") == "环境前缀\n已清除运行时回复前缀。"
+    assert db.get_app_setting(FEISHU_REPLY_PREFIX_KEY) is None
+    assert await send("/prefix") == "环境前缀"
+
+
+async def test_reply_prefix_on_deep_dive_reply_and_push(workspace, monkeypatch):
+    db, settings, [note, _] = workspace
+    settings.feishu_reply_prefix = "深挖前缀"
+    answer = grounded_answer("Deep dive", note)
+
+    async def deep_dive(self, doc_id, *, provider, include_inbox):
+        return answer
+
+    monkeypatch.setattr(AgenticRAG, "deep_dive", deep_dive)
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=object())
+    assert await service.handle_text_message(chat_id="chat", message_id="dive", text="/dive note-a")
+    service.handle_card_action({"action": "deep_dive", "doc_id": note.doc_id}, chat_id="chat")
+    [task] = service._background_tasks
+    await asyncio.wait_for(task, timeout=2)
+
+    expected_card = build_answer_card(answer)
+    expected_card["elements"].insert(0, {"tag": "markdown", "content": "深挖前缀"})
+    assert messenger.replies == [("dive", expected_card)]
+    assert messenger.cards == [("chat", expected_card)]
 
 
 async def test_assistant_tools_and_memory_survive_restart(workspace):

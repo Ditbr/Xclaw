@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 from weakref import WeakValueDictionary
 
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
-from xclaw.config import FEISHU_DIGEST_CHAT_KEY, Settings, has_api_key, load_effective_profile
+from xclaw.config import (
+    FEISHU_DIGEST_CHAT_KEY,
+    FEISHU_REPLY_PREFIX_KEY,
+    Settings,
+    has_api_key,
+    load_effective_profile,
+)
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentRecord
 from xclaw.pipeline.ingest import IngestError, ingest_url
@@ -65,6 +71,7 @@ _SINGLE_URL_RE = re.compile(_URL_PATTERN)
 _URL_BEFORE_NON_ASCII_RE = re.compile(_URL_PATTERN + r"(?=[^\x00-\x7f\s])")
 _MAX_SEEN_MESSAGES = 1000
 _CARD_MARKDOWN_LIMIT = 3500
+_REPLY_PREFIX_MAX_LENGTH = 200
 _FEISHU_AGENT_TOKEN_BUDGET = 80_000
 _FEISHU_AGENT_MAX_STEPS = 8
 _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
@@ -113,6 +120,8 @@ def _search_backend_status(settings: Settings) -> str:
 def _normalize_incoming_text(text: str) -> str:
     cleaned = _MENTION_RE.sub(" ", text).strip()
     parts = cleaned.split(maxsplit=1)
+    if len(parts) == 2 and parts[0] == "/prefix":
+        return cleaned
     if len(parts) != 2 or parts[0] != "/ingest":
         return _URL_BEFORE_NON_ASCII_RE.sub(r"\g<0> ", cleaned)
 
@@ -363,6 +372,7 @@ def build_help_card() -> dict[str, Any]:
         "🦞 Xclaw 使用帮助",
         "直接发消息即可聊天、查询知识库或继续追问。\n\n"
         "- `/ask 问题`：检索知识库并校验引用 · `/clear`：清空当前会话记忆\n"
+        "- `/prefix [内容|off|clear]`：查看、设置或清除回复前缀覆盖\n"
         "- `/digest`：查看最新简报 · `/collect`：采集并生成简报\n"
         "- `/bind` / `/unbind`：绑定当前会话或解除简报绑定\n"
         "- `/profile [内容]`：查看或更新兴趣画像\n"
@@ -586,13 +596,42 @@ class FeishuBotService:
         )
         if not target:
             return False
-        self._messenger.send_card(target, build_digest_card(result))
+        self._send_card(target, build_digest_card(result))
         return True
 
+    def _effective_reply_prefix(self) -> str:
+        override = self._db.get_app_setting(FEISHU_REPLY_PREFIX_KEY)
+        return (override or "").strip() or self._settings.feishu_reply_prefix.strip()
+
+    @staticmethod
+    def _apply_reply_prefix(text: str, prefix: str) -> str:
+        if not prefix or text.lstrip().startswith(prefix):
+            return text
+        return f"{prefix}\n{text}" if text else prefix
+
+    @staticmethod
+    def _apply_card_prefix(card: dict[str, Any], prefix: str) -> dict[str, Any]:
+        if not prefix:
+            return card
+        elements = card.get("elements", [])
+        if (
+            elements
+            and elements[0]["tag"] == "markdown"
+            and elements[0]["content"].lstrip().startswith(prefix)
+        ):
+            return card
+        return {**card, "elements": [{"tag": "markdown", "content": prefix}, *elements]}
+
+    def _send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+        card = self._apply_card_prefix(card, self._effective_reply_prefix())
+        self._messenger.send_card(chat_id, card)
+
     async def _send_text(self, message_id: str, text: str) -> None:
+        text = self._apply_reply_prefix(text, self._effective_reply_prefix())
         await asyncio.to_thread(self._messenger.reply_text, message_id, text)
 
     async def _send_reply_card(self, message_id: str, card: dict[str, Any]) -> None:
+        card = self._apply_card_prefix(card, self._effective_reply_prefix())
         await asyncio.to_thread(self._messenger.reply_card, message_id, card)
 
     async def handle_text_message(self, *, chat_id: str, message_id: str, text: str) -> bool:
@@ -668,7 +707,7 @@ class FeishuBotService:
     async def _push_watch_job(self, job: dict[str, Any]) -> None:
         card = await self._watch_scheduler.execute_job(job)
         if await asyncio.to_thread(self._db.get_watch_job, job["id"]) is not None:
-            await asyncio.to_thread(self._messenger.send_card, job["chat_id"], card)
+            await asyncio.to_thread(self._send_card, job["chat_id"], card)
 
     async def _handle_message(self, chat_id: str, message_id: str, cleaned: str) -> None:
         cmd, *tail = cleaned.split(maxsplit=1)
@@ -676,6 +715,20 @@ class FeishuBotService:
 
         if cmd == "/help":
             await self._send_reply_card(message_id, build_help_card())
+            return
+
+        if cmd == "/prefix":
+            if not argument:
+                reply = self._effective_reply_prefix() or "当前未设置回复前缀。"
+            elif argument.lower() in {"off", "clear"}:
+                self._db.delete_app_setting(FEISHU_REPLY_PREFIX_KEY)
+                reply = "已清除运行时回复前缀。"
+            elif len(argument) > _REPLY_PREFIX_MAX_LENGTH:
+                reply = f"回复前缀最多 {_REPLY_PREFIX_MAX_LENGTH} 字。"
+            else:
+                self._db.set_app_setting(FEISHU_REPLY_PREFIX_KEY, argument)
+                reply = "已设置回复前缀。"
+            await self._send_text(message_id, reply)
             return
 
         if cmd == "/web":
@@ -851,7 +904,7 @@ class FeishuBotService:
         if result.already_exists:
             card["elements"].insert(0, {"tag": "markdown", "content": "该链接已归档。"})
         if chat_id:
-            await asyncio.to_thread(self._messenger.send_card, chat_id, card)
+            await asyncio.to_thread(self._send_card, chat_id, card)
         else:
             await self._send_reply_card(message_id, card)
 
@@ -1105,7 +1158,7 @@ class FeishuBotService:
             }
         else:
             card = build_answer_card(grounded)
-        await asyncio.to_thread(self._messenger.send_card, chat_id, card)
+        await asyncio.to_thread(self._send_card, chat_id, card)
 
 
 def run_feishu_bot(

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 PROFILE_OVERRIDE_KEY = "profile_override"
 FEISHU_DIGEST_CHAT_KEY = "feishu_digest_chat_id"
+FEISHU_REPLY_PREFIX_KEY = "feishu_reply_prefix"
 
 
 def has_api_key(value: str) -> bool:
@@ -83,6 +84,7 @@ class Settings(BaseSettings):
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
     feishu_default_chat_id: str = ""
+    feishu_reply_prefix: str = ""
 
     @property
     def db_path(self) -> Path:
