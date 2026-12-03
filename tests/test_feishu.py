@@ -926,6 +926,61 @@ async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeyp
     assert len(messenger.replies) == 2
 
 
+async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(workspace, monkeypatch):
+    db, settings, [note, _] = workspace
+    local_snippet = (
+        "Checkpoint 回放从最后一个已提交的游标开始，消费者只有在持久化业务结果后才提交进度。"
+        "服务重启时先核对检查点和分区位置，再按原始顺序处理未确认的事件。"
+        "重复事件通过业务幂等键识别。出现积压时按分区限制回放速率，避免影响在线流量。"
+    )
+    db.upsert_document_with_chunks(note, [local_snippet])
+    web_snippet = (
+        "新版回放指南建议将消费进度与业务写入放在同一个事务中。"
+        "逐步扩大回放范围，并监控延迟、错误率以及每个分区的重复投递次数。"
+    )
+    url = "https://example.test/replay-guide"
+
+    async def search(query, *, settings, max_results):
+        assert (query, max_results) == ("事件流游标回放 最佳实践", 5)
+        hit = WebSearchHit("事件流回放指南", url, web_snippet, "Tavily")
+        return WebSearchResponse("tavily", [hit])
+
+    monkeypatch.setattr("xclaw.tools.web.web_search", search)
+    answer = f"按检查点回放并对写入做幂等处理 [{note.doc_id}]。联网指南建议逐步扩大范围：{url}"
+    local = call_chunks("search_knowledge", '{"query":"Checkpoint","limit":1}', "local")
+    web = call_chunks("web_search", '{"query":"事件流游标回放 最佳实践"}', "web")
+    # Simulate the size of streamed Chinese reasoning that carries into the final request.
+    reasoning = (
+        "本地笔记已经说明如何从检查点恢复。需要联网核实当前建议，尤其是消费进度和业务写入"
+        "如何保持一致，以及回放过程中如何限制流量、监测重复投递，最后综合整理两类来源。"
+    )
+    web[:0] = [choice({"reasoning_content": reasoning}) for _ in range(30)]
+    final = [choice({"content": answer}, "stop"), {"choices": []}]
+    for chunks, prompt_tokens, completion_tokens in (
+        (local, 2600, 200),
+        (web, 2950, 2400),
+        (final, 5500, 300),
+    ):
+        chunks[-1]["usage"] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+    router = ScriptedRouter([local, web, final])
+    service = FeishuBotService(db, settings, Messenger(), router=router)
+
+    question = "结合本地笔记和最新资料，总结游标回放的最佳实践。"
+    assert await service._run_agent("chat", question) == answer
+    (_, first_options), (second_messages, _), (third_messages, _) = router.requests
+    # Feishu exposes 14 application tools and the context output reader.
+    assert len(first_options["tools"]) == 15
+    assert all(options["tools"] == first_options["tools"] for _, options in router.requests)
+    local_result = json.loads(second_messages[-1]["content"])
+    assert local_result["result"][0]["snippet"] == local_snippet
+    web_result = json.loads(third_messages[-1]["content"])
+    assert web_result["result"]["results"][0]["snippet"] == web_snippet
+
+
 async def test_watch_slash_commands_and_chat_ownership(workspace, monkeypatch):
     db, settings, _ = workspace
     messenger = Messenger()

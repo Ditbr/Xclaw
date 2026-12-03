@@ -65,6 +65,8 @@ _SINGLE_URL_RE = re.compile(_URL_PATTERN)
 _URL_BEFORE_NON_ASCII_RE = re.compile(_URL_PATTERN + r"(?=[^\x00-\x7f\s])")
 _MAX_SEEN_MESSAGES = 1000
 _CARD_MARKDOWN_LIMIT = 3500
+_FEISHU_AGENT_TOKEN_BUDGET = 80_000
+_FEISHU_AGENT_MAX_STEPS = 8
 _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
 _JOB_COMMANDS = {"/jobs", "/remind", "/watch", "/runjob", "/unjob"}
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
@@ -943,8 +945,8 @@ class FeishuBotService:
                     router,
                     context,
                     tier="fast",
-                    max_steps=6,
-                    token_budget=24_000,
+                    max_steps=_FEISHU_AGENT_MAX_STEPS,
+                    token_budget=_FEISHU_AGENT_TOKEN_BUDGET,
                     system_prompt=f"{_ASSISTANT_PROMPT}\n{current_time}",
                     initial_history=history,
                 )

@@ -569,7 +569,7 @@ def chat(
     ask: Annotated[str | None, typer.Option("--ask", "-q", help="Ask once and exit.")] = None,
     tier: Annotated[str | None, typer.Option(help="Model tier: fast or strong.")] = None,
     max_steps: Annotated[int, typer.Option(min=1, max=30, help="Model calls per turn.")] = 6,
-    token_budget: Annotated[int, typer.Option(min=512, help="Token budget per turn.")] = 32_000,
+    token_budget: Annotated[int, typer.Option(min=512, help="Token budget per turn.")] = 64_000,
     mcp_config: Annotated[
         Path | None, typer.Option(help="YAML or JSON config for trusted MCP stdio servers.")
     ] = None,

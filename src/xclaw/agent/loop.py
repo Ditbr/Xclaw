@@ -113,7 +113,7 @@ class AgentLoop:
         *,
         tier: ModelTier = "strong",
         max_steps: int = 6,
-        token_budget: int = 32_000,
+        token_budget: int = 64_000,
         system_prompt: str | None = None,
         initial_history: list[list[ChatCompletionMessageParam]] | None = None,
     ) -> None:
