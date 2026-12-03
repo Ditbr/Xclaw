@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from xclaw.config import Settings
-from xclaw.llm.embeddings import EmbeddingProvider, OpenAIEmbeddingProvider, embedding_client
+from xclaw.llm.embeddings import EmbeddingProvider, configured_embeddings
 from xclaw.llm.router import ModelRouter
 from xclaw.pipeline.dedup import DedupResult, run_dedup
 from xclaw.pipeline.triage import TriageResult, run_triage
@@ -25,12 +25,11 @@ class IntakeResult:
 async def intake_embeddings(
     settings: Settings, db: Database, *, has_items: bool
 ) -> AsyncIterator[EmbeddingProvider | None]:
-    client = embedding_client(settings) if has_items else None
-    if client is None:
-        yield None
+    if has_items:
+        async with configured_embeddings(settings, db) as provider:
+            yield provider
     else:
-        async with client:
-            yield OpenAIEmbeddingProvider(client, db, settings.embed_model)
+        yield None
 
 
 async def run_intake(

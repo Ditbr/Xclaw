@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import inspect
 import signal
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from sqlite3 import Connection
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, load_sources
+from xclaw.llm.embeddings import EmbeddingProvider
 from xclaw.llm.router import ModelRouter
 from xclaw.models import DigestStats, DocumentRecord, RawItemStatus
 from xclaw.pipeline.dedup import DedupResult, run_dedup
@@ -23,6 +25,7 @@ from xclaw.pipeline.intake import intake_embeddings
 from xclaw.pipeline.synthesize import run_synthesis
 from xclaw.pipeline.triage import run_triage
 from xclaw.storage.db import Database, raw_item_from_row
+from xclaw.storage.retrieval import index_document_chunks
 from xclaw.storage.vault import MarkdownVault
 
 _MISSING_KEYS = {"", "your_api_key_here"}
@@ -109,7 +112,8 @@ class Heartbeat:
         *,
         interval_minutes: int | None = None,
         limit: int | None = None,
-        on_result: Callable[[DigestResult], None] | None = None,
+        on_result: Callable[[DigestResult], Awaitable[None] | None] | None = None,
+        handle_signals: bool = True,
     ) -> None:
         interval = (
             self.settings.heartbeat_interval_minutes
@@ -118,11 +122,13 @@ class Heartbeat:
         )
         if interval < 1:
             raise ValueError("Heartbeat interval must be at least one minute.")
-        with self._lock(), _handle_stop_signals():
+        with self._lock(), (_handle_stop_signals() if handle_signals else nullcontext()):
             while True:
                 result = await self._start(limit, digest_only=False)
                 if on_result is not None:
-                    on_result(result)
+                    delivery = on_result(result)
+                    if inspect.isawaitable(delivery):
+                        await delivery
                 await asyncio.sleep(interval * 60)
 
     async def resume(self, run_id: str | None = None) -> DigestResult:
@@ -190,9 +196,11 @@ class Heartbeat:
                 async with ModelRouter(self.settings, self.db) as router:
                     if "selected_cluster_ids" not in triage:
                         triage = await self._triage(run_id, dedup["cluster_ids"], triage, router)
-                    await self._synthesize(
-                        run_id, triage["selected_cluster_ids"], completed, router, now
-                    )
+                    selected = triage["selected_cluster_ids"]
+                    async with intake_embeddings(
+                        self.settings, self.db, has_items=bool(selected)
+                    ) as provider:
+                        await self._synthesize(run_id, selected, completed, router, now, provider)
 
             notes = []
             for cluster_id in triage["selected_cluster_ids"]:
@@ -201,6 +209,17 @@ class Heartbeat:
                 if note is None:
                     raise ValueError(f"Checkpointed note {doc_id} is missing.")
                 notes.append(note)
+
+            if notes:
+                async with intake_embeddings(self.settings, self.db, has_items=True) as embed:
+                    if embed is not None:
+                        await index_document_chunks(
+                            self.db,
+                            embed,
+                            self.settings.embed_model,
+                            run_id=run_id,
+                            doc_ids=[note.doc_id for note in notes],
+                        )
 
             stats = DigestStats(
                 fetched=collect["fetched"],
@@ -323,6 +342,7 @@ class Heartbeat:
         completed: dict[str, str],
         router: ModelRouter,
         now: datetime,
+        provider: EmbeddingProvider | None,
     ) -> None:
         for cluster_id in selected:
             key = str(cluster_id)
@@ -335,7 +355,8 @@ class Heartbeat:
                 ):
                     raise ValueError("Configure XCLAW_L2_API_KEY in .env to run L2 synthesis.")
             [note] = await run_synthesis(
-                self.db, self.vault, router, cluster_ids=[cluster_id], run_id=run_id, now=now
+                self.db, self.vault, router, cluster_ids=[cluster_id], run_id=run_id, now=now,
+                settings=self.settings, provider=provider,
             )
             completed[key] = note.doc_id
             self.db.save_checkpoint(run_id, "synthesize", {"completed_clusters": completed})

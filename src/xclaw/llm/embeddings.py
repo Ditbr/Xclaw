@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from math import isfinite
 from typing import TYPE_CHECKING, Protocol
+
+from xclaw.config import has_api_key
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -76,7 +79,7 @@ class OpenAIEmbeddingProvider:
 def embedding_client(settings: Settings) -> AsyncOpenAI | None:
     """Construct an SDK client with its built-in retries when embedding is configured."""
     key = settings.embed_api_key.strip()
-    if key in {"", "your_embedding_api_key_here"}:
+    if not has_api_key(key):
         return None
 
     from openai import AsyncOpenAI
@@ -87,3 +90,16 @@ def embedding_client(settings: Settings) -> AsyncOpenAI | None:
         timeout=settings.http_timeout_seconds,
         max_retries=2,
     )
+
+
+@asynccontextmanager
+async def configured_embeddings(
+    settings: Settings, db: Database
+) -> AsyncIterator[EmbeddingProvider | None]:
+    """Open a traced embedding provider for the duration of an operation."""
+    client = embedding_client(settings)
+    if client is None:
+        yield None
+    else:
+        async with client:
+            yield OpenAIEmbeddingProvider(client, db, settings.embed_model)

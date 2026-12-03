@@ -192,20 +192,13 @@ flowchart TD
 
 ---
 
-### Stage 4（第 4 周）：混合检索 Agentic RAG + 飞书长连接闭环 ⬜ 待开始
-- [ ] **混合检索引擎升级**（`src/xclaw/storage/retrieval.py`）：
-  - 集成 `sqlite-vec` 向量表，与 `FTS5` BM25 并行召回
-  - 实现 **RRF（Reciprocal Rank Fusion）** 融合排序 + **时间衰减因子（Time Decay）** + 用户反馈加权
-- [ ] **Agentic Multi-hop RAG 与强溯源**（`src/xclaw/agent/rag.py`）：
-  - Query 改写与多子查询拆解（支持跨时间对比类问题）
-  - 证据不足时自动触发二次检索或联网工具补全
-  - **Citation Grounding 校验器**：强制答案内联 `[doc-xxxx]` 引用并校验引用 ID 真实存在于检索证据中
-- [ ] **飞书 WebSocket 机器人与交互卡片**（`src/xclaw/channels/feishu.py`）：
-  - 基于 `lark-oapi` 长连接模式，无需公网 IP 实时接收私聊/群聊追问
-  - 早报/高分情报以飞书交互卡片推送，支持点击 **「👍 很赞」「👎 降权」「🔍 展开深挖」** 按钮
-  - 点击回调写入 `feedback_events` 表，实时反哺后续 L1 初筛偏好与检索重排
-- [ ] **CLI 命令**：`xclaw serve`（同时启动飞书长连接与后台 Heartbeat 调度）
-- **阶段验收标准（DoD）**：手机飞书收到结构化早报卡片；点击「展开深挖」或直接回复追问，Agent 调用多跳 RAG 返回带原文引用 ID 的深度回答；点赞/点踩后数据库反馈表实时入库并影响下一轮 L1 打分。
+### Stage 4（第 4 周）：混合检索 Agentic RAG + 飞书长连接闭环 ✅ 已完成
+- [x] **混合检索引擎**（`src/xclaw/storage/retrieval.py`）并行召回 FTS5 BM25 与 SQLite float32 向量，通过 sqlite-vec 计算余弦距离，扩展不可用时使用 Python 实现。采用 RRF、时间衰减与有界反馈重排，并接入 L2 历史笔记检索。
+- [x] **Agentic Multi-hop RAG 与强溯源**（`src/xclaw/agent/rag.py`）支持问题拆解，证据不足时补充本地查询并读全文。逐一核对内联引用是否出现在实际提交给模型的证据中，校验失败时最多修复一次。
+- [x] **飞书 WebSocket 与交互卡片**（`src/xclaw/channels/feishu.py`）支持私聊与群聊 @mention，定时推送新增笔记简报。卡片点踩和点赞写入 `feedback_events`，影响后续检索和 L1 偏好样本。展开深挖先返回提示，再异步推送带引用的回答。
+- [x] **CLI** 已接入 `search --mode`、`index-vectors`、`ask` 和 `serve --with-heartbeat`，支持可选的 Heartbeat 调度间隔。
+- **离线验收**覆盖旧库迁移、原生与回退向量排序、向量回填和级联删除、两跳问答与引用修复、飞书 SDK 事件分发、反馈落库和 SIGTERM 退出。2026-12-03 执行 `.venv/bin/pytest -v`，116 个测试全部通过。`.venv/bin/ruff check src tests` 和 `git diff --check` 均通过。
+- **真机验收**需要在已发布的飞书应用中验证手机接收简报、点击深挖、直接追问及反馈闭环。本次验收使用离线测试。
 
 ---
 

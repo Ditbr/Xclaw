@@ -12,6 +12,7 @@ from rich.control import strip_control_codes
 from xclaw.agent.context import ContextManager
 from xclaw.agent.loop import AgentLoop, AgentStop
 from xclaw.config import Settings
+from xclaw.llm.embeddings import configured_embeddings
 from xclaw.llm.router import ModelRouter, ModelTier
 from xclaw.storage.db import Database
 from xclaw.tools.knowledge import register_knowledge_tools
@@ -58,6 +59,7 @@ async def run_chat(
         context = stack.enter_context(ContextManager(settings.data_dir / "tool_outputs"))
         context.cleanup_stale(max_age_seconds=24 * 60 * 60)
         router = await stack.enter_async_context(ModelRouter(settings, db))
+        provider = await stack.enter_async_context(configured_embeddings(settings, db))
         agent = AgentLoop(
             router, context, tier=tier, max_steps=max_steps, token_budget=token_budget
         )
@@ -76,7 +78,9 @@ async def run_chat(
                 continue
 
             registry = ToolRegistry(timeout=settings.http_timeout_seconds)
-            register_knowledge_tools(registry, db, settings.sources_config)
+            register_knowledge_tools(
+                registry, db, settings.sources_config, settings=settings, provider=provider
+            )
             context.register_tool(registry)
             try:
                 async with load_mcp_tools(

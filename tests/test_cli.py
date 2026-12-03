@@ -159,3 +159,153 @@ def test_heartbeat_cli_forwards_loop_options(tmp_path: Path, monkeypatch) -> Non
     result = runner.invoke(app, ["run-heartbeat", "--loop", "--interval", "5", "--limit", "2"])
     assert result.exit_code == 0, result.output
     assert seen == [(5, 2, True)]
+
+
+@pytest.fixture
+def stage4_cli(tmp_path, monkeypatch):
+    from xclaw.config import Settings
+    from xclaw.models import DocumentRecord, DocumentTier
+    from xclaw.storage.db import Database
+
+    monkeypatch.chdir(tmp_path)
+    for key in ("EMBED_API_KEY", "L1_API_KEY", "L2_API_KEY", "FEISHU_APP_ID", "FEISHU_APP_SECRET"):
+        monkeypatch.setenv(f"XCLAW_{key}", "")
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    settings = Settings()
+    db = Database(settings.db_path)
+    db.init_schema()
+    for label, tier in (("lexical", DocumentTier.NOTE), ("inbox", DocumentTier.INBOX)):
+        doc = DocumentRecord(
+            doc_id=f"doc-{label}",
+            doc_tier=tier,
+            title=f"Cursor {label}",
+            source_type="rss",
+            source_url=f"https://example.com/{label}",
+            summary="",
+            body_markdown="cursor offsets",
+            vault_path=f"{tier.value}/{label}.md",
+        )
+        db.upsert_document_with_chunks(doc, ["cursor offsets"])
+    return db, settings
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code", "expected"),
+    [
+        (["search", "cursor"], 0, "(doc-lexical)"),
+        (["search", "cursor", "--mode", "hybrid"], 0, "(doc-lexical)"),
+        (["search", "cursor", "--mode", "bm25", "--include-inbox"], 0, "(doc-inbox)"),
+        (["search", "cursor", "--mode", "vector"], 1, "XCLAW_EMBED_API_KEY"),
+        (["search", "cursor", "--mode", "invalid"], 2, "Invalid value for '--mode'"),
+        (["index-vectors"], 1, "XCLAW_EMBED_API_KEY"),
+        (["ask", "  "], 2, "Enter a question."),
+        (["ask", "cursor", "--max-hops", "0"], 2, "Invalid value for '--max-hops'"),
+        (["ask", "cursor", "--mode", "invalid"], 2, "Invalid value for '--mode'"),
+        (["ask", "cursor", "--mode", "vector"], 1, "XCLAW_EMBED_API_KEY"),
+        (["ask", "cursor", "--mode", "bm25"], 1, "XCLAW_L1_API_KEY or XCLAW_L2_API_KEY"),
+        (["serve"], 1, "XCLAW_FEISHU_APP_ID and XCLAW_FEISHU_APP_SECRET"),
+        (["serve", "--interval", "5"], 2, "--interval requires --with-heartbeat"),
+        (["serve", "--with-heartbeat", "--interval", "0"], 2, "Invalid value for '--interval'"),
+    ],
+)
+def test_stage4_cli_modes_validation_and_missing_credentials(stage4_cli, args, exit_code, expected):
+    result = runner.invoke(app, args)
+    assert result.exit_code == exit_code, result.output
+    assert expected in result.output
+
+
+def test_cli_indexes_and_searches_configured_vectors_offline(stage4_cli, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from xclaw import cli
+
+    db, settings = stage4_cli
+    operations = []
+
+    class Provider:
+        async def embed(self, texts, *, run_id):
+            operations.append((texts, run_id))
+            return [[1.0, 0.0] for _ in texts]
+
+    @asynccontextmanager
+    async def configured_embeddings(*args):
+        yield Provider()
+        operations.append("closed")
+
+    monkeypatch.setattr(cli, "configured_embeddings", configured_embeddings)
+    indexed = runner.invoke(app, ["index-vectors", "--include-inbox"])
+    assert indexed.exit_code == 0, indexed.output
+    assert "Indexed 2 chunk vectors" in indexed.output
+    assert db.list_unembedded_chunks(settings.embed_model, include_inbox=True) == []
+    result = runner.invoke(app, ["search", "semantic", "--mode", "vector"])
+    assert result.exit_code == 0, result.output
+    assert "(doc-lexical)" in result.output and "(doc-inbox)" not in result.output
+    assert operations[0][1].startswith("index-")
+    assert operations[2][0] == ["semantic"] and operations[2][1].startswith("search-")
+    assert operations[1] == operations[3] == "closed"
+
+
+def test_ask_prints_grounded_answer_sources_and_warning(stage4_cli, monkeypatch):
+    from types import SimpleNamespace
+
+    from xclaw.llm.router import ModelRouter
+
+    monkeypatch.setenv("XCLAW_L2_API_KEY", "offline")
+    payloads = []
+
+    async def plan(self, messages, schema, **kwargs):
+        assert kwargs["tier"] == "strong"
+        return schema(sub_queries=["cursor"])
+
+    async def complete(self, messages, **kwargs):
+        payloads.append(messages)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content="Offsets [doc-inbox] [doc-fake]."))
+            ]
+        )
+
+    monkeypatch.setattr(ModelRouter, "complete_structured", plan)
+    monkeypatch.setattr(ModelRouter, "complete", complete)
+    result = runner.invoke(
+        app, ["ask", "cursor?", "--mode", "bm25", "--max-hops", "1", "--include-inbox"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Offsets [doc-inbox] [doc-fake]." in result.output
+    assert "Verified citations: doc-inbox (precision 50%)" in result.output
+    assert "Unverified citations: doc-fake" in result.output
+    assert "Sources" in result.output and "https://example.com/inbox" in result.output
+    assert len(payloads) == 2
+
+
+def test_serve_reports_missing_sdk_and_forwards_heartbeat_options(stage4_cli, monkeypatch):
+    import sys
+
+    from xclaw.channels import feishu
+
+    monkeypatch.setenv("XCLAW_FEISHU_APP_ID", "cli_offline")
+    monkeypatch.setenv("XCLAW_FEISHU_APP_SECRET", "offline")
+    with monkeypatch.context() as missing:
+        missing.setitem(sys.modules, "lark_oapi", None)
+        result = runner.invoke(app, ["serve"])
+        assert result.exit_code == 1, result.output
+        assert "uv sync --extra feishu" in result.output
+
+    calls = []
+
+    def run(settings, db, vault, **kwargs):
+        calls.append((settings.feishu_app_id, db.db_path, vault.vault_dir, kwargs))
+
+    monkeypatch.setattr(feishu, "run_feishu_server", run)
+    result = runner.invoke(app, ["serve", "--with-heartbeat", "--interval", "5"])
+    assert result.exit_code == 0, result.output
+    _, settings = stage4_cli
+    assert calls == [
+        (
+            "cli_offline",
+            settings.db_path,
+            settings.vault_dir,
+            {"with_heartbeat": True, "interval_minutes": 5},
+        )
+    ]

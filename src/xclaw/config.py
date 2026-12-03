@@ -11,6 +11,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from xclaw.models import SourceConfig, SourcesFile
 
 
+def has_api_key(value: str) -> bool:
+    return value.strip() not in {"", "your_api_key_here", "your_embedding_api_key_here"}
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="XCLAW_",
@@ -51,9 +55,15 @@ class Settings(BaseSettings):
     l2_candidate_window_days: int = Field(default=30, ge=1)
     heartbeat_interval_minutes: int = Field(default=360, ge=1)
 
+    # Hybrid retrieval (Stage 4)
+    rrf_k: int = Field(default=60, ge=1)
+    retrieval_time_decay_half_life_days: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    retrieval_time_decay_weight: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+    retrieval_feedback_weight: float = Field(default=0.15, ge=0.0, le=0.5, allow_inf_nan=False)
+
     # Collector settings
     github_token: str = ""
-    http_timeout_seconds: float = 20.0
+    http_timeout_seconds: float = Field(default=20.0, gt=0, allow_inf_nan=False)
     max_concurrent_collectors: int = 4
 
     # Feishu bot (Stage 4)

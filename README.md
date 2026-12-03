@@ -8,20 +8,20 @@ Xclaw is built from first principles (no black-box agent frameworks) to combine:
 3. **Async Agent Runtime + MCP + Feishu WebSocket**: Hand-written `asyncio` agent loop with SQLite checkpointing, MCP tool support, and Feishu interactive cards (`👍/👎/Deep Dive`).
 4. **Dual-Track Eval Harness**: Quantified benchmarks for both Triage Funnel efficiency and Agentic Multi-hop RAG quality.
 
-## Quick Start (Stage 1)
+## Quick Start
 
 ```bash
-uv sync --group dev --extra llm
+uv sync --group dev --extra llm --extra vec --extra feishu
 cp -n .env.example .env
 
 # Initialize SQLite database & Markdown vault
-uv run xclaw init
+uv run --no-sync xclaw init
 
 # Run multi-source async collection (arXiv + GitHub Releases + RSS)
-uv run xclaw collect
+uv run --no-sync xclaw collect
 
 # Inspect database & vault status
-uv run xclaw status
+uv run --no-sync xclaw status
 ```
 
 ## Debugging collection
@@ -31,8 +31,8 @@ and digests by default. To inspect raw entries in FTS5, index and search the inb
 explicitly.
 
 ```bash
-uv run xclaw collect --index-inbox
-uv run xclaw search "tool-use" --include-inbox
+uv run --no-sync xclaw collect --index-inbox
+uv run --no-sync xclaw search "tool-use" --include-inbox
 ```
 
 ## Chat with the knowledge base
@@ -41,8 +41,8 @@ Configure a model provider in your local `.env`. Chat uses L2 (strong) when its
 API key is set and otherwise uses L1 (fast). Choose a tier explicitly with `--tier`.
 
 ```bash
-uv run --extra llm xclaw chat
-uv run --extra llm xclaw chat --ask "List three recent items with source links"
+uv run --no-sync xclaw chat
+uv run --no-sync xclaw chat --ask "List three recent items with source links"
 ```
 
 Interactive chat streams answers and shows tool activity. History lasts for the
@@ -73,8 +73,8 @@ Preview L0 and L1 on a temporary copy with `XCLAW_L1_API_KEY`. To generate notes
 and a digest, configure `XCLAW_L2_API_KEY` and run without `--dry-run`.
 
 ```bash
-uv run --extra llm xclaw digest --dry-run --limit 35
-uv run --extra llm xclaw digest --limit 35
+uv run --no-sync xclaw digest --dry-run --limit 35
+uv run --no-sync xclaw digest --limit 35
 ```
 
 The preview shows cluster counts, L1 scores, selection decisions, and reported
@@ -89,10 +89,10 @@ An empty run records its stats in SQLite.
 ## Schedule and resume collection
 
 ```bash
-uv run --extra llm xclaw run-heartbeat --limit 35
-uv run --extra llm xclaw run-heartbeat --loop --interval 360
-uv run --extra llm xclaw resume RUN_ID
-uv run --extra llm xclaw resume --latest
+uv run --no-sync xclaw run-heartbeat --limit 35
+uv run --no-sync xclaw run-heartbeat --loop --interval 360
+uv run --no-sync xclaw resume RUN_ID
+uv run --no-sync xclaw resume --latest
 ```
 
 Heartbeat collects configured sources before running the same funnel as
@@ -107,6 +107,57 @@ completed notes, and publishes one digest with all notes from that run.
 Configure model request timeouts with `XCLAW_LLM_TIMEOUT_SECONDS` (120 seconds
 by default). Collectors use `XCLAW_HTTP_TIMEOUT_SECONDS` (20 seconds by default).
 
+## Search and ask the knowledge base
+
+```bash
+uv run --no-sync xclaw search "replay cursor" --mode bm25
+uv run --no-sync xclaw index-vectors
+uv run --no-sync xclaw search "how offsets are recovered" --mode vector
+uv run --no-sync xclaw search "replay cursor" --mode hybrid
+uv run --no-sync xclaw ask "How does cursor recovery compare with snapshots?" --max-hops 2
+```
+
+`search` and `ask` default to `hybrid`. Hybrid uses BM25 alone when there is no
+embedding key or no eligible indexed vector. Configure `XCLAW_EMBED_API_KEY`,
+`XCLAW_EMBED_BASE_URL`, and `XCLAW_EMBED_MODEL` to enable vector retrieval.
+`index-vectors` backfills missing vectors for the configured model. Run it
+after changing models or when adding previously stored notes and digests.
+New Heartbeat notes are indexed automatically when embedding is configured.
+Use `--include-inbox` on any of these commands to opt into explicitly indexed
+inbox chunks.
+
+`ask` uses L1 for query planning and L2 for synthesis when both are configured.
+With a single key it uses that tier throughout. It shows verified document IDs,
+their sources, and a warning if any citations remain unverified or an answer
+has no verified citations. Model and embedding calls send the relevant question,
+text, or evidence to the providers configured in `.env`.
+
+## Run the Feishu bot
+
+1. Enable the bot capability in a Feishu custom app. Give it permission to
+   send messages and receive private messages or group @mentions as needed.
+2. Choose long connection delivery for events and callbacks, subscribe to
+   `im.message.receive_v1` and `card.action.trigger`. Start `xclaw serve` with
+   the credentials from step 3 when the console asks for a connection, then
+   publish the app.
+   [Feishu Python event setup](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
+   · [Interactive card quick start](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/quick-start)
+3. Set `XCLAW_FEISHU_APP_ID` and `XCLAW_FEISHU_APP_SECRET` in `.env`.
+   For scheduled digest delivery, set `XCLAW_FEISHU_DEFAULT_CHAT_ID` to a chat
+   the bot can message.
+
+```bash
+uv run --no-sync xclaw serve
+uv run --no-sync xclaw serve --with-heartbeat --interval 360
+```
+
+Send a question or use `/status`, `/recent`, `/search QUERY`, `/like DOC_ID`,
+`/dislike DOC_ID`, or `/dive DOC_ID`. In group chats, @mention the bot.
+Scheduled runs with new notes push a digest card to the configured chat.
+The card buttons record feedback for retrieval and the next L1 scoring pass
+or queue a deep dive in the current chat. Press Ctrl+C to stop the server.
+The optional Heartbeat uses the same workspace lock as the standalone commands.
+
 ## Project Docs
 
 * **Roadmap & Architecture**: [docs/plan.md](docs/plan.md)
@@ -116,6 +167,7 @@ by default). Collectors use `XCLAW_HTTP_TIMEOUT_SECONDS` (20 seconds by default)
 ## Development
 
 ```bash
-uv run --extra llm pytest
-uv run ruff check src tests
+uv run --no-sync pytest -v
+uv run --no-sync ruff check src tests
+git diff --check
 ```

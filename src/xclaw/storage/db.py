@@ -7,9 +7,10 @@ import re
 import sqlite3
 import struct
 import unicodedata
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from math import fsum, hypot, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,60 @@ CREATE TABLE IF NOT EXISTS raw_item_embeddings (
     PRIMARY KEY (raw_item_id, model)
 );
 """
+
+_CHUNK_EMBEDDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunk_embeddings (
+    chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL CHECK(dim > 0),
+    vector_blob BLOB NOT NULL CHECK(length(vector_blob) = 4 * dim),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chunk_id, model)
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings(model, chunk_id);
+"""
+
+
+def _load_sqlite_vec(conn: sqlite3.Connection) -> bool:
+    """Load sqlite-vec C extension when installed and supported by sqlite3."""
+    if not hasattr(conn, "enable_load_extension"):
+        return False
+    try:
+        import sqlite_vec
+    except ImportError:
+        return False
+    try:
+        conn.enable_load_extension(True)
+    except sqlite3.Error:
+        return False
+    try:
+        sqlite_vec.load(conn)
+        return True
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        conn.enable_load_extension(False)
+
+
+def _pack_chunk_vector(vector: Sequence[float]) -> bytes:
+    vector_format = f"<{len(vector)}f"
+    try:
+        blob = struct.pack(vector_format, *vector)
+    except OverflowError as error:
+        raise ValueError("Chunk embedding must fit in float32") from error
+    values = struct.unpack(vector_format, blob)
+    if not any(values) or not all(isfinite(value) for value in values):
+        raise ValueError("Chunk embedding must contain finite, nonzero float32 data")
+    return blob
+
+
+def _cosine_distance(left: Sequence[float], right: Sequence[float]) -> float:
+    left_norm = hypot(*left)
+    right_norm = hypot(*right)
+    if left_norm == 0.0 or right_norm == 0.0:
+        return 1.0
+    sim = fsum(a * b for a, b in zip(left, right, strict=True)) / (left_norm * right_norm)
+    return max(0.0, 1.0 - min(1.0, sim))
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -113,6 +168,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     created_at TEXT NOT NULL,
     UNIQUE(doc_id, chunk_index)
 );
+""" + _CHUNK_EMBEDDINGS_SCHEMA + """
 
 CREATE TABLE IF NOT EXISTS feedback_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,13 +273,12 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.create_function("fts_text", 1, _fts_text, deterministic=True)
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+    def connect(self, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=timeout)
         try:
+            conn.row_factory = sqlite3.Row
+            conn.create_function("fts_text", 1, _fts_text, deterministic=True)
+            conn.execute("PRAGMA foreign_keys = ON;")
             yield conn
             conn.commit()
         except Exception:
@@ -245,6 +300,19 @@ class Database:
                 if name not in raw_columns:
                     conn.execute(f"ALTER TABLE raw_items ADD COLUMN {name} {kind}")
             self._migrate_raw_embeddings(conn)
+            feedback_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(feedback_events)")
+            }
+            if "event_key" not in feedback_columns:
+                conn.execute("ALTER TABLE feedback_events ADD COLUMN event_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_event_key "
+                "ON feedback_events(channel, event_key)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_feedback_doc_action "
+                "ON feedback_events(doc_id, action)"
+            )
             source_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
             if "enabled_override" not in source_columns:
                 conn.execute(
@@ -662,8 +730,8 @@ class Database:
             "fetched_at": datetime.fromisoformat(row["fetched_at"]),
         }
 
-    def has_document(self, doc_id: str) -> bool:
-        with self.connect() as conn:
+    def has_document(self, doc_id: str, *, timeout: float = 5.0) -> bool:
+        with self.connect(timeout=timeout) as conn:
             return conn.execute(
                 "SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone() is not None
@@ -748,12 +816,16 @@ class Database:
             return []
         query_sql = """
                 SELECT
+                    c.id AS chunk_id,
                     c.doc_id AS doc_id,
                     c.chunk_index AS chunk_index,
                     c.title,
                     c.content,
+                    d.doc_tier,
                     d.source_url,
                     d.vault_path,
+                    d.published_at,
+                    d.created_at,
                     bm25(chunks_fts) AS rank
                 FROM chunks_fts
                 JOIN chunks c ON c.id = chunks_fts.rowid
@@ -771,7 +843,8 @@ class Database:
                     ) AS position
                     FROM matches
                 )
-                SELECT doc_id, chunk_index, title, content, source_url, vault_path, rank
+                SELECT chunk_id, doc_id, chunk_index, title, content, doc_tier,
+                       source_url, vault_path, published_at, created_at, rank
                 FROM ranked WHERE position = 1
             """
         with self.connect() as conn:
@@ -780,6 +853,198 @@ class Database:
                 (match, include_inbox, doc_tier, doc_tier, limit),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def list_unembedded_chunks(
+        self,
+        model: str,
+        *,
+        include_inbox: bool = False,
+        doc_ids: list[str] | None = None,
+        limit: int | None = None,
+        after_chunk_id: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List chunks missing a cached float32 embedding for the requested model."""
+        clauses = ["c.id > ?", "ce.chunk_id IS NULL", "(? OR d.doc_tier != 'inbox')"]
+        params: list[Any] = [model, after_chunk_id, include_inbox]
+        if doc_ids is not None:
+            if not doc_ids:
+                return []
+            clauses.append("c.doc_id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(doc_ids))
+        where = " AND ".join(clauses)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.title, c.content
+                FROM chunks c
+                JOIN documents d ON d.doc_id = c.doc_id
+                LEFT JOIN chunk_embeddings ce ON ce.chunk_id = c.id AND ce.model = ?
+                WHERE {where}
+                ORDER BY c.id
+                LIMIT ?
+                """,
+                (*params, -1 if limit is None else limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def has_chunk_embeddings(
+        self, model: str, *, include_inbox: bool, doc_tier: DocumentTier | None
+    ) -> bool:
+        with self.connect() as conn:
+            return conn.execute(
+                """
+                SELECT 1 FROM chunk_embeddings ce
+                JOIN chunks c ON c.id = ce.chunk_id
+                JOIN documents d ON d.doc_id = c.doc_id
+                WHERE ce.model = ? AND (? OR d.doc_tier != 'inbox')
+                    AND (? IS NULL OR d.doc_tier = ?)
+                LIMIT 1
+                """,
+                (model, include_inbox, doc_tier, doc_tier),
+            ).fetchone() is not None
+
+    def has_searchable_chunks(
+        self, *, include_inbox: bool, doc_tier: DocumentTier | None
+    ) -> bool:
+        with self.connect() as conn:
+            return conn.execute(
+                """
+                SELECT 1 FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
+                WHERE (? OR d.doc_tier != 'inbox') AND (? IS NULL OR d.doc_tier = ?)
+                LIMIT 1
+                """,
+                (include_inbox, doc_tier, doc_tier),
+            ).fetchone() is not None
+
+    def save_chunk_embeddings(self, model: str, vectors: Mapping[int, Sequence[float]]) -> int:
+        """Insert float32 vectors only for chunks still present after embedding."""
+        if not vectors:
+            return 0
+        now = _iso(datetime.now(UTC))
+        with self.connect() as conn:
+            cursor = conn.executemany(
+                """
+                INSERT INTO chunk_embeddings (chunk_id, model, dim, vector_blob, created_at)
+                SELECT id, ?, ?, ?, ? FROM chunks WHERE id = ?
+                ON CONFLICT(chunk_id, model) DO NOTHING
+                """,
+                (
+                    (model, len(vector), _pack_chunk_vector(vector), now, chunk_id)
+                    for chunk_id, vector in vectors.items()
+                ),
+            )
+            return cursor.rowcount
+
+    def search_vector(
+        self,
+        query_vector: Sequence[float],
+        model: str,
+        *,
+        limit: int = 10,
+        include_inbox: bool = False,
+        doc_tier: DocumentTier | None = None,
+        distinct_documents: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Run dense cosine similarity search using sqlite-vec when available."""
+        dim = len(query_vector)
+        if dim == 0 or limit < 1:
+            return []
+        query_blob = _pack_chunk_vector(query_vector)
+        with self.connect() as conn:
+            if not _load_sqlite_vec(conn):
+                vector_format = f"<{dim}f"
+                query = struct.unpack(vector_format, query_blob)
+
+                def distance(blob: bytes, _query_blob: bytes) -> float:
+                    return _cosine_distance(query, struct.unpack(vector_format, blob))
+
+                conn.create_function("vec_distance_cosine", 2, distance, deterministic=True)
+
+            sql = """
+                SELECT c.id AS chunk_id, c.doc_id AS doc_id, c.chunk_index, c.title, c.content,
+                       d.doc_tier, d.source_url, d.vault_path, d.published_at, d.created_at,
+                       COALESCE(vec_distance_cosine(ce.vector_blob, ?), 1.0) AS distance
+                FROM chunk_embeddings ce
+                JOIN chunks c ON c.id = ce.chunk_id
+                JOIN documents d ON d.doc_id = c.doc_id
+                WHERE ce.model = ? AND ce.dim = ? AND (? OR d.doc_tier != 'inbox')
+                    AND (? IS NULL OR d.doc_tier = ?)
+            """
+            if distinct_documents:
+                sql = f"""
+                    WITH matches AS MATERIALIZED ({sql}),
+                    ranked AS (
+                        SELECT *, ROW_NUMBER() OVER (
+                            PARTITION BY doc_id ORDER BY distance, chunk_index
+                        ) AS position FROM matches
+                    )
+                    SELECT chunk_id, doc_id, chunk_index, title, content, doc_tier,
+                           source_url, vault_path, published_at, created_at, distance
+                    FROM ranked WHERE position = 1
+                """
+            rows = conn.execute(
+                sql + " ORDER BY distance, doc_id, chunk_index LIMIT ?",
+                (query_blob, model, dim, include_inbox, doc_tier, doc_tier, limit),
+            )
+            return [
+                {**dict(row), "similarity": min(1.0, max(-1.0, 1.0 - row["distance"]))}
+                for row in rows
+            ]
+
+    def record_feedback(
+        self,
+        *,
+        action: str,
+        channel: str,
+        doc_id: str | None = None,
+        raw_item_id: int | None = None,
+        note: str = "",
+        timeout: float = 5.0,
+        event_key: str | None = None,
+    ) -> int:
+        """Persist a user feedback event (like/dislike/bookmark) for L1 and retrieval."""
+        if action not in {"like", "dislike", "bookmark"}:
+            raise ValueError(f"Unsupported feedback action: {action!r}")
+        if doc_id is None and raw_item_id is None:
+            raise ValueError("Feedback requires a doc_id or raw_item_id")
+        now = _iso(datetime.now(UTC))
+        with self.connect(timeout=timeout) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO feedback_events (
+                    doc_id, raw_item_id, channel, action, note, created_at, event_key
+                )
+                VALUES (?, COALESCE(?, (SELECT raw_item_id FROM documents WHERE doc_id = ?)),
+                        ?, ?, ?, ?, ?)
+                ON CONFLICT(channel, event_key) DO NOTHING
+                RETURNING id
+                """,
+                (doc_id, raw_item_id, doc_id, channel, action, note.strip(), now, event_key),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT id FROM feedback_events WHERE channel = ? AND event_key = ?",
+                    (channel, event_key),
+                ).fetchone()
+            return int(row["id"])
+
+    def get_feedback_scores(self, doc_ids: Sequence[str]) -> dict[str, int]:
+        """Return net (likes - dislikes) per document ID for retrieval weighting."""
+        unique = list(dict.fromkeys(doc_ids))
+        if not unique:
+            return {}
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT doc_id,
+                       SUM(CASE action WHEN 'like' THEN 1 WHEN 'dislike' THEN -1 ELSE 0 END) AS net
+                FROM feedback_events
+                WHERE doc_id IN (SELECT value FROM json_each(?)) AND action IN ('like', 'dislike')
+                GROUP BY doc_id
+                """,
+                (json.dumps(unique),),
+            ).fetchall()
+        return {row["doc_id"]: int(row["net"] or 0) for row in rows}
 
     def get_document_record(self, doc_id: str) -> DocumentRecord | None:
         with self.connect() as conn:

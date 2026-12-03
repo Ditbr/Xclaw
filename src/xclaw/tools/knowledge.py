@@ -7,8 +7,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from xclaw.config import load_sources
+from xclaw.config import Settings, load_sources
+from xclaw.llm.embeddings import EmbeddingProvider
 from xclaw.storage.db import Database
+from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, RetrievalMode
 from xclaw.tools.registry import ToolError, ToolRegistry
 
 
@@ -20,6 +22,7 @@ class SearchArguments(ToolArguments):
     query: Annotated[str, Field(min_length=1, max_length=500)]
     limit: Annotated[int, Field(ge=1, le=10)] = 5
     include_inbox: bool = False
+    mode: RetrievalMode = "hybrid"
 
 
 class DocumentArguments(ToolArguments):
@@ -36,15 +39,41 @@ class SourceArguments(ToolArguments):
     source_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None
 
 
-def register_knowledge_tools(registry: ToolRegistry, db: Database, sources_path: Path) -> None:
+class FeedbackArguments(ToolArguments):
+    doc_id: Annotated[str, Field(min_length=1, max_length=128)]
+    action: Literal["like", "dislike", "bookmark"]
+    note: Annotated[str, Field(max_length=300)] = ""
+
+
+def register_knowledge_tools(
+    registry: ToolRegistry,
+    db: Database,
+    sources_path: Path,
+    *,
+    settings: Settings | None = None,
+    provider: EmbeddingProvider | None = None,
+) -> None:
+    retriever = HybridRetriever(db, settings or Settings(_env_file=None))
+
     async def search(args: SearchArguments) -> list[dict]:
-        hits = db.search_fts(args.query, limit=args.limit, include_inbox=args.include_inbox)
+        if args.mode == "vector" and provider is None:
+            raise ToolError(EMBEDDING_REQUIRED)
+        hits = await retriever.search(
+            args.query,
+            mode=args.mode,
+            limit=args.limit,
+            include_inbox=args.include_inbox,
+            distinct_documents=True,
+            provider=provider,
+        )
         return [
             {
-                "doc_id": hit["doc_id"],
-                "title": hit["title"],
-                "source_url": hit["source_url"],
-                "snippet": hit["content"][:400],
+                "doc_id": hit.doc_id,
+                "title": hit.title,
+                "source_url": hit.source_url,
+                "snippet": hit.content[:400],
+                "score": round(hit.score, 6),
+                "feedback_net": hit.feedback_net,
             }
             for hit in hits
         ]
@@ -78,10 +107,18 @@ def register_knowledge_tools(registry: ToolRegistry, db: Database, sources_path:
         db.set_source_enabled(source, override)
         return {"id": source.id, "enabled": source.enabled if override is None else override}
 
+    async def feedback(args: FeedbackArguments) -> dict:
+        if db.get_document(args.doc_id, include_inbox=True) is None:
+            raise ToolError(f"Unknown document ID: {args.doc_id}")
+        event_id = db.record_feedback(
+            doc_id=args.doc_id, action=args.action, channel="cli", note=args.note
+        )
+        return {"event_id": event_id, "doc_id": args.doc_id, "action": args.action}
+
     registry.register(
         "search_knowledge",
-        "Search local notes and digests. Use short keyword queries. "
-        "include_inbox also searches raw items that were explicitly indexed.",
+        "Search local notes and digests with hybrid RRF + time-decay + feedback ranking. "
+        "Use short keyword queries. include_inbox also searches explicitly indexed raw items.",
         SearchArguments,
         search,
     )
@@ -100,4 +137,10 @@ def register_knowledge_tools(registry: ToolRegistry, db: Database, sources_path:
         "locally or reset it to the YAML default.",
         SourceArguments,
         manage,
+    )
+    registry.register(
+        "record_feedback",
+        "Record user feedback (like, dislike, or bookmark) on a document ID.",
+        FeedbackArguments,
+        feedback,
     )

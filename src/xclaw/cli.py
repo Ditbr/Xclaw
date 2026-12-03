@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Annotated
+from uuid import uuid4
 
 import typer
 from rich.console import Console
@@ -16,8 +18,10 @@ from rich.table import Table
 from yaml import YAMLError
 
 from xclaw.collectors.registry import create_default_registry, run_collection
-from xclaw.config import Settings, load_sources
+from xclaw.config import Settings, has_api_key, load_sources
+from xclaw.llm.embeddings import configured_embeddings
 from xclaw.storage.db import Database
+from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, index_document_chunks
 from xclaw.storage.vault import MarkdownVault
 
 if TYPE_CHECKING:
@@ -194,54 +198,196 @@ def recent(
     console.print(table)
 
 
+class SearchMode(StrEnum):
+    HYBRID = "hybrid"
+    BM25 = "bm25"
+    VECTOR = "vector"
+
+
 @app.command()
 def search(
-    query: Annotated[str, typer.Argument(help="Full-text search query (SQLite FTS5 BM25).")],
-    limit: Annotated[int, typer.Option("--limit", "-n", help="Max results to return.")] = 5,
+    query: Annotated[str, typer.Argument(help="Search query for the local knowledge base.")],
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, help="Max results.")] = 5,
     include_inbox: Annotated[
         bool,
         typer.Option("--include-inbox", help="Include explicitly indexed raw inbox items."),
     ] = False,
+    mode: Annotated[SearchMode, typer.Option(help="Retrieval mode.")] = SearchMode.HYBRID,
 ) -> None:
-    """Search indexed knowledge-base chunks using SQLite FTS5 BM25."""
-    _, db, _ = _load_runtime()
-    results = db.search_fts(query=query, limit=limit, include_inbox=include_inbox)
+    """Search indexed chunks with BM25, vector recall, or both."""
+    if not query.strip():
+        raise typer.BadParameter("Enter a search query.", param_hint="query")
+
+    async def retrieve():
+        async with configured_embeddings(settings, db) as provider:
+            return await retriever.search(
+                query,
+                mode=mode.value,
+                limit=limit,
+                include_inbox=include_inbox,
+                distinct_documents=False,
+                provider=provider,
+                run_id=f"search-{uuid4().hex[:12]}",
+            )
+
+    with _pipeline_errors():
+        settings, db, _ = _load_runtime()
+        retriever = HybridRetriever(db, settings)
+        if mode is SearchMode.BM25:
+            results = asyncio.run(
+                retriever.search(
+                    query,
+                    mode="bm25",
+                    limit=limit,
+                    include_inbox=include_inbox,
+                    distinct_documents=False,
+                )
+            )
+        else:
+            results = asyncio.run(retrieve())
+
     if not results:
         console.print(f"[yellow]No matches found for:[/yellow] {escape(query)}")
         return
 
     for idx, hit in enumerate(results, start=1):
-        snippet = hit["content"].replace("\n", " ")[:220]
-        title = escape(hit["title"])
-        doc_id = escape(hit["doc_id"])
-        header = f"\n[bold cyan]{idx}. {title}[/bold cyan] ([dim]{doc_id}[/dim])"
-        console.print(header)
-        console.print(f"   Vault : {hit['vault_path']}", markup=False)
-        console.print(f"   URL   : {hit['source_url']}", markup=False)
+        snippet = hit.content.replace("\n", " ")[:220]
+        console.print(
+            f"\n[bold cyan]{idx}. {escape(hit.title)}[/bold cyan] ([dim]{escape(hit.doc_id)}[/dim])"
+        )
+        console.print(f"   Vault : {hit.vault_path}", markup=False)
+        console.print(f"   URL   : {hit.source_url}", markup=False)
         console.print(f"   Match : {snippet}...", markup=False)
+
+
+@app.command()
+def index_vectors(
+    include_inbox: Annotated[
+        bool, typer.Option("--include-inbox", help="Include explicitly indexed inbox chunks.")
+    ] = False,
+) -> None:
+    """Backfill missing float32 chunk embeddings for the configured model."""
+
+    async def index() -> int:
+        async with configured_embeddings(settings, db) as provider:
+            if provider is None:
+                raise ValueError("Configure XCLAW_EMBED_API_KEY in .env to index vectors.")
+            return await index_document_chunks(
+                db,
+                provider,
+                settings.embed_model,
+                run_id=f"index-{uuid4().hex[:12]}",
+                include_inbox=include_inbox,
+            )
+
+    with _pipeline_errors():
+        settings, db, _ = _load_runtime()
+        count = asyncio.run(index())
+    console.print(f"Indexed {count} chunk vectors ({settings.embed_model}).", markup=False)
+
+
+@app.command()
+def ask(
+    question: Annotated[str, typer.Argument(help="Question about the local knowledge base.")],
+    mode: Annotated[SearchMode, typer.Option(help="Retrieval mode.")] = SearchMode.HYBRID,
+    max_hops: Annotated[int, typer.Option(min=1, help="Maximum retrieval hops.")] = 2,
+    include_inbox: Annotated[
+        bool, typer.Option("--include-inbox", help="Include explicitly indexed inbox chunks.")
+    ] = False,
+) -> None:
+    """Answer a question with multi-hop retrieval and verified inline citations."""
+    if not question.strip():
+        raise typer.BadParameter("Enter a question.", param_hint="question")
+
+    async def answer():
+        from contextlib import AsyncExitStack
+
+        from xclaw.agent.rag import AgenticRAG
+        from xclaw.llm.router import ModelRouter
+
+        async with AsyncExitStack() as stack:
+            provider = None
+            if mode is not SearchMode.BM25:
+                provider = await stack.enter_async_context(configured_embeddings(settings, db))
+            router = await stack.enter_async_context(ModelRouter(settings, db))
+            return await AgenticRAG(db, router, settings).answer(
+                question,
+                mode=mode.value,
+                max_hops=max_hops,
+                include_inbox=include_inbox,
+                provider=provider,
+            )
+
+    with _pipeline_errors():
+        settings, db, _ = _load_runtime()
+        if mode is SearchMode.VECTOR and not has_api_key(settings.embed_api_key):
+            raise ValueError(EMBEDDING_REQUIRED)
+        if not (has_api_key(settings.l1_api_key) or has_api_key(settings.l2_api_key)):
+            raise ValueError("Configure XCLAW_L1_API_KEY or XCLAW_L2_API_KEY in .env for RAG.")
+        result = asyncio.run(answer())
+
+    console.print(result.answer, markup=False, highlight=False)
+    verified = ", ".join(result.cited_doc_ids) or "none"
+    precision = "N/A" if result.citation_precision is None else f"{result.citation_precision:.0%}"
+    console.print(f"Verified citations: {verified} (precision {precision})", markup=False)
+    if result.citation_warning:
+        console.print(result.citation_warning, style="yellow", markup=False)
+    if result.sources:
+        console.print("Sources", style="bold")
+        for source in result.sources:
+            location = source["source_url"] or source["vault_path"]
+            console.print(f"  {source['doc_id']} · {source['title']} · {location}", markup=False)
+
+
+@app.command()
+def serve(
+    with_heartbeat: Annotated[
+        bool, typer.Option("--with-heartbeat", help="Run scheduled collection and digest pushes.")
+    ] = False,
+    interval: Annotated[
+        int | None, typer.Option(min=1, metavar="MINUTES", help="Minutes between heartbeat runs.")
+    ] = None,
+) -> None:
+    """Run the Feishu bot via a WebSocket long connection."""
+    if interval is not None and not with_heartbeat:
+        raise typer.BadParameter("--interval requires --with-heartbeat.", param_hint="--interval")
+    with _pipeline_errors():
+        from xclaw.channels.feishu import run_feishu_server
+
+        settings, db, vault = _load_runtime()
+        run_feishu_server(
+            settings, db, vault, with_heartbeat=with_heartbeat, interval_minutes=interval
+        )
 
 
 @contextmanager
 def _pipeline_errors() -> Iterator[None]:
     try:
         from openai import APIError
-
-        from xclaw.pipeline.heartbeat import HeartbeatInterrupted
     except ModuleNotFoundError as error:
         if error.name != "openai":
             raise
-        console.print("Install pipeline dependencies with `uv sync --extra llm`.", style="yellow")
-        raise typer.Exit(code=1) from error
+        api_errors = ()
+    else:
+        api_errors = (APIError,)
 
     try:
         yield
-    except (APIError, OSError, ValueError, RuntimeError, SQLiteError, YAMLError) as error:
-        detail = type(error).__name__ if isinstance(error, APIError) else str(error)
+    except ModuleNotFoundError as error:
+        extras = {"openai": "llm", "lark_oapi": "feishu"}
+        extra = extras.get(error.name)
+        if extra is None:
+            raise
+        console.print(f"Install dependencies with `uv sync --extra {extra}`.", style="yellow")
+        raise typer.Exit(code=1) from error
+    except KeyboardInterrupt:
+        raise typer.Exit(code=130) from None
+    except (OSError, ValueError, RuntimeError, SQLiteError, YAMLError, *api_errors) as error:
+        detail = type(error).__name__ if isinstance(error, api_errors) else str(error)
         console.print(detail, style="yellow", markup=False)
         for note in getattr(error, "__notes__", ()):
             console.print(note, markup=False)
-        exit_code = 128 + error.signum if isinstance(error, HeartbeatInterrupted) else 1
-        raise typer.Exit(code=exit_code) from error
+        raise typer.Exit(code=128 + error.signum if hasattr(error, "signum") else 1) from error
 
 
 def _print_digest_result(result: DigestResult, vault: MarkdownVault) -> None:

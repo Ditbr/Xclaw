@@ -24,7 +24,7 @@ from openai.types.chat import (
 from openai.types.chat.completion_create_params import ResponseFormat
 from pydantic import BaseModel, ValidationError
 
-from xclaw.config import Settings
+from xclaw.config import Settings, has_api_key
 from xclaw.storage.db import Database
 
 ModelTier = Literal["fast", "strong"]
@@ -114,7 +114,7 @@ class ModelRouter:
         if self._stack is None:
             raise RuntimeError("Use ModelRouter inside an async with block")
         if tier not in self._clients:
-            if not config.api_key.strip():
+            if not has_api_key(config.api_key):
                 setting = "XCLAW_L1_API_KEY" if tier == "fast" else "XCLAW_L2_API_KEY"
                 raise ValueError(f"Configure {setting} to use the {tier} model")
             client = AsyncOpenAI(
