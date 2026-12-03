@@ -373,6 +373,32 @@ def ask(
 
 
 @app.command()
+def ingest(url: str) -> None:
+    """Archive a public URL as a searchable knowledge note."""
+    with _pipeline_errors():
+        from xclaw.llm.router import ModelRouter
+        from xclaw.pipeline.ingest import ingest_url
+
+        settings, db, vault = _load_runtime()
+
+        async def archive() -> None:
+            async with (
+                ModelRouter(settings, db) as router,
+                configured_embeddings(settings, db) as provider,
+            ):
+                result = await ingest_url(
+                    url, db=db, settings=settings, router=router, vault=vault,
+                    embed_provider=provider,
+                )
+            label = "Already archived" if result.already_exists else "Archived"
+            console.print(f"{label} [{result.doc.doc_id}] {result.doc.title}", markup=False)
+            console.print(f"Vault: {vault.vault_dir / result.doc.vault_path}", markup=False)
+            console.print(f"New vectors: {result.indexed_vectors}")
+
+        asyncio.run(archive())
+
+
+@app.command()
 def serve(
     with_heartbeat: Annotated[
         bool, typer.Option("--with-heartbeat", help="Run scheduled collection and digest pushes.")

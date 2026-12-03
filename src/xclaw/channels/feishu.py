@@ -20,6 +20,7 @@ from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.config import FEISHU_DIGEST_CHAT_KEY, Settings, load_effective_profile
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentRecord
+from xclaw.pipeline.ingest import IngestError, ingest_url
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
@@ -32,6 +33,7 @@ from xclaw.tools.knowledge import (
     save_profile_override,
 )
 from xclaw.tools.registry import ToolRegistry
+from xclaw.tools.web import WebSearchResponse, register_web_tools, web_search
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
@@ -42,15 +44,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MENTION_RE = re.compile(r"[ \t]*@_user_\d+\b[ \t]*")
+_SINGLE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MAX_SEEN_MESSAGES = 1000
 _CARD_MARKDOWN_LIMIT = 3500
 _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
 _ASSISTANT_PROMPT = (
     "你是飞书里的 Xclaw 助手。自然交流，回答通用问题，结合当前会话历史理解追问。"
     "默认用中文，必要时跟随用户的语言；用简洁的 Markdown 排版。"
-    "用 search_knowledge 查找知识库资料，用 get_document 阅读原文，"
+    "相关问题优先用 search_knowledge 查找本地知识库，用 get_document 阅读原文，"
     "复杂问题用 ask_knowledge_base 做多跳检索与综合。引用知识库内容时，"
     "始终附上工具返回的 [doc_id] 或原文 URL，不编造引用。"
+    "本地知识库缺少最新或外部信息，或用户要求实时联网查找新闻、仓库、论文时，"
+    "用 web_search 检索，引用工具返回的 URL，标记为「🌐 联网检索来源」，"
+    "并提示用户发送任意链接即可归档。用户要求保存、阅读或总结指定链接时，"
+    "用 ingest_url 生成知识笔记，回复摘要与文档 ID。"
     "用 list_recent_items 看采集条目，get_system_status 查看运行状态，"
     "manage_sources 管理信源，record_feedback 记录反馈，read_profile 读取兴趣画像，"
     "update_profile 更新兴趣画像。只有用户明确请求时才执行修改或记录反馈。"
@@ -249,8 +256,45 @@ def build_help_card() -> dict[str, Any]:
         "- `/profile [内容]`：查看或更新兴趣画像\n"
         "- `/sources [enable|disable|reset 信源ID]`：查看或管理信源\n"
         "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
+        "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
         "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖",
     )
+
+
+def build_web_search_card(query: str, response: WebSearchResponse) -> dict[str, Any]:
+    card = _markdown_card(f"🌐 联网检索来源 · {query}", "")
+    elements = []
+    if not response.hits:
+        elements.append({"tag": "markdown", "content": "未找到相关结果。"})
+    for hit in response.hits:
+        excerpt = f"【{hit.source}】 {hit.title[:160]}\n{hit.snippet[:360]}".strip()
+        elements.extend(
+            [
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": excerpt,
+                    },
+                },
+                {
+                    "tag": "action",
+                    "actions": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "打开原文"},
+                            "url": hit.url,
+                            "type": "default",
+                        }
+                    ],
+                },
+            ]
+        )
+    hint = "发送任意链接或使用 `/ingest <URL>`，即可归档到知识库。"
+    footer = f"{response.note}\n\n{hint}" if response.note else hint
+    elements.append({"tag": "markdown", "content": footer})
+    card["elements"] = elements
+    return card
 
 
 def build_saved_digest_card(doc: DocumentRecord) -> dict[str, Any]:
@@ -391,9 +435,17 @@ class FeishuBotService:
             return False
 
         chat_id = chat_id.strip()
-        if cleaned.split(maxsplit=1)[0] == "/collect":
+        cmd, *tail = cleaned.split(maxsplit=1)
+        if cmd == "/collect":
             await self._send_text(message_id, "正在触发采集与情报漏斗，完成后自动推送结果...")
             self._schedule(self._collect(chat_id, message_id))
+        elif cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned):
+            url = (tail[0] if tail else "") if cmd == "/ingest" else cleaned
+            if not url:
+                await self._send_text(message_id, "用法：/ingest <URL>")
+            else:
+                await self._send_text(message_id, "正在抓取并研读该链接，完成后自动推送知识卡片...")
+                self._schedule(self._ingest(chat_id, message_id, url))
         elif chat_id:
             async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
                 await self._handle_message(chat_id, message_id, cleaned)
@@ -407,6 +459,14 @@ class FeishuBotService:
 
         if cmd == "/help":
             await self._send_reply_card(message_id, build_help_card())
+            return
+
+        if cmd == "/web":
+            if not argument:
+                await self._send_text(message_id, "用法：/web <关键词>")
+            else:
+                response = await web_search(argument, settings=self._settings)
+                await self._send_reply_card(message_id, build_web_search_card(argument, response))
             return
 
         if cmd == "/clear":
@@ -555,6 +615,29 @@ class FeishuBotService:
                 reply = f"信源 {result['id']} {state}。"
         await self._send_text(message_id, reply)
 
+    async def _ingest(self, chat_id: str, message_id: str, url: str) -> None:
+        try:
+            async with self._model_router() as router:
+                result = await ingest_url(
+                    url, db=self._db, settings=self._settings, router=router,
+                    vault=self._vault, embed_provider=self._embed_provider,
+                )
+        except IngestError as error:
+            await self._send_text(message_id, f"链接归档失败：{error}")
+            return
+        except Exception:
+            logger.exception("Feishu URL ingest failed")
+            await self._send_text(message_id, "链接归档暂未完成，请稍后重试。")
+            return
+
+        card = build_note_card(result.doc)
+        if result.already_exists:
+            card["elements"].insert(0, {"tag": "markdown", "content": "该链接已归档。"})
+        if chat_id:
+            await asyncio.to_thread(self._messenger.send_card, chat_id, card)
+        else:
+            await self._send_reply_card(message_id, card)
+
     async def _collect(self, chat_id: str, message_id: str) -> None:
         try:
             from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
@@ -648,6 +731,10 @@ class FeishuBotService:
                     router,
                     retriever=self._retriever,
                     provider=self._embed_provider,
+                )
+                register_web_tools(
+                    registry, db=self._db, settings=self._settings, router=router,
+                    embed_provider=self._embed_provider, vault=self._vault,
                 )
                 context.register_tool(registry)
                 agent = AgentLoop(

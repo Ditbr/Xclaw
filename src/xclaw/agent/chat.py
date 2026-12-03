@@ -18,6 +18,7 @@ from xclaw.storage.db import Database
 from xclaw.tools.knowledge import register_knowledge_tools
 from xclaw.tools.mcp import MCPConfigError, load_mcp_tools
 from xclaw.tools.registry import ToolRegistry
+from xclaw.tools.web import register_web_tools
 
 
 async def run_chat(
@@ -80,6 +81,9 @@ async def run_chat(
             registry = ToolRegistry(timeout=settings.http_timeout_seconds)
             register_knowledge_tools(
                 registry, db, settings.sources_config, settings=settings, provider=provider
+            )
+            register_web_tools(
+                registry, db=db, settings=settings, router=router, embed_provider=provider
             )
             context.register_tool(registry)
             try:

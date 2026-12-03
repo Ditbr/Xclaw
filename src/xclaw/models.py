@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 TRACKING_QUERY_PREFIXES = ("utm_", "fbclid", "gclid", "spm", "ref_src")
+MANUAL_SOURCE_ID = "manual-ingest"
 
 
 def normalize_url(raw_url: str) -> str:

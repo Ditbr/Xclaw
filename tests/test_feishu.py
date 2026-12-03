@@ -15,11 +15,13 @@ from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_dig
 from xclaw.config import Settings
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
+from xclaw.pipeline.ingest import IngestError, IngestResult
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
 from xclaw.tools.knowledge import register_assistant_tools
 from xclaw.tools.registry import ToolRegistry
+from xclaw.tools.web import WebSearchHit, WebSearchResponse
 
 
 class Messenger:
@@ -230,6 +232,7 @@ async def test_assistant_tools_and_memory_survive_restart(workspace):
         "search_knowledge", "get_document", "list_recent_items", "manage_sources",
         "record_feedback", "get_system_status", "read_profile", "update_profile",
         "ask_knowledge_base", "read_tool_output",
+        "web_search", "ingest_url",
     }
     assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
     assert not list((settings.data_dir / "tool_outputs").iterdir())
@@ -698,3 +701,127 @@ def test_websocket_startup_error_closes_provider_and_owned_loop(workspace, monke
     assert calls == ["provider-open", "disconnect", "provider-closed"]
     assert loops[0].is_closed()
     assert sdk_ws.loop is previous_loop
+
+
+@pytest.mark.parametrize(
+    ("message", "already_exists"),
+    [("@_user_1 https://example.test/guide", False), ("/ingest https://example.test/guide", True)],
+)
+async def test_feishu_link_ingest_acknowledges_then_pushes(
+    workspace, monkeypatch, message, already_exists
+):
+    db, settings, [note, _] = workspace
+    messenger = Messenger()
+    router = object()
+    service = FeishuBotService(db, settings, messenger, router=router)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def archive(url, **kwargs):
+        assert url == "https://example.test/guide"
+        assert kwargs["db"] is db and kwargs["router"] is router
+        assert messenger.texts == [("link", "正在抓取并研读该链接，完成后自动推送知识卡片...")]
+        started.set()
+        await finish.wait()
+        return IngestResult(note, already_exists, 0)
+
+    monkeypatch.setattr(feishu, "ingest_url", archive)
+    assert await service.handle_text_message(chat_id="chat", message_id="link", text=message)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert messenger.cards == []
+        assert not await service.handle_text_message(
+            chat_id="chat", message_id="link", text=message
+        )
+    finally:
+        finish.set()
+        await asyncio.gather(*service._background_tasks)
+    [(chat_id, card)] = messenger.cards
+    assert chat_id == "chat"
+    assert card["header"] == feishu.build_note_card(note)["header"]
+    assert ("该链接已归档" in json.dumps(card, ensure_ascii=False)) == already_exists
+
+
+async def test_feishu_ingest_usage_and_invalid_link(workspace, monkeypatch):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=object())
+
+    async def archive(url, **kwargs):
+        raise IngestError("URL must resolve only to public IP addresses")
+
+    monkeypatch.setattr(feishu, "ingest_url", archive)
+    await service.handle_text_message(chat_id="chat", message_id="usage", text="/ingest")
+    await service.handle_text_message(chat_id="chat", message_id="blocked", text="http://127.0.0.1")
+    await asyncio.gather(*service._background_tasks)
+    assert messenger.texts[0] == ("usage", "用法：/ingest <URL>")
+    assert messenger.texts[-1][0] == "blocked" and "public IP addresses" in messenger.texts[-1][1]
+    assert not messenger.cards
+
+
+async def test_feishu_web_command_and_help(workspace, monkeypatch):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=object())
+
+    async def search(query, **kwargs):
+        assert query == "最新论文"
+        assert kwargs["settings"] is settings
+        return WebSearchResponse(
+            "zero-key",
+            [WebSearchHit("A paper", "https://example.test/paper", "Abstract", "arXiv")],
+            "技术搜索说明",
+        )
+
+    monkeypatch.setattr(feishu, "web_search", search)
+    for message_id, command in enumerate(("/web", "/web 最新论文", "/help")):
+        assert await service.handle_text_message(
+            chat_id="chat", message_id=str(message_id), text=command
+        )
+    assert messenger.texts == [("0", "用法：/web <关键词>")]
+    [(_, card), (_, help_card)] = messenger.replies
+    assert "🌐 联网检索来源" in card["header"]["title"]["content"]
+    assert card["elements"][0]["text"]["content"] == "【arXiv】 A paper\nAbstract"
+    assert card["elements"][1]["actions"][0]["url"] == "https://example.test/paper"
+    assert "/ingest <URL>" in card["elements"][-1]["content"]
+    assert "技术搜索说明" in card["elements"][-1]["content"]
+    assert "/web <关键词>" in help_card["elements"][0]["content"]
+    assert "直接发送单个链接" in help_card["elements"][0]["content"]
+
+
+async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeypatch):
+    db, settings, [note, _] = workspace
+    messenger = Messenger()
+    source_url = note.source_url
+    router = ScriptedRouter([
+        call_chunks("web_search", json.dumps({"query": "cursor"}), "find-web"),
+        [choice({"content": f"🌐 联网检索来源 {source_url}"}, "stop")],
+        call_chunks("ingest_url", json.dumps({"url": source_url}), "archive-url"),
+        [choice({"content": f"已归档 [{note.doc_id}]。"}, "stop")],
+    ])
+
+    async def search(query, *, settings, max_results):
+        assert (query, max_results) == ("cursor", 5)
+        return WebSearchResponse(
+            "tavily", [WebSearchHit("Cursor", source_url, "Replay offsets", "Tavily")]
+        )
+
+    async def archive(url, **kwargs):
+        assert url == source_url and kwargs["db"] is db and kwargs["router"] is router
+        return IngestResult(note, True, 0)
+
+    monkeypatch.setattr("xclaw.tools.web.web_search", search)
+    monkeypatch.setattr("xclaw.tools.web.ingest_url", archive)
+    service = FeishuBotService(db, settings, messenger, router=router)
+    await service.handle_text_message(chat_id="chat", message_id="search", text="联网查 cursor")
+    await service.handle_text_message(
+        chat_id="chat", message_id="archive", text=f"归档 {source_url}"
+    )
+    assert not messenger.texts
+    search_payload = json.loads(router.requests[1][0][-1]["content"])
+    assert search_payload["result"]["results"][0]["url"] == source_url
+    archive_payload = json.loads(router.requests[3][0][-1]["content"])
+    assert archive_payload["result"]["doc_id"] == note.doc_id
+    assert archive_payload["result"]["already_exists"] is True
+    assert "🌐 联网检索来源" in router.requests[0][0][0]["content"]
+    assert len(messenger.replies) == 2

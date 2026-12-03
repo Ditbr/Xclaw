@@ -14,7 +14,15 @@ from math import fsum, hypot, isfinite
 from pathlib import Path
 from typing import Any
 
-from xclaw.models import DocumentRecord, DocumentTier, RawItem, RawItemStatus, SourceConfig
+from xclaw.models import (
+    MANUAL_SOURCE_ID,
+    DocumentRecord,
+    DocumentTier,
+    RawItem,
+    RawItemStatus,
+    SourceConfig,
+    compute_url_hash,
+)
 
 _RAW_EMBEDDINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_item_embeddings (
@@ -156,6 +164,7 @@ CREATE TABLE IF NOT EXISTS documents (
     published_at TEXT,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_documents_url ON documents(source_url);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -675,8 +684,9 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM raw_items WHERE status = 'new' AND l1_score IS NULL "
+                "AND source_id != ? "
                 "ORDER BY id LIMIT ?",
-                (-1 if limit is None else limit,),
+                (MANUAL_SOURCE_ID, -1 if limit is None else limit),
             )
             return [dict(row) for row in rows]
 
@@ -1082,6 +1092,74 @@ class Database:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
         return _document_from_row(row)
+
+    def find_note_by_url(self, normalized_url: str) -> DocumentRecord | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                WITH matching_item AS (
+                    SELECT id, cluster_id, status FROM raw_items WHERE url_hash = ?
+                )
+                SELECT d.* FROM documents d
+                WHERE d.doc_tier = 'note'
+                  AND (
+                    d.source_url = ?
+                    OR d.raw_item_id = (SELECT id FROM matching_item)
+                    OR d.cluster_id = (
+                        SELECT cluster_id FROM matching_item WHERE status = 'deduped'
+                    )
+                  )
+                ORDER BY (d.source_url = ?) DESC, d.created_at DESC
+                LIMIT 1
+                """,
+                (compute_url_hash(normalized_url), normalized_url, normalized_url),
+            ).fetchone()
+        return _document_from_row(row)
+
+    def prepare_ingest_cluster(self, raw_item_id: int, *, fetched: RawItem | None = None) -> int:
+        """Reuse a representative's cluster or give a requested member its own cluster."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT r.cluster_id, c.representative_item_id
+                FROM raw_items r LEFT JOIN clusters c ON c.id = r.cluster_id
+                WHERE r.id = ?
+                """,
+                (raw_item_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown raw item {raw_item_id}")
+            if fetched is not None:
+                authors = (
+                    json.dumps(fetched.authors, ensure_ascii=False) if fetched.authors else None
+                )
+                conn.execute(
+                    """
+                    UPDATE raw_items SET summary = ?, content = ?,
+                        authors_json = COALESCE(?, authors_json),
+                        extra_json = json_patch(extra_json, ?)
+                    WHERE id = ? AND status != 'synthesized'
+                    """,
+                    (
+                        fetched.summary, fetched.content,
+                        authors,
+                        json.dumps(fetched.extra, ensure_ascii=False),
+                        raw_item_id,
+                    ),
+                )
+            cluster_id = row["cluster_id"]
+            if row["representative_item_id"] == raw_item_id:
+                conn.execute(
+                    "UPDATE raw_items SET status = 'new' WHERE id = ? AND status != 'synthesized'",
+                    (raw_item_id,),
+                )
+                return cluster_id
+            if cluster_id is not None:
+                conn.execute(
+                    "UPDATE clusters SET item_count = item_count - 1 WHERE id = ?", (cluster_id,)
+                )
+            return self.assign_raw_cluster(conn, raw_item_id, None, datetime.now(UTC))
 
     def get_latest_digest(self) -> DocumentRecord | None:
         with self.connect() as conn:

@@ -73,6 +73,7 @@ async def run_synthesis(
     now: datetime | None = None,
     settings: Settings | None = None,
     provider: EmbeddingProvider | None = None,
+    manual: bool = False,
 ) -> list[DocumentRecord]:
     """Generate and materialize one note per selected cluster.
 
@@ -93,7 +94,7 @@ async def run_synthesis(
         if document is None:
             if row["status"] == RawItemStatus.SYNTHESIZED:
                 raise ValueError(f"Synthesized cluster {cluster_id} is missing its indexed note")
-            if row["l1_score"] is None:
+            if row["l1_score"] is None and not manual:
                 raise ValueError(f"Cluster {cluster_id} has not passed L1")
             tags = json.loads(row["l1_tags_json"] or "[]")
             history = await _historical_notes(

@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = Field(default=20.0, gt=0, allow_inf_nan=False)
     max_concurrent_collectors: int = 4
 
+    tavily_api_key: str = ""
+    bocha_api_key: str = ""
+    web_search_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+
     # Feishu bot (Stage 4)
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
