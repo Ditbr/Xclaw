@@ -172,6 +172,61 @@ async def test_agent_omits_empty_tool_list(tmp_path: Path) -> None:
     assert "tools" not in model.requests[0][1]
 
 
+@pytest.mark.parametrize("finalize", [True, False])
+async def test_agent_final_step_after_tool_round(tmp_path: Path, finalize: bool) -> None:
+    pytest.importorskip("openai")
+    from xclaw.agent.context import ContextManager
+    from xclaw.agent.loop import AgentLoop, AgentStop
+
+    second = (
+        [choice({"content": "The tool found an answer."}, "stop")]
+        if finalize else call_chunks("lookup", "{}", "another_call")
+    )
+    model = ScriptedRouter([
+        call_chunks("lookup", "{}", "lookup_call"),
+        second,
+        [choice({"content": "Follow-up answer."}, "stop")],
+    ])
+    tools = ToolRegistry()
+    calls = []
+
+    async def lookup(args):
+        calls.append(args)
+        return "Found an answer."
+
+    tools.register_external("lookup", "Find an answer.", {"type": "object"}, lookup)
+    with ContextManager(tmp_path) as context:
+        agent = AgentLoop(model, context, max_steps=2, finalize_on_last_step=finalize)
+        if finalize:
+            reply = await agent.run("Find an answer.", tools)
+            assert reply.text == "The tool found an answer."
+            await agent.run("What did you find?", tools)
+        else:
+            with pytest.raises(AgentStop, match="^Maximum model steps reached$"):
+                await agent.run("Find an answer.", tools)
+
+    assert calls == [{}]
+    first_messages, first_options = model.requests[0]
+    final_messages, final_options = model.requests[1]
+    assert first_options["tools"] == tools.schemas()
+    assert final_messages[:2] == first_messages
+    tool_result = final_messages[3]
+    assert tool_result["tool_call_id"] == "lookup_call"
+    assert json.loads(tool_result["content"])["result"] == "Found an answer."
+    if finalize:
+        assert "tools" not in final_options
+        reminder = final_messages[-1]
+        assert reminder["role"] == "user"
+        assert "Answer the original question" in reminder["content"]
+        follow_up_messages, follow_up_options = model.requests[2]
+        assert reminder not in follow_up_messages
+        assert follow_up_messages[-2]["content"] == "The tool found an answer."
+        assert follow_up_options["tools"] == tools.schemas()
+    else:
+        assert final_options["tools"] == tools.schemas()
+        assert final_messages[-1] == tool_result
+
+
 async def test_output_cleanup_is_scoped_to_one_session(tmp_path: Path) -> None:
     from xclaw.agent.context import ContextManager
 

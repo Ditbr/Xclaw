@@ -116,6 +116,7 @@ class AgentLoop:
         token_budget: int = 64_000,
         system_prompt: str | None = None,
         initial_history: list[list[ChatCompletionMessageParam]] | None = None,
+        finalize_on_last_step: bool = False,
     ) -> None:
         if max_steps < 1 or token_budget < 1:
             raise ValueError("Agent limits must be positive")
@@ -124,6 +125,7 @@ class AgentLoop:
         self._tier = tier
         self._max_steps = max_steps
         self._token_budget = token_budget
+        self._finalize_on_last_step = finalize_on_last_step
         self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
         self._history = deepcopy(initial_history) if initial_history is not None else []
 
@@ -165,10 +167,21 @@ class AgentLoop:
         repeated_round = False
 
         for step_index in range(self._max_steps):
-            messages, cap, estimated = self._request(active, tools, remaining)
+            last_step = step_index + 1 == self._max_steps
+            request_active = active
+            request_tools = tools
+            if self._finalize_on_last_step and last_step and step_index > 0:
+                reminder: ChatCompletionMessageParam = {
+                    "role": "user",
+                    "content": "Answer the original question now using the tool results already "
+                    "collected. Cite available sources and mention any gaps.",
+                }
+                request_active = [*active, reminder]
+                request_tools = []
+            messages, cap, estimated = self._request(request_active, request_tools, remaining)
             options: CompletionOptions = {"max_tokens": cap}
-            if tools:
-                options["tools"] = tools
+            if request_tools:
+                options["tools"] = request_tools
             step = ModelStep()
             async with self._router.stream(
                 messages, tier=self._tier, run_id=run_id, **options
@@ -210,7 +223,7 @@ class AgentLoop:
                 del self._history[:-50]
                 return AgentReply(answer, run_id)
 
-            if step_index + 1 == self._max_steps:
+            if last_step:
                 raise AgentStop("Maximum model steps reached")
             if remaining < MIN_COMPLETION_TOKENS:
                 raise AgentStop("Turn token budget exhausted")

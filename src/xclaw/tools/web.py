@@ -25,7 +25,8 @@ if TYPE_CHECKING:
     from xclaw.storage.db import Database
     from xclaw.storage.vault import MarkdownVault
 
-MAX_WEB_RESULTS = 20
+MAX_WEB_RESULTS = 8
+MAX_TOOL_SNIPPET_LENGTH = 260
 _ZERO_KEY_NOTE = (
     "当前使用 arXiv、GitHub 和 Hacker News 技术搜索。"
     "配置 XCLAW_TAVILY_API_KEY 或 XCLAW_BOCHA_API_KEY 可启用通用网页搜索。"
@@ -178,20 +179,25 @@ async def _search(
             "GET",
             "https://api.github.com/search/repositories",
             token=settings.github_token if has_api_key(settings.github_token) else "",
-            params={"q": query, "sort": "updated", "per_page": count},
+            params={"q": query, "per_page": count},
         )
-        return _unique(
-            (
+        hits = []
+        for row in _objects(_object(response.json()).get("items")):
+            stars = row.get("stargazers_count", 0)
+            pushed_date = _text(row.get("pushed_at"))[:10] or "未知"
+            description = row.get("description")
+            metadata = f"★{stars} · 更新:{pushed_date}"
+            if isinstance(description, str) and description.strip():
+                metadata = f"{metadata} · {description}"
+            hits.append(
                 _hit(
                     row.get("full_name") or row.get("name"),
                     row.get("html_url"),
-                    row.get("description"),
+                    metadata,
                     "GitHub",
                 )
-                for row in _objects(_object(response.json()).get("items"))
-            ),
-            count,
-        )
+            )
+        return _unique(hits, count)
 
     async def hacker_news() -> list[WebSearchHit]:
         response = await request(
@@ -259,7 +265,10 @@ def register_web_tools(
         return {
             "provider": response.provider,
             "note": response.note,
-            "results": [asdict(hit) for hit in response.hits],
+            "results": [
+                asdict(hit) | {"snippet": hit.snippet[:MAX_TOOL_SNIPPET_LENGTH]}
+                for hit in response.hits
+            ],
         }
 
     async def archive(args: IngestArguments) -> dict:

@@ -78,7 +78,9 @@ _ASSISTANT_PROMPT = (
     "复杂问题用 ask_knowledge_base 做多跳检索与综合。引用知识库内容时，"
     "始终附上工具返回的 [doc_id] 或原文 URL，不编造引用。"
     "本地知识库缺少最新或外部信息，或用户要求实时联网查找新闻、仓库、论文时，"
-    "用 web_search 检索，引用工具返回的 URL，标记为「🌐 联网检索来源」，"
+    "用 web_search 检索，查询保持简短，只用 2–5 个关键词，例如 google-gemini gemini-cli。"
+    "找到足够的结果后直接综合回答，通常调用工具 1–2 次即可。"
+    "引用工具返回的 URL，标记为「🌐 联网检索来源」，"
     "并提示用户发送任意链接即可归档。用户要求保存、阅读或总结指定链接时，"
     "用 ingest_url 生成知识笔记，回复摘要与文档 ID。"
     "用 list_recent_items 看采集条目，get_system_status 查看运行状态，"
@@ -914,7 +916,9 @@ class FeishuBotService:
                     )
 
         async with self._model_router() as router:
-            with ContextManager(self._settings.data_dir / "tool_outputs") as context:
+            with ContextManager(
+                self._settings.data_dir / "tool_outputs", output_limit=8000
+            ) as context:
                 registry = ToolRegistry(timeout=max(20.0, self._settings.llm_timeout_seconds))
                 register_knowledge_tools(
                     registry,
@@ -949,6 +953,7 @@ class FeishuBotService:
                     token_budget=_FEISHU_AGENT_TOKEN_BUDGET,
                     system_prompt=f"{_ASSISTANT_PROMPT}\n{current_time}",
                     initial_history=history,
+                    finalize_on_last_step=True,
                 )
                 return (await agent.run(question, registry)).text
 

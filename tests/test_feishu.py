@@ -981,6 +981,42 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     assert web_result["result"]["results"][0]["snippet"] == web_snippet
 
 
+async def test_feishu_agent_synthesizes_large_search_results_on_last_step(workspace, monkeypatch):
+    db, settings, _ = workspace
+    query = "google-gemini gemini-cli"
+    snippet = "这是关于命令行工具的搜索摘要。" * 15
+    hits = [
+        WebSearchHit(f"Repository {index}", f"https://example.test/{index}", snippet, "GitHub")
+        for index in range(5)
+    ]
+
+    async def search(query, *, settings, max_results):
+        assert (query, max_results) == ("google-gemini gemini-cli", 5)
+        return WebSearchResponse("zero-key", hits)
+
+    monkeypatch.setattr("xclaw.tools.web.web_search", search)
+    monkeypatch.setattr(feishu, "_FEISHU_AGENT_MAX_STEPS", 2)
+    answer = f"可参考这个仓库：{hits[0].url}"
+    router = ScriptedRouter([
+        call_chunks("web_search", json.dumps({"query": query}), "web"),
+        [choice({"content": answer}, "stop")],
+    ])
+    service = FeishuBotService(db, settings, Messenger(), router=router)
+
+    assert await service._run_agent("chat", "联网查找 Gemini CLI。") == answer
+    (first_messages, first_options), (final_messages, final_options) = router.requests
+    prompt = first_messages[0]["content"]
+    assert "2–5 个关键词，例如 google-gemini gemini-cli" in prompt
+    assert "通常调用工具 1–2 次" in prompt
+    assert "tools" in first_options
+    assert "tools" not in final_options
+    tool_message = next(message for message in final_messages if message["role"] == "tool")
+    assert 2400 < len(tool_message["content"].encode("utf-8")) < 8000
+    results = json.loads(tool_message["content"])["result"]["results"]
+    assert [result["url"] for result in results] == [hit.url for hit in hits]
+    assert all(result["snippet"] == snippet for result in results)
+
+
 async def test_watch_slash_commands_and_chat_ownership(workspace, monkeypatch):
     db, settings, _ = workspace
     messenger = Messenger()

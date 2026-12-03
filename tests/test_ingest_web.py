@@ -17,6 +17,8 @@ from xclaw.pipeline.ingest import IngestError, fetch_url_content, ingest_url, va
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
+from xclaw.tools import web
+from xclaw.tools.registry import ToolRegistry
 from xclaw.tools.web import web_search
 
 ATOM = """<feed xmlns="http://www.w3.org/2005/Atom">
@@ -531,7 +533,7 @@ async def test_zero_key_providers_run_concurrently_with_fault_isolation(settings
             assert request.url.params["search_query"] == "all:agents"
             return httpx.Response(200, text=ATOM)
         if host == "api.github.com":
-            assert request.url.params["q"] == "agents"
+            assert dict(request.url.params) == {"q": "agents", "per_page": "5"}
             if failure == "http":
                 return httpx.Response(503)
             if failure == "timeout":
@@ -540,7 +542,13 @@ async def test_zero_key_providers_run_concurrently_with_fault_isolation(settings
                 200,
                 json={
                     "items": [
-                        {"full_name": "agent/repo", "html_url": "https://github.com/agent/repo"},
+                        {
+                            "full_name": "agent/repo",
+                            "html_url": "https://github.com/agent/repo",
+                            "stargazers_count": 1234,
+                            "pushed_at": "2026-12-02T15:42:01Z",
+                            "description": "Agent tools",
+                        },
                     ]
                 },
             )
@@ -562,4 +570,32 @@ async def test_zero_key_providers_run_concurrently_with_fault_isolation(settings
     assert [hit.source for hit in result.hits] == (
         ["arXiv", "Hacker News"] if failure else ["arXiv", "GitHub", "Hacker News"]
     )
+    if failure is None:
+        assert result.hits[1].snippet == "★1234 · 更新:2026-12-02 · Agent tools"
     assert result.hits[-1].url == "https://news.ycombinator.com/item?id=123"
+
+
+async def test_web_search_tool_bounds_results_and_truncates_snippets(settings, monkeypatch):
+    snippet = "★1234 · 更新:2026-12-02 · " + "仓库描述" * 100
+    hit = web.WebSearchHit("Repo", "https://github.com/agent/repo", snippet, "GitHub")
+    counts = []
+
+    async def search(query, *, settings, max_results):
+        counts.append(max_results)
+        return web.WebSearchResponse("zero-key", [hit])
+
+    monkeypatch.setattr(web, "web_search", search)
+    registry = ToolRegistry()
+    web.register_web_tools(
+        registry, db=Database(settings.data_dir / "test.db"), settings=settings, router=None
+    )
+
+    for args in ({}, {"max_results": 1}, {"max_results": 8}):
+        result = await registry.call("web_search", {"query": "agents", **args})
+        assert result["ok"] is True
+        assert result["result"]["results"][0]["snippet"] == snippet[:260]
+    for count in (0, 9):
+        result = await registry.call("web_search", {"query": "agents", "max_results": count})
+        assert result["ok"] is False
+        assert "max_results" in result["error"]
+    assert counts == [5, 1, 8]
