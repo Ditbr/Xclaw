@@ -731,11 +731,29 @@ def test_websocket_startup_error_closes_provider_and_owned_loop(workspace, monke
 
 
 @pytest.mark.parametrize(
-    ("message", "already_exists"),
-    [("@_user_1 https://example.test/guide", False), ("/ingest https://example.test/guide", True)],
+    ("message", "expected_url", "already_exists"),
+    [
+        ("@_user_1 https://example.test/guide", "https://example.test/guide", False),
+        (
+            "https://github.com/Ditbr/LLMGatewayHarness",
+            "https://github.com/Ditbr/LLMGatewayHarness",
+            False,
+        ),
+        ("/ingest https://example.test/guide", "https://example.test/guide", True),
+        (
+            "/ingest [指南](https://example.test/guide(v2)?a=1&b=2)分析一下",
+            "https://example.test/guide(v2)?a=1&b=2",
+            True,
+        ),
+        (
+            "/ingest https://example.test/guide,分析一下。",
+            "https://example.test/guide",
+            True,
+        ),
+    ],
 )
 async def test_feishu_link_ingest_acknowledges_then_pushes(
-    workspace, monkeypatch, message, already_exists
+    workspace, monkeypatch, message, expected_url, already_exists
 ):
     db, settings, [note, _] = workspace
     messenger = Messenger()
@@ -745,7 +763,7 @@ async def test_feishu_link_ingest_acknowledges_then_pushes(
     finish = asyncio.Event()
 
     async def archive(url, **kwargs):
-        assert url == "https://example.test/guide"
+        assert url == expected_url
         assert kwargs["db"] is db and kwargs["router"] is router
         assert messenger.texts == [("link", "正在抓取并研读该链接，完成后自动推送知识卡片...")]
         started.set()
@@ -767,6 +785,60 @@ async def test_feishu_link_ingest_acknowledges_then_pushes(
     assert chat_id == "chat"
     assert card["header"] == feishu.build_note_card(note)["header"]
     assert ("该链接已归档" in json.dumps(card, ensure_ascii=False)) == already_exists
+
+
+async def test_feishu_url_with_adjacent_chinese_routes_to_agent(workspace, monkeypatch):
+    db, settings, [note, _] = workspace
+    messenger = Messenger()
+    url = "https://github.com/Ditbr/LLMGatewayHarness"
+    message = f"{url}分析一下"
+    router = ScriptedRouter([
+        call_chunks("ingest_url", json.dumps({"url": url}), "archive-url"),
+        [choice({"content": f"已归档 [{note.doc_id}]。"}, "stop")],
+    ])
+    service = FeishuBotService(db, settings, messenger, router=router)
+
+    async def archive(link, **kwargs):
+        assert link == url
+        return IngestResult(note, True, 0)
+
+    monkeypatch.setattr("xclaw.tools.web.ingest_url", archive)
+    assert feishu._SINGLE_URL_RE.fullmatch(message) is None
+    assert await service.handle_text_message(chat_id="chat", message_id="link", text=message)
+    assert not service._background_tasks
+    assert not messenger.texts
+    assert router.requests[0][0][-1]["content"] == f"{url} 分析一下"
+    result = json.loads(router.requests[1][0][-1]["content"])
+    assert result["result"]["doc_id"] == note.doc_id
+
+
+def test_extract_feishu_text_message():
+    message = "@_user_1 你好"
+    assert feishu._extract_feishu_message_text("text", json.dumps({"text": message})) == message
+    assert feishu._extract_feishu_message_text("text", '{"text":123}') is None
+    assert feishu._extract_feishu_message_text("text", "{") is None
+    assert feishu._extract_feishu_message_text("image", '{"text":"hello"}') is None
+
+
+@pytest.mark.parametrize("locale_wrapped", [False, True])
+def test_extract_feishu_post_message(locale_wrapped):
+    url = "https://github.com/Ditbr/LLMGatewayHarness"
+    post = {
+        "title": "分享",
+        "content": [
+            [
+                {"tag": "text", "text": "请把"},
+                {"tag": "a", "href": url, "text": "LLMGatewayHarness"},
+                {"tag": "text", "text": "分析一下"},
+            ],
+            [{"tag": "text", "text": "谢谢"}],
+        ],
+    }
+    payload = {"zh_cn": post} if locale_wrapped else post
+    assert (
+        feishu._extract_feishu_message_text("post", json.dumps(payload))
+        == f"请把 {url} 分析一下\n谢谢"
+    )
 
 
 async def test_feishu_ingest_usage_and_invalid_link(workspace, monkeypatch):
