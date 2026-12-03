@@ -3,7 +3,7 @@
 import asyncio
 import json
 import signal
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from test_agent import ScriptedRouter, call_chunks, choice
@@ -16,6 +16,7 @@ from xclaw.config import Settings
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.pipeline.ingest import IngestError, IngestResult
+from xclaw.pipeline.watchlist import DEFAULT_TIMEZONE, resolve_timezone
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
@@ -232,7 +233,7 @@ async def test_assistant_tools_and_memory_survive_restart(workspace):
         "search_knowledge", "get_document", "list_recent_items", "manage_sources",
         "record_feedback", "get_system_status", "read_profile", "update_profile",
         "ask_knowledge_base", "read_tool_output",
-        "web_search", "ingest_url",
+        "web_search", "ingest_url", "create_watch_job", "list_watch_jobs", "manage_watch_job",
     }
     assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
     assert not list((settings.data_dir / "tool_outputs").iterdir())
@@ -575,12 +576,19 @@ async def test_openapi_messenger_builds_send_and_reply_requests(monkeypatch):
     assert json.loads(plain.body.content) == {"text": "hello"}
 
 
-def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch):
+@pytest.mark.parametrize("with_heartbeat", [False, True])
+def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch, with_heartbeat):
     db, settings, [note, _] = workspace
     settings.feishu_app_id = "cli_offline"
     settings.feishu_app_secret = "offline"
     messenger = Messenger()
     calls = []
+    scheduler_calls = []
+    watch_job = db.create_watch_job(
+        chat_id="job-chat", kind="reminder", title="Test", query_or_message="Reminder",
+        schedule_kind="once", schedule_value="2000-01-01T09:00",
+        next_run_at="2000-01-01T01:00:00+00:00",
+    )
 
     # Import the SDK on an owned loop, as the server does.
     async def import_sdk():
@@ -603,6 +611,16 @@ def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch):
             calls.append("heartbeat-cancelled")
 
     monkeypatch.setattr(Heartbeat, "run_forever", run_heartbeat)
+
+    async def run_watch_scheduler(self):
+        try:
+            assert await self.tick() == 1
+            scheduler_calls.append("started")
+            await asyncio.Future()
+        finally:
+            scheduler_calls.append("cancelled")
+
+    monkeypatch.setattr(feishu.WatchScheduler, "run_forever", run_watch_scheduler)
 
     async def disconnect(self):
         assert not self._auto_reconnect
@@ -644,7 +662,10 @@ def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch):
             )
             client._do_without_validation(text)
             async with asyncio.timeout(2):
-                while not messenger.texts or "heartbeat" not in calls:
+                while (
+                    not messenger.texts or not scheduler_calls
+                    or (with_heartbeat and "heartbeat" not in calls)
+                ):
                     await asyncio.sleep(0.001)
             signal.raise_signal(signal.SIGTERM)
             await asyncio.Future()
@@ -654,13 +675,19 @@ def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch):
     monkeypatch.setattr(sdk_ws.Client, "start", start)
     monkeypatch.setattr(sdk_ws.Client, "_disconnect", disconnect)
     feishu.run_feishu_server(
-        settings, db, MarkdownVault(settings.vault_dir), with_heartbeat=True, interval_minutes=5
+        settings, db, MarkdownVault(settings.vault_dir),
+        with_heartbeat=with_heartbeat, interval_minutes=5 if with_heartbeat else None,
     )
-    assert calls == ["heartbeat", "heartbeat-cancelled", "disconnect"]
+    heartbeat_calls = ["heartbeat", "heartbeat-cancelled"] if with_heartbeat else []
+    assert calls == heartbeat_calls + ["disconnect"]
+    assert scheduler_calls == ["started", "cancelled"]
+    assert db.get_watch_job(watch_job["id"])["enabled"] == 0
     assert signal.getsignal(signal.SIGTERM) == original_handler
     assert db.get_feedback_scores([note.doc_id]) == {note.doc_id: 1}
     assert messenger.texts[0][0] == "om_test"
-    assert messenger.cards[0][0] == "default-chat"
+    assert {target for target, _ in messenger.cards} == (
+        {"job-chat", "default-chat"} if with_heartbeat else {"job-chat"}
+    )
 
 
 def test_websocket_startup_error_closes_provider_and_owned_loop(workspace, monkeypatch):
@@ -825,3 +852,152 @@ async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeyp
     assert archive_payload["result"]["already_exists"] is True
     assert "🌐 联网检索来源" in router.requests[0][0][0]["content"]
     assert len(messenger.replies) == 2
+
+
+async def test_watch_slash_commands_and_chat_ownership(workspace, monkeypatch):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def execute(job):
+        assert job["chat_id"] == "chat" and job["query_or_message"] == "LangGraph 新动态"
+        started.set()
+        await release.wait()
+        return {"elements": []}
+
+    monkeypatch.setattr(service._watch_scheduler, "execute_job", execute)
+
+    async def send(text, chat_id="chat"):
+        message_id = str(len(messenger.texts) + len(messenger.replies))
+        assert await service.handle_text_message(chat_id=chat_id, message_id=message_id, text=text)
+
+    await send("/jobs")
+    assert "暂无任务" in messenger.replies[-1][1]["elements"][0]["content"]
+    await send("/remind 24:00 Invalid")
+    assert "HH:MM" in messenger.texts[-1][1]
+    await send("/watch mon 09:00")
+    assert "用法" in messenger.texts[-1][1]
+    await send("/remind 09:00 Send application", chat_id="")
+    assert "chat_id" in messenger.texts[-1][1]
+
+    await send("/remind 09:00 Send application")
+    await send("/watch mon 09:00 LangGraph 新动态")
+    future = datetime.now(resolve_timezone(DEFAULT_TIMEZONE)) + timedelta(days=1)
+    await send(f"/remind {future:%Y-%m-%dT%H:%M} One-time reminder")
+    reminder, watch, once = db.list_watch_jobs("chat")
+    assert (reminder["kind"], reminder["schedule_kind"]) == ("reminder", "daily")
+    assert (watch["kind"], watch["schedule_kind"], watch["schedule_value"]) == (
+        "watch", "weekly", "MON 09:00",
+    )
+    assert once["schedule_kind"] == "once"
+    assert f"#{once['id']}" in messenger.texts[-1][1]
+    assert f"{future:%Y-%m-%d %H:%M}" in messenger.texts[-1][1]
+
+    for command in ("/runjob", "/unjob"):
+        await send(f"{command} {watch['id']}", chat_id="foreign")
+        assert "未找到" in messenger.texts[-1][1]
+    assert not messenger.cards and not service._background_tasks
+
+    await send(f"/runjob {watch['id']}")
+    assert "正在执行" in messenger.texts[-1][1]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert not messenger.cards
+    finally:
+        release.set()
+        await asyncio.gather(*service._background_tasks)
+    assert messenger.cards == [("chat", {"elements": []})]
+    assert db.get_watch_job(watch["id"]) == watch
+
+    db.set_watch_job_enabled(reminder["id"], False)
+    await send("/jobs")
+    body = json.dumps(messenger.replies[-1][1], ensure_ascii=False)
+    assert "已暂停" in body and "LangGraph 新动态" in body and "One-time reminder" in body
+    await send("/jobs", chat_id="foreign")
+    assert "暂无任务" in messenger.replies[-1][1]["elements"][0]["content"]
+    await send(f"/unjob {watch['id']}")
+    assert "已删除" in messenger.texts[-1][1]
+    assert db.get_watch_job(watch["id"]) is None
+    await send("/help")
+    help_body = messenger.replies[-1][1]["elements"][0]["content"]
+    assert all(cmd in help_body for cmd in ("/jobs", "/remind", "/watch", "/runjob", "/unjob"))
+    assert "明天早上 9 点" in help_body
+    assert not db.list_recent_chat_messages("chat")
+
+
+async def test_watch_card_actions_validate_ownership_and_deduplicate_run(workspace, monkeypatch):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    job = db.create_watch_job(
+        chat_id="owner", kind="watch", title="Topic", query_or_message="topic",
+        schedule_kind="daily", schedule_value="09:00",
+        next_run_at="2099-01-01T01:00:00+00:00",
+    )
+    calls = []
+
+    async def execute(job):
+        calls.append(job["id"])
+        return {"elements": []}
+
+    monkeypatch.setattr(service._watch_scheduler, "execute_job", execute)
+    for action in ("pause_job", "delete_job", "run_job"):
+        for invalid in (None, True, 1.5, 0, "no", 2**63):
+            toast = service.handle_card_action(
+                {"action": action, "job_id": invalid}, chat_id="owner"
+            )
+            assert toast.toast_type == "warning" and "正整数" in toast.content
+        for chat in ("foreign", ""):
+            toast = service.handle_card_action(
+                {"action": action, "job_id": job["id"]}, chat_id=chat
+            )
+            assert toast.toast_type == "warning"
+    assert db.get_watch_job(job["id"]) == job and not service._background_tasks
+
+    payload = {"action": "run_job", "job_id": str(job["id"])}
+    assert service.handle_card_action(payload, chat_id="owner", event_id="run").toast_type == "info"
+    assert "已接收" in service.handle_card_action(payload, chat_id="owner", event_id="run").content
+    await asyncio.gather(*service._background_tasks)
+    assert calls == [job["id"]] and messenger.cards == [("owner", {"elements": []})]
+
+    for action, message in (("pause_job", "已暂停"), ("delete_job", "已删除")):
+        toast = service.handle_card_action({"action": action, "job_id": job["id"]}, chat_id="owner")
+        assert toast.toast_type == "success" and message in toast.content
+        if action == "pause_job":
+            assert not db.get_watch_job(job["id"])["enabled"]
+    assert db.get_watch_job(job["id"]) is None
+
+
+async def test_agent_creates_natural_language_jobs_with_local_time(workspace):
+    db, settings, _ = workspace
+    now = datetime.now(resolve_timezone(DEFAULT_TIMEZONE))
+    tomorrow = (now + timedelta(days=1)).date().isoformat()
+    once = {
+        "kind": "reminder", "title": "投递简历", "query_or_message": "投递简历",
+        "schedule_kind": "once", "schedule_value": f"{tomorrow}T09:00",
+    }
+    daily = {
+        "kind": "watch", "title": "LangGraph", "query_or_message": "LangGraph 最新动态",
+        "schedule_kind": "daily", "schedule_value": "09:00",
+    }
+    router = ScriptedRouter([
+        call_chunks("create_watch_job", json.dumps(once), "remind"),
+        [choice({"content": "已创建提醒。"}, "stop")],
+        call_chunks("create_watch_job", json.dumps(daily), "watch"),
+        [choice({"content": "已创建主题关注。"}, "stop")],
+    ])
+    service = FeishuBotService(db, settings, Messenger(), router=router)
+    prompts = ("明天早上 9 点提醒我投递简历", "每天 9 点关注 LangGraph 最新动态")
+    for index, prompt in enumerate(prompts):
+        await service.handle_text_message(chat_id="chat", message_id=str(index), text=prompt)
+
+    jobs = db.list_watch_jobs("chat")
+    assert [(job["kind"], job["schedule_value"]) for job in jobs] == [
+        ("reminder", once["schedule_value"]), ("watch", daily["schedule_value"]),
+    ]
+    for index in (0, 2):
+        prompt = router.requests[index][0][0]["content"]
+        assert "当前北京时间：" in prompt and f"(周{'一二三四五六日'[now.weekday()]})" in prompt
+        result = json.loads(router.requests[index + 1][0][-1]["content"])
+        assert result["ok"] and result["result"]["next_run_local"].endswith("09:00")

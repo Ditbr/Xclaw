@@ -217,6 +217,22 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON chat_messages(chat_id, id DESC);
 
+CREATE TABLE IF NOT EXISTS watch_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('reminder', 'watch')),
+    title TEXT NOT NULL,
+    query_or_message TEXT NOT NULL,
+    schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('once', 'daily', 'weekly')),
+    schedule_value TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at TEXT NOT NULL,
+    last_run_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_jobs_due ON watch_jobs(enabled, next_run_at);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -1389,6 +1405,111 @@ class Database:
     def clear_chat_messages(self, chat_id: str) -> int:
         with self.connect() as conn:
             return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
+
+    def create_watch_job(
+        self,
+        *,
+        chat_id: str,
+        kind: str,
+        title: str,
+        query_or_message: str,
+        schedule_kind: str,
+        schedule_value: str,
+        next_run_at: str,
+        timezone: str = "Asia/Shanghai",
+    ) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO watch_jobs (
+                    chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
+                    timezone, next_run_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+                """,
+                (
+                    chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
+                    timezone, _iso(datetime.fromisoformat(next_run_at)), _iso(datetime.now(UTC)),
+                ),
+            ).fetchone()
+            return dict(row)
+
+    def list_watch_jobs(
+        self, chat_id: str | None = None, *, include_disabled: bool = False
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM watch_jobs WHERE 1 = 1"
+        params = ()
+        if chat_id is not None:
+            sql += " AND chat_id = ?"
+            params = (chat_id,)
+        if not include_disabled:
+            sql += " AND enabled = 1"
+        with self.connect() as conn:
+            return [dict(row) for row in conn.execute(sql + " ORDER BY id", params)]
+
+    def get_watch_job(self, job_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM watch_jobs WHERE id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def set_watch_job_enabled(
+        self,
+        job_id: int,
+        enabled: bool,
+        *,
+        chat_id: str | None = None,
+        next_run_at: str | None = None,
+    ) -> bool:
+        next_run = _iso(datetime.fromisoformat(next_run_at)) if next_run_at else None
+        with self.connect(timeout=0.5) as conn:
+            cursor = conn.execute(
+                """
+                UPDATE watch_jobs SET enabled = ?, next_run_at = COALESCE(?, next_run_at)
+                WHERE id = ? AND (? IS NULL OR chat_id = ?)
+                """,
+                (enabled, next_run, job_id, chat_id, chat_id),
+            )
+            return cursor.rowcount > 0
+
+    def delete_watch_job(self, job_id: int, *, chat_id: str | None = None) -> bool:
+        with self.connect(timeout=0.5) as conn:
+            cursor = conn.execute(
+                "DELETE FROM watch_jobs WHERE id = ? AND (? IS NULL OR chat_id = ?)",
+                (job_id, chat_id, chat_id),
+            )
+            return cursor.rowcount > 0
+
+    def list_due_watch_jobs(self, now_utc_iso: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM watch_jobs WHERE enabled = 1 AND next_run_at <= ?
+                ORDER BY next_run_at, id
+                """,
+                (_iso(datetime.fromisoformat(now_utc_iso)),),
+            )
+            return [dict(row) for row in rows]
+
+    def mark_watch_job_ran(
+        self,
+        job_id: int,
+        *,
+        last_run_at: str,
+        next_run_at: str,
+        enabled: bool = True,
+        expected_next_run_at: str | None = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE watch_jobs SET last_run_at = ?, next_run_at = ?, enabled = ?
+                WHERE id = ? AND (? IS NULL OR (enabled = 1 AND next_run_at = ?))
+                """,
+                (
+                    _iso(datetime.fromisoformat(last_run_at)),
+                    _iso(datetime.fromisoformat(next_run_at)),
+                    enabled, job_id, expected_next_run_at, expected_next_run_at,
+                ),
+            )
 
     def get_app_setting(self, key: str) -> str | None:
         with self.connect() as conn:
