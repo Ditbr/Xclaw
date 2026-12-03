@@ -20,7 +20,11 @@ sources:
         - "modelcontextprotocol/python-sdk"
         - "openai/openai-agents-python"
         - "anthropics/anthropic-sdk-python"
-      max_per_repo: 5
+        - "anthropics/claude-code"
+        - "google-gemini/gemini-cli"
+        - "googleapis/python-genai"
+        - "langchain-ai/langgraph"
+      max_per_repo: 3
 
   - id: rss-lilian-weng
     name: Lil'Log (Lilian Weng)
@@ -36,4 +40,12 @@ sources:
     enabled: true
     params:
       url: "https://simonwillison.net/atom/everything/"
+      max_items: 10
+
+  - id: rss-openai-news
+    name: OpenAI News
+    type: rss
+    enabled: true
+    params:
+      url: "https://openai.com/news/rss.xml"
       max_items: 10

@@ -1,9 +1,9 @@
-"""Offline coverage for public URL ingestion and web search fallback."""
+"""Offline coverage for URL ingestion and read-only web research."""
 
 import asyncio
 import json
 import socket
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -18,8 +18,8 @@ from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
 from xclaw.tools import web
-from xclaw.tools.registry import ToolRegistry
-from xclaw.tools.web import web_search
+from xclaw.tools.registry import ToolError, ToolRegistry
+from xclaw.tools.web import fetch_github_repo_updates, web_search
 
 ATOM = """<feed xmlns="http://www.w3.org/2005/Atom">
 <entry><id>https://arxiv.org/abs/2612.00001v2</id>
@@ -451,7 +451,8 @@ async def test_ingest_retry_repairs_vault_and_indexes_without_synthesizing_again
     assert db.list_raw_items()[0]["status"] == "synthesized"
 
 
-async def test_tavily_takes_priority(settings):
+@pytest.mark.parametrize("time_range", [None, "day", "week", "month", "year"])
+async def test_tavily_takes_priority(settings, time_range):
     settings.tavily_api_key = "tavily"
     settings.bocha_api_key = "bocha"
 
@@ -459,7 +460,10 @@ async def test_tavily_takes_priority(settings):
         assert str(request.url) == "https://api.tavily.com/search"
         assert request.method == "POST"
         assert request.headers["authorization"] == "Bearer tavily"
-        assert json.loads(request.content) == {"query": "test query", "max_results": 1}
+        payload = {"query": "test query", "max_results": 1}
+        if time_range is not None:
+            payload["time_range"] = time_range
+        assert json.loads(request.content) == payload
         return httpx.Response(
             200,
             json={
@@ -475,13 +479,24 @@ async def test_tavily_takes_priority(settings):
         )
 
     async with client_for(respond) as client:
-        result = await web_search("test query", settings=settings, client=client, max_results=1)
+        result = await web_search(
+            "test query", settings=settings, client=client, max_results=1, time_range=time_range
+        )
     assert result.provider == "tavily"
     assert [hit.snippet for hit in result.hits] == ["Example result"]
 
 
-@pytest.mark.parametrize("tavily_fails", [True, False])
-async def test_bocha_search(settings, tavily_fails):
+@pytest.mark.parametrize(
+    ("tavily_fails", "time_range", "freshness"),
+    [
+        (False, None, None),
+        (True, "day", "oneDay"),
+        (False, "week", "oneWeek"),
+        (False, "month", "oneMonth"),
+        (False, "year", "oneYear"),
+    ],
+)
+async def test_bocha_search(settings, tavily_fails, time_range, freshness):
     settings.tavily_api_key = "tavily" if tavily_fails else "your_api_key_here"
     settings.bocha_api_key = "bocha"
     requested = []
@@ -489,11 +504,15 @@ async def test_bocha_search(settings, tavily_fails):
     def respond(request):
         requested.append(request.url.host)
         if request.url.host == "api.tavily.com":
+            assert json.loads(request.content)["time_range"] == time_range
             return httpx.Response(429)
         assert str(request.url) == "https://api.bochaai.com/v1/web-search"
         assert request.method == "POST"
         assert request.headers["authorization"] == "Bearer bocha"
-        assert json.loads(request.content) == {"query": "技术", "summary": True, "count": 5}
+        payload = {"query": "技术", "summary": True, "count": 5}
+        if freshness is not None:
+            payload["freshness"] = freshness
+        assert json.loads(request.content) == payload
         return httpx.Response(
             200,
             json={
@@ -512,7 +531,7 @@ async def test_bocha_search(settings, tavily_fails):
         )
 
     async with client_for(respond) as client:
-        result = await web_search("技术", settings=settings, client=client)
+        result = await web_search("技术", settings=settings, client=client, time_range=time_range)
     assert result.provider == "bocha"
     assert result.hits[0].snippet == "网页摘要"
     assert requested == (["api.tavily.com"] if tavily_fails else []) + ["api.bochaai.com"]
@@ -553,6 +572,7 @@ async def test_zero_key_providers_run_concurrently_with_fault_isolation(settings
                 },
             )
         assert host == "hn.algolia.com" and request.url.params["query"] == "agents"
+        assert "numericFilters" not in request.url.params
         return httpx.Response(
             200,
             json={
@@ -575,13 +595,51 @@ async def test_zero_key_providers_run_concurrently_with_fault_isolation(settings
     assert result.hits[-1].url == "https://news.ycombinator.com/item?id=123"
 
 
+@pytest.mark.parametrize(
+    ("time_range", "days"), [("day", 1), ("week", 7), ("month", 30), ("year", 365)]
+)
+async def test_zero_key_search_uses_utc_cutoff(settings, monkeypatch, time_range, days):
+    now = datetime(2026, 12, 3, 0, 30, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return now
+
+    monkeypatch.setattr(web, "datetime", FrozenDateTime)
+    requests = {}
+
+    def respond(request):
+        requests[request.url.host] = dict(request.url.params)
+        if request.url.host == "export.arxiv.org":
+            return httpx.Response(200, text=ATOM)
+        return httpx.Response(200, json={})
+
+    async with client_for(respond) as client:
+        result = await web_search("agents", settings=settings, client=client, time_range=time_range)
+    cutoff = now - timedelta(days=days)
+    assert requests == {
+        "api.github.com": {"q": f"agents pushed:>{cutoff.date()}", "per_page": "5"},
+        "hn.algolia.com": {
+            "query": "agents",
+            "hitsPerPage": "5",
+            "tags": "story",
+            "numericFilters": f"created_at_i>{int(cutoff.timestamp())}",
+        },
+        "export.arxiv.org": {"search_query": "all:agents", "max_results": "5"},
+    }
+    assert result.provider == "zero-key"
+    assert "时间筛选仅适用于 GitHub 和 Hacker News" in result.note
+
+
 async def test_web_search_tool_bounds_results_and_truncates_snippets(settings, monkeypatch):
     snippet = "★1234 · 更新:2026-12-02 · " + "仓库描述" * 100
     hit = web.WebSearchHit("Repo", "https://github.com/agent/repo", snippet, "GitHub")
-    counts = []
+    searches = []
 
-    async def search(query, *, settings, max_results):
-        counts.append(max_results)
+    async def search(query, *, settings, max_results, time_range):
+        searches.append((max_results, time_range))
         return web.WebSearchResponse("zero-key", [hit])
 
     monkeypatch.setattr(web, "web_search", search)
@@ -590,12 +648,222 @@ async def test_web_search_tool_bounds_results_and_truncates_snippets(settings, m
         registry, db=Database(settings.data_dir / "test.db"), settings=settings, router=None
     )
 
-    for args in ({}, {"max_results": 1}, {"max_results": 8}):
+    for args in ({}, {"max_results": 1}, {"max_results": 8, "time_range": "month"}):
         result = await registry.call("web_search", {"query": "agents", **args})
         assert result["ok"] is True
         assert result["result"]["results"][0]["snippet"] == snippet[:260]
-    for count in (0, 9):
-        result = await registry.call("web_search", {"query": "agents", "max_results": count})
+    for field, value in (("max_results", 0), ("max_results", 9), ("time_range", "today")):
+        result = await registry.call("web_search", {"query": "agents", field: value})
         assert result["ok"] is False
-        assert "max_results" in result["error"]
-    assert counts == [5, 1, 8]
+        assert field in result["error"]
+    assert searches == [(5, None), (1, None), (8, "month")]
+
+
+@pytest.mark.parametrize("is_paper", [False, True])
+async def test_read_url_extracts_without_archiving(settings, monkeypatch, is_paper):
+    db = Database(settings.db_path)
+    db.init_schema()
+    router = SynthesisRouter()
+    vault = MarkdownVault(settings.vault_dir)
+    with db.connect() as conn:
+        before = list(conn.iterdump())
+    registry = ToolRegistry()
+    web.register_web_tools(registry, db=db, settings=settings, router=router, vault=vault)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(ingest.socket, "getaddrinfo", public_dns)
+    summary = "Summary " * 100
+    content = "Readable text. " * 400
+    url = "https://arxiv.org/abs/2612.00001v2" if is_paper else "https://example.test/page"
+
+    def respond(request):
+        assert request.method == "GET"
+        assert request.url.host == "93.184.216.34"
+        if is_paper:
+            assert request.headers["host"] == "export.arxiv.org"
+            return httpx.Response(200, text=ATOM)
+        assert request.headers["host"] == "example.test"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text=(
+                f'<title> Guide </title><meta name="description" content="{summary}">'
+                f"<p>{content}</p><script>hidden</script>"
+            ),
+        )
+
+    def offline_client(**kwargs):
+        return original_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(ingest.httpx, "AsyncClient", offline_client)
+    result = await registry.call("read_url", {"url": url})
+    assert result["ok"] is True
+    if is_paper:
+        assert result["result"] == {
+            "url": url,
+            "title": "Durable agent execution",
+            "summary": "An abstract.",
+            "content": "An abstract.",
+            "authors": ["Ada Example"],
+            "published_at": "2026-12-01T01:00:00+00:00",
+        }
+    else:
+        assert result["result"] == {
+            "url": url,
+            "title": "Guide",
+            "summary": summary[:600],
+            "content": content[:4000],
+            "authors": [],
+            "published_at": None,
+        }
+    with db.connect() as conn:
+        assert list(conn.iterdump()) == before
+    assert not list(settings.vault_dir.rglob("*.md"))
+    assert not router.requests
+
+
+async def test_read_url_blocks_private_urls(settings, monkeypatch):
+    def reject_network(*args, **kwargs):
+        pytest.fail("Private URLs must be rejected before DNS lookup or HTTP requests")
+
+    monkeypatch.setattr(ingest.socket, "getaddrinfo", reject_network)
+    monkeypatch.setattr(httpx.AsyncClient, "stream", reject_network)
+    db = Database(settings.db_path)
+    registry = ToolRegistry()
+    web.register_web_tools(registry, db=db, settings=settings, router=None)
+    result = await registry.call("read_url", {"url": "http://127.0.0.1/"})
+    assert result == {"ok": False, "error": "URL must resolve only to public IP addresses"}
+    assert not settings.db_path.exists()
+
+
+REPO_METADATA = {
+    "full_name": "example/agent.tools",
+    "html_url": "https://github.com/example/agent.tools",
+    "stargazers_count": 42,
+    "pushed_at": "2026-12-02T22:00:00Z",
+    "description": "Agent tools " * 30,
+}
+
+
+@pytest.mark.parametrize("use_registry", [False, True])
+async def test_github_repo_updates_fetches_metadata_and_releases_concurrently(
+    settings, monkeypatch, use_registry
+):
+    paths = set()
+    both_started = asyncio.Event()
+    limit = 5 if use_registry else 1
+    settings.github_token = " test-token " if use_registry else ""
+    release = {
+        "tag_name": "v2.0.0-rc1",
+        "name": "Release candidate",
+        "published_at": "2026-12-02T20:00:00Z",
+        "prerelease": True,
+        "html_url": f"{REPO_METADATA['html_url']}/releases/tag/v2.0.0-rc1",
+        "body": " <p>Fast &amp; reliable.</p>\n" + "More details. " * 40,
+    }
+
+    async def respond(request):
+        assert request.method == "GET" and request.url.host == "api.github.com"
+        assert request.headers["accept"] == "application/vnd.github+json"
+        expected_auth = "Bearer test-token" if use_registry else None
+        assert request.headers.get("authorization") == expected_auth
+        paths.add(request.url.path)
+        if len(paths) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        if request.url.path == "/repos/example/agent.tools":
+            assert not request.url.params
+            return httpx.Response(200, json=REPO_METADATA)
+        assert request.url.path == "/repos/example/agent.tools/releases"
+        assert dict(request.url.params) == {"per_page": str(limit)}
+        releases = [release] if use_registry else [release, {"tag_name": "v1.0.0"}]
+        return httpx.Response(200, json=releases)
+
+    db = Database(settings.db_path)
+    if use_registry:
+        original_client = httpx.AsyncClient
+
+        def offline_client(**kwargs):
+            return original_client(transport=httpx.MockTransport(respond), **kwargs)
+
+        monkeypatch.setattr(web.httpx, "AsyncClient", offline_client)
+        registry = ToolRegistry()
+        web.register_web_tools(registry, db=db, settings=settings, router=None)
+        response = await registry.call("github_repo_updates", {"repo": "example/agent.tools"})
+        assert response["ok"] is True
+        result = response["result"]
+    else:
+        async with client_for(respond) as client:
+            result = await fetch_github_repo_updates(
+                "example/agent.tools", settings=settings, limit=limit, client=client
+            )
+    assert result == {
+        "repo": REPO_METADATA["full_name"],
+        "url": REPO_METADATA["html_url"],
+        "stars": 42,
+        "pushed_at": REPO_METADATA["pushed_at"],
+        "description": REPO_METADATA["description"][:300],
+        "releases": [
+            {
+                "tag": "v2.0.0-rc1",
+                "name": "Release candidate",
+                "published_at": "2026-12-02T20:00:00Z",
+                "prerelease": True,
+                "url": release["html_url"],
+                "notes": ("Fast & reliable. " + "More details. " * 40)[:500],
+            }
+        ],
+    }
+    assert not settings.db_path.exists()
+
+
+@pytest.mark.parametrize(
+    "repo", ["", "project", "owner/name/path", "owner/..", "./name", "owner/na me", "owner/%2e"]
+)
+async def test_github_repo_updates_rejects_invalid_repo(settings, repo):
+    def respond(request):
+        pytest.fail("Invalid repositories must be rejected before making HTTP requests")
+
+    async with client_for(respond) as client:
+        with pytest.raises(ToolError, match="owner/name"):
+            await fetch_github_repo_updates(repo, settings=settings, client=client)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+async def test_github_repo_updates_reports_repo_http_error(settings, status):
+    def respond(request):
+        if request.url.path.endswith("/releases"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(status)
+
+    async with client_for(respond) as client:
+        with pytest.raises(ToolError, match=f"HTTP {status} for example/agent.tools"):
+            await fetch_github_repo_updates("example/agent.tools", settings=settings, client=client)
+
+
+@pytest.mark.parametrize("release_result", ["empty", "http_error", "invalid_json", "timeout"])
+async def test_github_repo_updates_returns_metadata_when_releases_unavailable(
+    settings, release_result
+):
+    def respond(request):
+        if not request.url.path.endswith("/releases"):
+            return httpx.Response(200, json={**REPO_METADATA, "description": None})
+        if release_result == "http_error":
+            return httpx.Response(503)
+        if release_result == "invalid_json":
+            return httpx.Response(200, text="invalid JSON")
+        if release_result == "timeout":
+            raise httpx.ReadTimeout("offline timeout", request=request)
+        return httpx.Response(200, json=[])
+
+    async with client_for(respond) as client:
+        result = await fetch_github_repo_updates(
+            "example/agent.tools", settings=settings, client=client
+        )
+    assert result == {
+        "repo": REPO_METADATA["full_name"],
+        "url": REPO_METADATA["html_url"],
+        "stars": REPO_METADATA["stargazers_count"],
+        "pushed_at": REPO_METADATA["pushed_at"],
+        "description": "",
+        "releases": [],
+    }

@@ -1,21 +1,24 @@
-"""Pluggable web search and URL ingestion tools for AgentLoop."""
+"""Web search, read-only research, and URL ingestion tools for AgentLoop."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import asdict, dataclass
-from itertools import zip_longest
-from typing import TYPE_CHECKING, Annotated, Any
+from datetime import UTC, datetime, timedelta
+from itertools import islice, zip_longest
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import httpx
 from pydantic import Field
 
 from xclaw.collectors.arxiv import ARXIV_API_URL, ArxivCollector
 from xclaw.collectors.base import USER_AGENT, clean_text
+from xclaw.collectors.github import GITHUB_API_BASE
 from xclaw.config import Settings, has_api_key
-from xclaw.pipeline.ingest import IngestError, ingest_url
+from xclaw.pipeline.ingest import IngestError, fetch_url_content, ingest_url
 from xclaw.tools.knowledge import ToolArguments
 from xclaw.tools.registry import ToolError, ToolRegistry
 
@@ -25,8 +28,13 @@ if TYPE_CHECKING:
     from xclaw.storage.db import Database
     from xclaw.storage.vault import MarkdownVault
 
+TimeRange = Literal["day", "week", "month", "year"]
 MAX_WEB_RESULTS = 8
 MAX_TOOL_SNIPPET_LENGTH = 260
+_MAX_RELEASES = 100
+_RANGE_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
+_BOCHA_FRESHNESS = {"day": "oneDay", "week": "oneWeek", "month": "oneMonth", "year": "oneYear"}
+_REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _ZERO_KEY_NOTE = (
     "当前使用 arXiv、GitHub 和 Hacker News 技术搜索。"
     "配置 XCLAW_TAVILY_API_KEY 或 XCLAW_BOCHA_API_KEY 可启用通用网页搜索。"
@@ -93,6 +101,7 @@ async def web_search(
     *,
     settings: Settings,
     max_results: int = 5,
+    time_range: TimeRange | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> WebSearchResponse:
     """Try configured general search providers, then independent public tech APIs."""
@@ -101,16 +110,19 @@ async def web_search(
         raise ValueError("Enter a web search query")
     if not 1 <= max_results <= MAX_WEB_RESULTS:
         raise ValueError(f"max_results must be between 1 and {MAX_WEB_RESULTS}")
+    if time_range is not None and time_range not in _RANGE_DAYS:
+        raise ValueError("time_range must be day, week, month, or year")
     if client is not None:
-        return await _search(query, settings, max_results, client)
+        return await _search(query, settings, max_results, time_range, client)
     async with httpx.AsyncClient(follow_redirects=False) as owned_client:
-        return await _search(query, settings, max_results, owned_client)
+        return await _search(query, settings, max_results, time_range, owned_client)
 
 
 async def _search(
     query: str,
     settings: Settings,
     count: int,
+    time_range: TimeRange | None,
     client: httpx.AsyncClient,
 ) -> WebSearchResponse:
     timeout = settings.web_search_timeout_seconds
@@ -126,11 +138,14 @@ async def _search(
         return response
 
     async def tavily() -> list[WebSearchHit]:
+        payload: dict[str, Any] = {"query": query, "max_results": count}
+        if time_range is not None:
+            payload["time_range"] = time_range
         response = await request(
             "POST",
             "https://api.tavily.com/search",
             token=settings.tavily_api_key,
-            json={"query": query, "max_results": count},
+            json=payload,
         )
         return _unique(
             (
@@ -141,11 +156,14 @@ async def _search(
         )
 
     async def bocha() -> list[WebSearchHit]:
+        payload: dict[str, Any] = {"query": query, "summary": True, "count": count}
+        if time_range is not None:
+            payload["freshness"] = _BOCHA_FRESHNESS[time_range]
         response = await request(
             "POST",
             "https://api.bochaai.com/v1/web-search",
             token=settings.bocha_api_key,
-            json={"query": query, "summary": True, "count": count},
+            json=payload,
         )
         data = _object(_object(response.json()).get("data"))
         pages = _object(data.get("webPages"))
@@ -175,11 +193,12 @@ async def _search(
         )
 
     async def github() -> list[WebSearchHit]:
+        github_query = f"{query} pushed:>{cutoff.date()}" if cutoff is not None else query
         response = await request(
             "GET",
-            "https://api.github.com/search/repositories",
+            f"{GITHUB_API_BASE}/search/repositories",
             token=settings.github_token if has_api_key(settings.github_token) else "",
-            params={"q": query, "per_page": count},
+            params={"q": github_query, "per_page": count},
         )
         hits = []
         for row in _objects(_object(response.json()).get("items")):
@@ -200,10 +219,13 @@ async def _search(
         return _unique(hits, count)
 
     async def hacker_news() -> list[WebSearchHit]:
+        params = {"query": query, "hitsPerPage": count, "tags": "story"}
+        if cutoff is not None:
+            params["numericFilters"] = f"created_at_i>{int(cutoff.timestamp())}"
         response = await request(
             "GET",
             "https://hn.algolia.com/api/v1/search",
-            params={"query": query, "hitsPerPage": count, "tags": "story"},
+            params=params,
         )
         hits = []
         for row in _objects(_object(response.json()).get("hits")):
@@ -234,18 +256,107 @@ async def _search(
     ):
         if has_api_key(key) and (hits := await attempt(fetch)):
             return WebSearchResponse(provider, hits)
+    cutoff = datetime.now(UTC) - timedelta(days=_RANGE_DAYS[time_range]) if time_range else None
     batches = await asyncio.gather(attempt(arxiv), attempt(github), attempt(hacker_news))
     hits = _unique((hit for row in zip_longest(*batches) for hit in row), count)
-    return WebSearchResponse("zero-key", hits, _ZERO_KEY_NOTE)
+    note = _ZERO_KEY_NOTE
+    if cutoff is not None:
+        note += "时间筛选仅适用于 GitHub 和 Hacker News。"
+    return WebSearchResponse("zero-key", hits, note)
+
+
+async def fetch_github_repo_updates(
+    repo: str,
+    *,
+    settings: Settings,
+    limit: int = 5,
+    client: httpx.AsyncClient | None = None,
+) -> dict:
+    """Fetch GitHub repository metadata and recent releases without persisting them."""
+    repo = repo.strip()
+    if not _REPO_NAME.fullmatch(repo) or any(part in {".", ".."} for part in repo.split("/")):
+        raise ToolError("Enter a GitHub repository in owner/name format")
+    if not 1 <= limit <= _MAX_RELEASES:
+        raise ToolError(f"limit must be between 1 and {_MAX_RELEASES}")
+
+    target = f"{GITHUB_API_BASE}/repos/{repo}"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
+    if has_api_key(settings.github_token):
+        headers["Authorization"] = f"Bearer {settings.github_token.strip()}"
+    timeout = settings.http_timeout_seconds
+
+    async def fetch(session: httpx.AsyncClient, url: str, **kwargs: Any) -> Any:
+        try:
+            async with asyncio.timeout(timeout):
+                response = await session.get(
+                    url, headers=headers, timeout=timeout, follow_redirects=False, **kwargs
+                )
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            raise ToolError(f"GitHub returned HTTP {status} for {repo}") from error
+        except (TimeoutError, httpx.TimeoutException) as error:
+            raise ToolError(f"GitHub request timed out for {repo}") from error
+        except httpx.HTTPError as error:
+            raise ToolError(f"Could not reach GitHub for {repo}") from error
+        except ValueError as error:
+            raise ToolError(f"GitHub returned invalid JSON for {repo}") from error
+
+    async def fetch_both(session: httpx.AsyncClient) -> tuple[Any, Any]:
+        metadata, releases = await asyncio.gather(
+            fetch(session, target),
+            fetch(session, f"{target}/releases", params={"per_page": limit}),
+            return_exceptions=True,
+        )
+        if isinstance(metadata, BaseException):
+            raise metadata
+        if isinstance(releases, BaseException) and not isinstance(releases, ToolError):
+            raise releases
+        return metadata, releases
+
+    if client is None:
+        async with httpx.AsyncClient(follow_redirects=False) as owned_client:
+            metadata, releases = await fetch_both(owned_client)
+    else:
+        metadata, releases = await fetch_both(client)
+    if not isinstance(metadata, dict):
+        raise ToolError(f"GitHub returned unexpected repository metadata for {repo}")
+
+    description = metadata.get("description")
+    return {
+        "repo": metadata.get("full_name"),
+        "url": metadata.get("html_url"),
+        "stars": metadata.get("stargazers_count"),
+        "pushed_at": metadata.get("pushed_at"),
+        "description": description[:300] if isinstance(description, str) else "",
+        "releases": [
+            {
+                "tag": release.get("tag_name"),
+                "name": release.get("name"),
+                "published_at": release.get("published_at"),
+                "prerelease": bool(release.get("prerelease")),
+                "url": release.get("html_url"),
+                "notes": _text(release.get("body"))[:500],
+            }
+            for release in islice(_objects(releases), limit)
+        ],
+    }
 
 
 class WebSearchArguments(ToolArguments):
     query: Annotated[str, Field(min_length=1, max_length=500)]
     max_results: Annotated[int, Field(ge=1, le=MAX_WEB_RESULTS)] = 5
+    time_range: TimeRange | None = None
 
 
-class IngestArguments(ToolArguments):
+class UrlArguments(ToolArguments):
     url: Annotated[str, Field(min_length=1, max_length=8192)]
+
+
+class GitHubRepoUpdatesArguments(ToolArguments):
+    repo: Annotated[str, Field(description="GitHub repository in owner/name format")]
+    limit: Annotated[int, Field(ge=1, le=_MAX_RELEASES)] = 5
 
 
 def register_web_tools(
@@ -259,7 +370,12 @@ def register_web_tools(
 ) -> None:
     async def search(args: WebSearchArguments) -> dict:
         try:
-            response = await web_search(args.query, settings=settings, max_results=args.max_results)
+            response = await web_search(
+                args.query,
+                settings=settings,
+                max_results=args.max_results,
+                time_range=args.time_range,
+            )
         except ValueError as error:
             raise ToolError(str(error)) from error
         return {
@@ -271,7 +387,24 @@ def register_web_tools(
             ],
         }
 
-    async def archive(args: IngestArguments) -> dict:
+    async def read_url(args: UrlArguments) -> dict:
+        try:
+            page = await fetch_url_content(args.url, settings=settings)
+        except IngestError as error:
+            raise ToolError(str(error)) from error
+        return {
+            "url": page.url,
+            "title": page.title,
+            "summary": page.summary[:600],
+            "content": page.content[:4000],
+            "authors": page.authors,
+            "published_at": page.published_at.isoformat() if page.published_at else None,
+        }
+
+    async def github_repo_updates(args: GitHubRepoUpdatesArguments) -> dict:
+        return await fetch_github_repo_updates(args.repo, settings=settings, limit=args.limit)
+
+    async def archive(args: UrlArguments) -> dict:
         try:
             result = await ingest_url(
                 args.url,
@@ -294,16 +427,30 @@ def register_web_tools(
 
     registry.register(
         "web_search",
-        "Search the live web for fresh or external information. Cite the URLs returned.",
+        "Search the live web. Use time_range for recent results and cite the URLs returned.",
         WebSearchArguments,
         search,
         timeout=3 * settings.web_search_timeout_seconds + 1,
     )
     registry.register(
+        "read_url",
+        "Read a public webpage, paper, or repository to answer a question without archiving it.",
+        UrlArguments,
+        read_url,
+        timeout=3 * settings.http_timeout_seconds + 1,
+    )
+    registry.register(
+        "github_repo_updates",
+        "Get recent releases and activity for a GitHub repository in owner/name format.",
+        GitHubRepoUpdatesArguments,
+        github_repo_updates,
+        timeout=settings.http_timeout_seconds + 1,
+    )
+    registry.register(
         "ingest_url",
         "Read and archive a public HTTP(S) URL as a local knowledge note. "
-        "Use only when the user asks to save, read, or summarize a specific link.",
-        IngestArguments,
+        "Use when the user asks to save, archive, or deep-study a link in the knowledge base.",
+        UrlArguments,
         archive,
         timeout=settings.llm_timeout_seconds + 6 * settings.http_timeout_seconds,
     )

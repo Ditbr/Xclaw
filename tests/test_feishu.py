@@ -13,9 +13,9 @@ from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.channels import feishu
 from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_digest_card
 from xclaw.config import Settings
-from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig
+from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig, SourceType
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
-from xclaw.pipeline.ingest import IngestError, IngestResult
+from xclaw.pipeline.ingest import FetchedPage, IngestError, IngestResult
 from xclaw.pipeline.watchlist import DEFAULT_TIMEZONE, resolve_timezone
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
@@ -233,7 +233,8 @@ async def test_assistant_tools_and_memory_survive_restart(workspace):
         "search_knowledge", "get_document", "list_recent_items", "manage_sources",
         "record_feedback", "get_system_status", "read_profile", "update_profile",
         "ask_knowledge_base", "read_tool_output",
-        "web_search", "ingest_url", "create_watch_job", "list_watch_jobs", "manage_watch_job",
+        "web_search", "read_url", "github_repo_updates", "ingest_url",
+        "create_watch_job", "list_watch_jobs", "manage_watch_job",
     }
     assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
     assert not list((settings.data_dir / "tool_outputs").iterdir())
@@ -788,28 +789,30 @@ async def test_feishu_link_ingest_acknowledges_then_pushes(
 
 
 async def test_feishu_url_with_adjacent_chinese_routes_to_agent(workspace, monkeypatch):
-    db, settings, [note, _] = workspace
+    db, settings, _ = workspace
     messenger = Messenger()
     url = "https://github.com/Ditbr/LLMGatewayHarness"
     message = f"{url}分析一下"
     router = ScriptedRouter([
-        call_chunks("ingest_url", json.dumps({"url": url}), "archive-url"),
-        [choice({"content": f"已归档 [{note.doc_id}]。"}, "stop")],
+        call_chunks("read_url", json.dumps({"url": url}), "read-url"),
+        [choice({"content": "这是一个网关测试仓库。"}, "stop")],
     ])
     service = FeishuBotService(db, settings, messenger, router=router)
 
-    async def archive(link, **kwargs):
-        assert link == url
-        return IngestResult(note, True, 0)
+    async def fetch(link, **kwargs):
+        assert link == url and kwargs["settings"] is settings
+        return FetchedPage(
+            url, "LLMGatewayHarness", "网关测试", "说明", SourceType.GITHUB_RELEASES, [], None
+        )
 
-    monkeypatch.setattr("xclaw.tools.web.ingest_url", archive)
+    monkeypatch.setattr("xclaw.tools.web.fetch_url_content", fetch)
     assert feishu._SINGLE_URL_RE.fullmatch(message) is None
     assert await service.handle_text_message(chat_id="chat", message_id="link", text=message)
     assert not service._background_tasks
     assert not messenger.texts
     assert router.requests[0][0][-1]["content"] == f"{url} 分析一下"
     result = json.loads(router.requests[1][0][-1]["content"])
-    assert result["result"]["doc_id"] == note.doc_id
+    assert result["result"]["title"] == "LLMGatewayHarness"
 
 
 def test_extract_feishu_text_message():
@@ -899,8 +902,8 @@ async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeyp
         [choice({"content": f"已归档 [{note.doc_id}]。"}, "stop")],
     ])
 
-    async def search(query, *, settings, max_results):
-        assert (query, max_results) == ("cursor", 5)
+    async def search(query, *, settings, max_results, time_range):
+        assert (query, max_results, time_range) == ("cursor", 5, None)
         return WebSearchResponse(
             "tavily", [WebSearchHit("Cursor", source_url, "Replay offsets", "Tavily")]
         )
@@ -940,15 +943,17 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     )
     url = "https://example.test/replay-guide"
 
-    async def search(query, *, settings, max_results):
-        assert (query, max_results) == ("事件流游标回放 最佳实践", 5)
+    async def search(query, *, settings, max_results, time_range):
+        assert (query, max_results, time_range) == ("事件流游标回放 最佳实践", 5, "week")
         hit = WebSearchHit("事件流回放指南", url, web_snippet, "Tavily")
         return WebSearchResponse("tavily", [hit])
 
     monkeypatch.setattr("xclaw.tools.web.web_search", search)
     answer = f"按检查点回放并对写入做幂等处理 [{note.doc_id}]。联网指南建议逐步扩大范围：{url}"
     local = call_chunks("search_knowledge", '{"query":"Checkpoint","limit":1}', "local")
-    web = call_chunks("web_search", '{"query":"事件流游标回放 最佳实践"}', "web")
+    web = call_chunks(
+        "web_search", '{"query":"事件流游标回放 最佳实践","time_range":"week"}', "web"
+    )
     # Simulate the size of streamed Chinese reasoning that carries into the final request.
     reasoning = (
         "本地笔记已经说明如何从检查点恢复。需要联网核实当前建议，尤其是消费进度和业务写入"
@@ -972,8 +977,8 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     question = "结合本地笔记和最新资料，总结游标回放的最佳实践。"
     assert await service._run_agent("chat", question) == answer
     (_, first_options), (second_messages, _), (third_messages, _) = router.requests
-    # Feishu exposes 14 application tools and the context output reader.
-    assert len(first_options["tools"]) == 15
+    # Feishu exposes 16 application tools and the context output reader.
+    assert len(first_options["tools"]) == 17
     assert all(options["tools"] == first_options["tools"] for _, options in router.requests)
     local_result = json.loads(second_messages[-1]["content"])
     assert local_result["result"][0]["snippet"] == local_snippet
@@ -990,8 +995,8 @@ async def test_feishu_agent_synthesizes_large_search_results_on_last_step(worksp
         for index in range(5)
     ]
 
-    async def search(query, *, settings, max_results):
-        assert (query, max_results) == ("google-gemini gemini-cli", 5)
+    async def search(query, *, settings, max_results, time_range):
+        assert (query, max_results, time_range) == ("google-gemini gemini-cli", 5, None)
         return WebSearchResponse("zero-key", hits)
 
     monkeypatch.setattr("xclaw.tools.web.web_search", search)
