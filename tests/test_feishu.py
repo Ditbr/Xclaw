@@ -929,6 +929,36 @@ async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeyp
     assert len(messenger.replies) == 2
 
 
+@pytest.mark.parametrize(
+    ("tavily_key", "bocha_key", "expected_status"),
+    [
+        ("test-tavily", "test-bocha", "Tavily 全网搜索（已启用，支持中文与全网实时检索）"),
+        ("", "test-bocha", "Bocha 全网搜索（已启用，支持中文与全网实时检索）"),
+        ("", "", "零密钥技术搜索（arXiv / GitHub / Hacker News）"),
+    ],
+)
+async def test_feishu_agent_prompt_requires_fresh_search(
+    workspace, tavily_key, bocha_key, expected_status
+):
+    db, settings, _ = workspace
+    settings = settings.model_copy(
+        update={"tavily_api_key": tavily_key, "bocha_api_key": bocha_key}
+    )
+    router = ScriptedRouter([[choice({"content": "已检查。"}, "stop")]])
+    service = FeishuBotService(db, settings, Messenger(), router=router)
+
+    await service._run_agent("chat", "请再查一次。")
+
+    prompt = router.requests[0][0][0]["content"]
+    assert f"当前实时搜索后端：{expected_status}" in prompt.splitlines()
+    assert "严禁依据先前对话声称工具不可用、API 密钥未配置或没有新动态。" in prompt
+    assert (
+        "用户询问实时新闻、最新进展、仓库更新或要求再查一次时，"
+        "必须在本轮实际调用 web_search、github_repo_updates 或 search_knowledge 后再回答。"
+        in prompt
+    )
+
+
 async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(workspace, monkeypatch):
     db, settings, [note, _] = workspace
     local_snippet = (
