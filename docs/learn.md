@@ -7,11 +7,11 @@
 
 ## 目录
 - [Stage 1：工程骨架、并发采集、SQLite WAL/FTS5 与双写知识库](#stage-1工程骨架并发采集sqlite-walfts5-与双写知识库)（✅ 已完成，详解已沉淀）
-- [Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层](#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层)（✅ 已完成）
+- [Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层](#stage-2手写异步-agent-runtimellm-路由与-mcp-工具层)（✅ 已完成）
 - [Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑](#stage-3三级控本漏斗l0l1l2与-heartbeat-断点续跑)（✅ 已完成）
 - [Stage 4：混合检索 Agentic RAG、强溯源与飞书长连接闭环](#stage-4混合检索-agentic-rag强溯源与飞书长连接闭环)
 - [Stage 5：可观测 Trace 看板与双轨自动化 Eval 评测体系](#stage-5可观测-trace-看板与双轨自动化-eval-评测体系)（✅ 已完成）
-- [Stage 6：工程化打包与简历 STAR 面试话术库](#stage-6工程化打包与简历-star-面试话术库)（⬜ 待开发后补充）
+- [Stage 6：工程化打包与简历 STAR 面试话术库](#stage-6工程化打包与简历-star-面试话术库)（✅ 已完成）
 
 ---
 
@@ -469,6 +469,41 @@ Recall@5 为前五项的金标文档命中比例。MRR 取首次命中排名的�
 ---
 
 # Stage 6：工程化打包与简历 STAR 面试话术库
-> ⬜ *待 Stage 6 开发完成后，将在此补充以下内容：*
-> - 6.1 简历项目描述（STAR 法则 + 量化成果）
-> - 6.2 3 分钟现场演示 Demo 脚本与常见压力追问应对
+
+## 6.1 简历项目描述（STAR 法则）
+
+**三条版｜一页简历**
+
+- 为持续跟踪技术信源，自研 Python 异步采集与 L0/L1/L2 情报漏斗。120 条合成报道的离线确定性评测中，L2 入选量由 120 降至 35，总 Token **估算**减少 41.9319%，高价值事件召回 94.3%，噪音拦截 96.7%。[离线报告](benchmark.md#track-a--triage-funnel)
+- 实现 SQLite FTS5/向量混合检索、Agentic 多跳与引用校验。定位 RRF 名次差与时间衰减失衡后，在 45 题离线评测中将 Hybrid 和 Agentic 的单跳 Recall@5 均从 80.0% 提升至 100.0%。[FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+- 用 SQLite Checkpoint 和确定性文档 ID 支持断点恢复，提供只读 Trace 看板和 Feishu 长连接。在 35 条真实记录的独立 DeepSeek 正式验收中，两次 Digest 共生成 8 篇笔记，补跑发布一份收录 6 篇的日报，并通过 Search 和 Chat 验证来源可追溯。[FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)
+
+**四条版｜AI Agent 岗**
+
+1. **情报筛选**　多源报道重复且质量不一，需要控制强模型研读量。实现 URL 哈希、L0 语义聚类、画像驱动的 L1 打分和限额 L2 合成。在 120 条合成报道的离线确定性评测中，L2 入选 35 条，事件级召回 94.3%、噪音拦截 96.7%，总 Token 由 128,637 估算降至 74,697。独立的 DeepSeek L1 真实数据预览以 6.5 为门槛，35 条中 24 条过滤、8 条入选、3 条递延，实报 24,545 输入和 3,328 输出 Token，Embedding 未启用。[离线口径](benchmark.md#track-a--triage-funnel) · [FIX-015](fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑---dry-run-校准)
+2. **检索与溯源**　为跨笔记问答实现 BM25/向量 RRF、证据缺口追查、内联文档 ID 校验及一次修复。用 20 篇笔记、45 道离线题做四路消融。修复后 Hybrid 整体 Recall@5 从 87.8% 升至 98.9%，Agentic 从 92.6% 升至 99.3%。多跳题完整证据召回从纯向量的 93.3% 到 Agentic 的 100.0%，统一前五项预算时两者均为 93.3%。[消融报告](benchmark.md#track-b--knowledge-base-rag) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+3. **运行时与恢复**　面向长时间运行的采集和问答，自研流式异步 Tool Calling、超长结果落盘分页和 SQLite 五步 Checkpoint。离线注入第 2 个 L2 簇失败，恢复时已完成的第 1 簇发起 0 次 L2 调用，最终产出 3 篇笔记、1 份无重复日报。真实 DeepSeek Digest 在 35 条记录上累计落盘 8 篇笔记，两次运行实报 44,368 输入和 24,194 输出 Token。[恢复验收](plan.md#34-durable-executioncheckpoint-断点续跑与-heartbeat-编排) · [FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)
+4. **交互与可观测性**　为定时采集和问答提供同一份运行证据。用只读看板关联漏斗、Checkpoint 和模型 Trace，以 Feishu 出站长连接分发交互卡片，并让投票影响后续检索和 L1 画像。离线覆盖事件重投去重和反馈落盘，提供非 root Compose 部署以及可选的 Feishu profile。[交互实现](#44-飞书-websocket-与交互反馈) · [部署说明](deploy.md)
+
+## 6.2 三分钟现场演示 Demo 脚本
+
+提前在隔离的演示工作区准备一轮已有 Trace 的 Digest，以及两篇可以互相补充的笔记。其中一篇正文要长到触发工具折叠。预演一次 `ask`，记下命中的文档 ID、来源和关联的 Trace，选定确实触发第二跳的题目。预演 `chat` 时确认模型会调用文档工具和分页工具。预开 README、看板、Benchmark 和两个终端。准备标明时间与环境的预跑输出，应对临场 API 延迟或断网。
+
+| 时间 | 现场操作 | 要点 |
+| --- | --- | --- |
+| 0:00–0:30 | 展示 README 架构图，运行 `uv run --no-sync xclaw status`。 | 沿采集 → L0/L1/L2 → SQLite 与 Vault 讲一遍。指给面试官看信源、原始条目与文档数。 |
+| 0:30–1:15 | 切到由 `uv run --no-sync xclaw dashboard` 启动的看板。从 Overview 的 **Raw items by state** 切到 **Runs**，进入选定的 `run_id`。 | 对照漏斗状态与该轮的 Checkpoints。沿 **Trace timeline** 指出一次 L1 和一次 L2 调用的状态、耗时、输入/输出 Token。 |
+| 1:15–2:00 | 在两个终端分别运行 `uv run --no-sync xclaw ask "How does cursor recovery compare with snapshots?" --max-hops 2` 和 `uv run --no-sync xclaw chat`，用提前验过的题目与长笔记替换示例。 | 展示 `Verified citations` 和 `Sources`，核对一个 ID 与原文。Chat 中请模型用 `get_document` 读取长笔记，再用 `read_tool_output` 查阅具体段落。在退出聊天前展示 `data/tool_outputs/` 的会话文件。若请求超过演示时段，切换到已标注的预跑输出。 |
+| 2:00–2:45 | 打开 [Benchmark](benchmark.md) 和 [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)。 | 指出单跳 80.0% → 100.0%。用 `rag-07` 解释 `k=60` 时第 1 名到第 6 名只差 7.58%，而旧权重给 90 天笔记扣 21.875%。降权后扣 4.375%，严格 AND 不足时用字面 OR 补召。补一句离线数据和真实 DeepSeek 校准用的是不同样本与指标。 |
+| 2:45–3:00 | 指出一次失败运行的 Checkpoint，展示 `uv run --no-sync xclaw resume RUN_ID`，有预置可恢复轮次时运行。最后指回架构图上的 Feishu。 | 已落盘簇跳过模型调用，复用同一次运行的入选集合。Feishu 用出站 WebSocket 收事件，慢任务入队，投票回写 SQLite。 |
+
+### 八个资深面试官常问问题
+
+1. **为什么手写工具循环，怎么让它停下来？** 先交代需要控制流式增量、工具参数聚合与 Token 预算。每轮设模型步数与 Token 上限，工具有并发上限和超时，重复调用按参数指纹识别。超长结果给模型首尾预览，让它按需分页。
+2. **41.9319% 可以说成线上账单节省吗？** 先说分母是 120 条全部送 L2 的离线基线。比较包含离线 L0/L1 的用量和估算的 L2 开销，L2 正文与历史上下文开销未实跑。真实 DeepSeek Trace 的 Token 是另一组历史验收，估算费用还依赖单独配置的费率。
+3. **为什么同时看事件召回和条目召回？** 事件召回允许同一个事件保留任意一条报道。条目召回则按每篇报道计数。离线两者是 94.3% 和 55.0%，结合漏掉的事件排查是聚类误并还是 L1 筛错。
+4. **FIX-022 怎样定位是融合的问题？** 对同一批题比较向量、BM25 和混合结果，检查旧高相关笔记的名次及严格词法分支是否为空。把 RRF 名次梯度与时间权重换算到同一相对量级，再用固定时间的同批离线题复跑；时效和反馈仍可能改变接近候选的排序。
+5. **Agentic 多跳和引用校验值在哪里？** 证据不足时补查或读全文。解释多跳完整证据召回和固定前五项口径的差异，再展示合法引用 ID 与对应文本。离线 Agentic 引用精度 100.0%、关键短语覆盖 71.1%，主张与证据是否对应仍需内容层核对。
+6. **崩在模型返回和数据库提交之间会重复付费吗？** 可能。SQLite 持久化后可补写 Vault，已完成簇可跳过。API 响应尚未持久化时没有可复用结果。POSIX 排他锁防止并行轮次抢做同一簇，故障注入验证了已完成簇零重复调用。
+7. **为什么用 SQLite 和 Markdown，规模瓶颈在哪里？** 同主机 WAL 让看板读取与流水线写入并行，写入仍串行。FTS5 与向量留在同一库，Markdown 供人阅读。当前向量检索做精确扫描，按语料增长观察延迟，再决定是否需要更换召回后端。
+8. **Feishu 回调重投、模型慢和看板暴露分别怎么处理？** 消息按消息 ID 去重，投票按事件键幂等落库，深挖先确认后排队。Feishu 走出站长连接。看板宿主端口只绑定回环地址，通过 SSH 访问，或由 HTTPS 反代保护页面并用 Bearer token 保护 API。[部署说明](deploy.md)

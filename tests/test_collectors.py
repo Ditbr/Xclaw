@@ -327,3 +327,41 @@ async def test_github_retries_ingestion_before_caching_etag(tmp_path: Path, monk
 
     assert sent_etags == [None, None, '"retry"']
     assert len(list(vault.vault_dir.rglob("*.md"))) == 1
+
+
+async def test_atom_prefers_alternate_url_and_skips_incomplete_entries():
+    atom = """<feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Updates</title>
+      <entry><title>Missing link</title></entry>
+      <entry>
+        <title> Agent &amp; retrieval </title>
+        <id>urn:post:1</id>
+        <link rel="self" href="https://example.test/feed/1"/>
+        <link href="https://example.test/article"/>
+        <content>&lt;p&gt;Full text&lt;/p&gt;</content>
+        <summary>Short abstract</summary>
+        <author><name>Jane Doe</name></author>
+        <author><name> </name></author>
+        <category term="rag"/>
+        <category label="agents"/>
+        <category/>
+        <updated>2026-11-28T10:00:00Z</updated>
+      </entry>
+      <entry><title>After the limit</title><link href="https://example.test/later"/></entry>
+    </feed>"""
+    source = SourceConfig(
+        id="atom", name="Atom", type="rss",
+        params={"url": "https://example.test/feed", "max_items": 1},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=atom))
+    ) as client:
+        [item] = await RSSCollector().fetch(source, client)
+
+    assert item.external_id == "urn:post:1"
+    assert item.url == "https://example.test/article"
+    assert item.title == "Agent & retrieval"
+    assert item.content == "Full text" and item.summary == "Short abstract"
+    assert item.authors == ["Jane Doe"]
+    assert item.tags == ["rag", "agents"]
+    assert item.published_at.isoformat() == "2026-11-28T10:00:00+00:00"

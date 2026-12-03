@@ -1,0 +1,38 @@
+services:
+  dashboard:
+    image: &image ${COMPOSE_PROJECT_NAME:-xclaw}-app:local
+    build: .
+    pull_policy: build
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes: &workspace
+      - ./data:/app/data
+      - ./vault:/app/vault
+      - ./config:/app/config:ro
+    env_file: &env_file
+      - path: .env
+        required: false
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          from urllib.request import ProxyHandler, build_opener;
+          build_opener(ProxyHandler({})).open("http://127.0.0.1:8000/", timeout=3).close()
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  bot:
+    profiles: ["feishu"]
+    image: *image
+    pull_policy: never
+    depends_on:
+      - dashboard
+    volumes: *workspace
+    env_file: *env_file
+    command: ["xclaw", "serve", "--with-heartbeat"]
+    restart: unless-stopped

@@ -74,7 +74,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **ADR-01 零黑盒框架** | 纯 Python `asyncio` + 原生 `openai` Async SDK | 直接掌控 Tool Calling 循环、上下文折叠压缩、重试退避与 Token 计费，避免黑盒封装难以排障与面试答不上底层细节 |
 | **ADR-02 单文件混合存储** | SQLite（WAL）+ `FTS5` + `sqlite-vec` + Markdown Vault | **双写架构**：Markdown 保证人类可读与 Obsidian 兼容；单文件 SQLite 同时承载关系表、状态机、BM25 与向量索引，零外部重型数据库运维成本 |
-| **ADR-03 大小模型路由** | L1 轻量低价模型 + L2 强推理模型（均走 OpenAI 兼容协议） | 7×24 主动采集场景下 80% 原始条目是噪音，用 L0/L1 漏斗过滤后再交 L2 深度研读，可显著压低 Token 成本并便于 Eval 量化对比 |
+| **ADR-03 大小模型路由** | L1 轻量低价模型 + L2 强推理模型（均走 OpenAI 兼容协议） | 持续采集时先通过 L0/L1 去重和初筛，控制 L2 研读量。保留评分与入选记录，便于按样本量化成本和召回取舍 |
 | **ADR-04 飞书长连接** | `lark-oapi` WebSocket 长连接模式 | 无需公网服务器或内网穿透即可在本地实时收发消息与交互卡片回调，开发调试与面试现场 Demo 体验极佳 |
 | **ADR-05 标准工具协议** | 官方 Python `mcp` SDK | 将外部数据源/工具接入标准化，展示对现代 Agent 工具生态（MCP）的工程实践能力 |
 
@@ -177,7 +177,7 @@ flowchart TD
 * **3.4/3.5 验收结果（2026-12-03）**
   - 离线注入第 2 个 L2 簇失败。失败轮次保留第 1 篇笔记及其 Checkpoint，续跑第 1 簇的 L2 调用数为 0。最终发布 3 篇笔记和 1 份统一日报，文档与 Vault 文件均无重复。
   - 离线验证锁竞争、SIGINT/SIGTERM、部分 L1 结果复用、聚类事务回滚、日报补写、残留 `running` 轮次恢复、模型与采集超时解耦，以及 CLI 参数与错误提示。
-  - 在 35 条真实记录的隔离库与 Vault 副本上运行新版 `digest --dry-run` 和 `digest`。预览复用两条待研读候选的已有评分。正式轮次 `28f664bd5c98` 用真实 L2 完成两篇笔记与一份可搜索日报，五个 Checkpoint 全部落盘，输入/输出为 4,682/6,176 Token。完整 35 条的 L1 校准、旧版正式 Digest 和 Chat 验收见 [FIX-015](fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑-dry-run-校准) 与 [FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)。
+  - 在 35 条真实记录的隔离库与 Vault 副本上运行新版 `digest --dry-run` 和 `digest`。预览复用两条待研读候选的已有评分。正式轮次 `28f664bd5c98` 用真实 L2 完成两篇笔记与一份可搜索日报，五个 Checkpoint 全部落盘，输入/输出为 4,682/6,176 Token。完整 35 条的 L1 校准、旧版正式 Digest 和 Chat 验收见 [FIX-015](fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑---dry-run-校准) 与 [FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)。
   - `.venv/bin/pytest -v` 通过 72 项测试，无警告。`.venv/bin/ruff check src tests` 无违规。
 
 * **Stage 3 渐进开发与校准建议**：
@@ -236,16 +236,33 @@ flowchart TD
 
 ---
 
-### Stage 6（第 6 周）：工程打磨、一键部署与面试包装 ⬜ 待开始
-- [ ] 补全核心模块单元测试与异步集成测试（目标核心链路覆盖率 >= 80%）
-- [ ] 提供 `Dockerfile` 与 `docker-compose.yml`，支持一键冷启动演示
-- [ ] 整理 `README.md` 架构图、Design Trade-offs、Benchmark 实验表格与 1 分钟 Demo 录屏 GIF
-- [ ] 提炼简历 STAR  bullet points 与面试追问演练清单（沉淀至 `docs/learn.md`）
+### Stage 6（第 6 周）：工程打磨、一键部署与面试包装 ✅ 已完成
+
+- [x] **容器化与部署文档**　提供 Python 3.13 + uv 非 root 镜像、`.dockerignore`、仅绑定 `127.0.0.1` 的 Compose Dashboard 与可选 `feishu` Profile。覆盖本地及阿里云上海 + 宝塔面板的部署、访问、出站代理与备份。[部署指南](deploy.md)
+- [x] **测试与覆盖率体检**　`src/xclaw/` 行与分支合并覆盖率由 86% 提升至 89%。补测 Atom 解析（46% → 93%）、采集/Inbox CLI（`cli.py` 69% → 83%）、交互 Chat 单轮失败后的恢复（`agent/chat.py` 73% → 93%）及 Docker/Compose 契约。Heartbeat 89%、SQLite 存储 92%、混合检索 89%、RAG 90%、看板 API 100%，核心链路达到 80% 目标。Eval CLI（73%）及共享层（59%）的剩余缺口主要在参数和真实供应商路径。
+- [x] **GitHub 门面包装**　更新 README 架构图、ADR 取舍、双轨评测和 FIX-022 前后对照以及本地与 Compose 入口。[README](../README.md)
+- [x] **简历与面试准备**　提供两版 STAR 简历、三分钟演示和八道追问框架。第 5 节汇总已验证数据。[Stage 6 学习手册](learn.md#stage-6工程化打包与简历-star-面试话术库)
+
+**验收记录**　143 项测试通过且无警告，Ruff 与 `git diff --check` 通过。默认和 `feishu` Profile 的 `docker compose config --quiet` 校验通过。当前 Docker 上下文可连接 daemon，但拉取 `python:3.13-slim` 时 Docker Hub 连接超时，镜像构建和容器运行未验证。隔离的 Python 3.13 环境验证了锁定依赖的非 editable 安装、双轨离线 CLI、看板 HTML、带 Token 的 API 鉴权、根路径健康探针、sqlite-vec 加载与 SQLite 备份。离线报告与已提交版本仅耗时有差异。
+
+覆盖率用临时工具运行，无需修改项目依赖。报告百分比包含行与分支覆盖点。
+
+```bash
+export COVERAGE_FILE="$(mktemp -d)/xclaw.coverage"
+uv run --frozen --no-sync --with coverage==7.18.0 python -m coverage run --branch --source=src/xclaw -m pytest -q
+uv run --frozen --no-sync --with coverage==7.18.0 python -m coverage report -m
+```
 
 ---
 
-## 5. Stage 5 离线实测与可靠性目标
+## 5. 简历量化指标与验证口径
 
-- **情报漏斗**：离线估算总 Token 减少 41.93%，高价值事件召回率 94.3%，噪音拦截率 96.7%。
-- **知识库检索**：多跳题完整证据召回率从纯向量的 93.3% 提升到 Agentic 的 100.0%。统一前五项预算时均为 93.3%。
-- **系统可靠性**：通过 SQLite Checkpoint + URL Hash 幂等约束，异常中断恢复成功率 `100%`，重复入库/重复推送率为 `0`。
+| 验证口径 | 已验证结果 |
+| --- | --- |
+| **离线确定性 Benchmark · Track A** | 120 条合成报道，L2 入选量 120 → 35。Token **估算** 128,637 → 74,697，减少 **41.9319%**。高价值事件召回 **94.3%**，噪音拦截 **96.7%**。 |
+| **离线确定性 Benchmark · Track B** | 20 篇笔记、45 题。FIX-022 后 Hybrid 整体 Recall@5 **87.8% → 98.9%**，Agentic **92.6% → 99.3%**，两者单跳均 **80.0% → 100.0%**。多跳完整证据召回从纯向量的 **93.3%** 到 Agentic 的 **100.0%**，统一前五项预算时均为 **93.3%**。 |
+| **真实 DeepSeek L1 预览校准 · FIX-015** | 35 条真实记录，综合分门槛 6.5。24 条过滤（**68.6%**），8 条入选、3 条递延。实报输入/输出 **24,545 / 3,328 Token**。Embedding 未配置。 |
+| **真实 DeepSeek L1/L2 Digest 验收 · FIX-021** | 主库 35 条完成 L1，25 条过滤。两次运行共落盘 **8 篇笔记**，补跑日报收录其中 6 篇。检索与 Chat 验证通过，实报输入/输出 **44,368 / 24,194 Token**。 |
+| **离线可靠性故障注入 · Stage 3.4** | 第 2 个 L2 簇失败后续跑，已完成的第 1 簇产生 **0 次**额外 L2 调用。最终 **3 篇笔记、1 份日报**，文件与文档均无重复。该结果对应此故障注入用例。 |
+
+[离线数据与评测定义](benchmark.md) · [FIX-015](fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑---dry-run-校准) · [FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)

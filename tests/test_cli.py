@@ -309,3 +309,69 @@ def test_serve_reports_missing_sdk_and_forwards_heartbeat_options(stage4_cli, mo
             {"with_heartbeat": True, "interval_minutes": 5},
         )
     ]
+
+
+def test_collect_indexes_inbox_only_when_requested(tmp_path, monkeypatch):
+    from xclaw.collectors.rss import RSSCollector
+    from xclaw.models import RawItem
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    sources = tmp_path / "sources.yaml"
+    sources.write_text(
+        "sources:\n  - {id: feed, name: Demo, type: rss}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XCLAW_SOURCES_CONFIG", str(sources))
+
+    async def fetch(self, source, client):
+        return [
+            RawItem(
+                source_id=source.id, source_type="rss", external_id="demo",
+                url="https://example.test/article", title="Durable cursor",
+            )
+        ]
+
+    monkeypatch.setattr(RSSCollector, "fetch", fetch)
+    assert "No items collected" in runner.invoke(app, ["recent"]).output
+    assert runner.invoke(app, ["collect", "--source", "missing"]).exit_code == 1
+    assert runner.invoke(app, ["collect", "--no-vault", "--index-inbox"]).exit_code == 2
+
+    result = runner.invoke(app, ["collect", "--source", "feed"])
+    assert result.exit_code == 0 and "Collection Summary" in result.output
+    assert "Durable cursor" in runner.invoke(app, ["recent"]).output
+    query = ["search", "cursor", "--mode", "bm25"]
+    assert "No matches" in runner.invoke(app, [*query, "--include-inbox"]).output
+
+    result = runner.invoke(app, ["collect", "--index-inbox"])
+    assert result.exit_code == 0, result.output
+    assert "No matches" in runner.invoke(app, query).output
+    assert "Durable cursor" in runner.invoke(app, [*query, "--include-inbox"]).output
+    assert len(list((tmp_path / "vault" / "inbox").rglob("*.md"))) == 1
+
+
+def test_interactive_chat_continues_after_turn_failure(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    pytest.importorskip("mcp")
+    from xclaw.agent.loop import AgentLoop, AgentStop
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_L2_API_KEY", "test")
+    questions = []
+
+    async def run(self, question, registry, *, on_text, on_tool):
+        questions.append(question)
+        if question == "first":
+            on_text("Partial answer")
+            raise AgentStop("Turn stopped")
+        on_tool("search_knowledge", "done")
+        on_text("Continued")
+
+    monkeypatch.setattr(AgentLoop, "run", run)
+    result = runner.invoke(app, ["chat"], input="\n first \nsecond\n/exit\n")
+    assert result.exit_code == 0, result.output
+    assert questions == ["first", "second"]
+    assert "Partial answer\nTurn stopped" in result.output
+    assert "Tool search_knowledge · done" in result.output
+    assert "Continued" in result.output
