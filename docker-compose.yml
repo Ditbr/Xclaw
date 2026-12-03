@@ -1,7 +1,10 @@
 services:
   dashboard:
     image: &image ${COMPOSE_PROJECT_NAME:-xclaw}-app:local
-    build: .
+    build:
+      context: .
+      args:
+        PYPI_INDEX_URL: ${PYPI_INDEX_URL:-}
     pull_policy: build
     ports:
       - "127.0.0.1:8000:8000"

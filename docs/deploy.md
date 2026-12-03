@@ -86,6 +86,8 @@ The browser uses Basic Auth for the dashboard page. The page's API requests carr
 
 ### Outbound connectivity from Mainland China
 
+If PyPI downloads stall on your ECS host, add `PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/` to `.env` and run `docker compose up -d --build`. The mirror serves both the `pip` install of uv and the locked downloads during `uv sync`. For a one-off build, run `docker compose build --build-arg PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ dashboard` before starting the services. Other mirrors need to preserve PyPI's artifact paths under a `packages/` directory alongside their `simple/` index.
+
 Test the actual source endpoints from the ECS node. If selected external HTTPS sources need a proxy, supply a container-reachable proxy address in `.env` and bypass it for domestic providers.
 
 ```dotenv
