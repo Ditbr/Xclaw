@@ -1,0 +1,246 @@
+import builtins
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from xclaw.cli import app
+from xclaw.config import Settings
+from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
+from xclaw.observability.app import create_dashboard_app
+from xclaw.storage.db import Database
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path, embed_api_key="")
+    db = Database(settings.db_path)
+    db.init_schema()
+    db.upsert_source(SourceConfig(id="papers", name="Recent papers", type="arxiv"))
+    db.insert_raw_item(
+        RawItem(
+            source_id="papers",
+            source_type="arxiv",
+            external_id="a",
+            url="https://example.test/paper",
+            title="Agent checkpointing",
+        )
+    )
+    for tier in DocumentTier:
+        record = DocumentRecord(
+            doc_id=f"doc-{tier}",
+            doc_tier=tier,
+            title=f"Checkpoint {tier}",
+            source_type="arxiv",
+            source_url="https://example.test/paper",
+            summary="Durable state",
+            body_markdown="# Durable checkpoint",
+            vault_path=f"{tier}/checkpoint.md",
+            tags=["durability"],
+        )
+        db.upsert_document_with_chunks(record, [record.body_markdown])
+    with db.connect() as conn:
+        chunk_id = conn.execute("SELECT id FROM chunks WHERE doc_id = 'doc-note'").fetchone()[0]
+        inbox_id = conn.execute("SELECT id FROM chunks WHERE doc_id = 'doc-inbox'").fetchone()[0]
+    db.save_chunk_embeddings(settings.embed_model, {chunk_id: [1.0, 0], inbox_id: [1.0, 0]})
+    db.save_chunk_embeddings("old-model", {chunk_id: [1.0, 0]})
+    for action in ("like", "dislike", "bookmark"):
+        db.record_feedback(action=action, channel="test", doc_id="doc-note")
+    db.record_pipeline_run(
+        "run-1",
+        "digest",
+        "complete",
+        {"selected": 1},
+        initial_checkpoint=("collect", {"count": 1}),
+    )
+    db.save_checkpoint("run-1", "dedup", {"merged": 0})
+    db.record_pipeline_run("run-2", "heartbeat", "running")
+    for run, span, model, status in (
+        ("run-1", "llm.embed", "embed", "ok"),
+        ("run-2", "llm.complete", "strong", "ok"),
+        ("run-1", "llm.complete", "fast", "error"),
+    ):
+        db.record_trace(
+            run_id=run,
+            span_name=span,
+            model=model,
+            latency_ms=2.0,
+            prompt_tokens=10,
+            completion_tokens=2,
+            metadata={"cost_known": model == "strong"},
+            status=status,
+            cost_usd=0.01 if model == "strong" else 0,
+        )
+    return settings, db
+
+
+def test_overview_and_offline_shell(workspace):
+    client = TestClient(create_dashboard_app(*workspace))
+    page = client.get("/")
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-store"
+    assert "Xclaw Dashboard" in page.text
+    assert "<script src=" not in page.text and "<link rel=" not in page.text
+    overview = client.get("/api/overview").json()
+    assert overview["sources_count"] == 1
+    assert overview["by_source"][0]["item_count"] == 1
+    assert overview["raw_items"] == {
+        "new": 1,
+        "deduped": 0,
+        "filtered": 0,
+        "synthesized": 0,
+        "failed": 0,
+    }
+    assert overview["clusters_count"] == 0
+    assert overview["documents"] == {"note": 1, "digest": 1, "inbox": 1}
+    assert overview["chunks_count"] == 3
+    assert overview["searchable_chunks"] == 2
+    assert overview["embedded_chunks"] == 1
+    assert overview["vector_coverage"] == 0.5
+    assert overview["traces_count"] == 3
+    assert overview["tokens"] == 36
+    assert overview["cost_usd"] == 0.01
+    assert overview["unpriced_calls"] == 2
+    assert overview["feedback"] == {"like": 1, "dislike": 1, "bookmark": 1}
+    assert client.post("/api/overview").status_code == 405
+
+
+def test_run_details_and_trace_filters(workspace):
+    client = TestClient(create_dashboard_app(*workspace))
+    runs = client.get("/api/runs").json()
+    assert [run["run_id"] for run in runs] == ["run-2", "run-1"]
+    assert runs[1]["stats"] == {"selected": 1}
+    detail = client.get("/api/runs/run-1").json()
+    assert detail["run"] == runs[1]
+    assert [step["step_name"] for step in detail["checkpoints"]] == ["collect", "dedup"]
+    assert detail["checkpoints"][1]["state"] == {"merged": 0}
+    assert [span["id"] for span in detail["traces"]] == [1, 3]
+    assert client.get("/api/runs/missing").status_code == 404
+    assert [row["id"] for row in client.get("/api/traces?limit=2").json()] == [3, 2]
+    filtered = client.get(
+        "/api/traces",
+        params={
+            "run_id": "run-1",
+            "span_name": "llm.complete",
+            "model": "fast",
+            "status": "error",
+        },
+    ).json()
+    assert [row["id"] for row in filtered] == [3]
+    assert filtered[0]["metadata"] == {"cost_known": False}
+    assert client.get("/api/traces?limit=501").status_code == 422
+    assert client.get("/api/traces?status=missing").json() == []
+
+
+def test_documents_and_search(workspace, monkeypatch):
+    settings, db = workspace
+
+    class Provider:
+        async def embed(self, texts, *, run_id):
+            assert texts == ["durable"]
+            return [[1.0, 0]]
+
+    @asynccontextmanager
+    async def embeddings(config, trace_db):
+        assert config is settings
+        assert trace_db is None
+        yield Provider()
+
+    monkeypatch.setattr("xclaw.observability.app.configured_embeddings", embeddings)
+    client = TestClient(create_dashboard_app(settings, db))
+    list_docs = client.get("/api/documents").json()
+    assert {row["doc_tier"] for row in list_docs} == {"note", "digest"}
+    assert "body_markdown" not in list_docs[0]
+    assert len(client.get("/api/documents?include_inbox=true").json()) == 3
+    assert [row["doc_id"] for row in client.get("/api/documents?doc_tier=note").json()] == [
+        "doc-note",
+    ]
+    assert client.get("/api/documents?doc_tier=inbox").json() == []
+    assert client.get("/api/documents/doc-inbox").status_code == 404
+    assert client.get("/api/documents/doc-inbox?include_inbox=true").status_code == 200
+    assert client.get("/api/documents/missing").status_code == 404
+    doc = client.get("/api/documents/doc-note").json()
+    assert doc["body_markdown"] == "# Durable checkpoint"
+    assert doc["tags"] == ["durability"]
+    assert doc["source_type"] == "arxiv"
+    lexical = client.get("/api/search?q=durable&mode=bm25").json()
+    assert {hit["doc_id"] for hit in lexical} == {"doc-digest", "doc-note"}
+    assert client.get("/api/search?q=durable&mode=hybrid&limit=1").json()[0]["vector_rank"] == 1
+    assert client.get("/api/search?q=durable&mode=vector").status_code == 422
+    assert client.get("/api/search?q=+").status_code == 422
+    assert client.get("/api/overview").json()["traces_count"] == 3
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/overview",
+        "/api/runs",
+        "/api/runs/run-1",
+        "/api/traces",
+        "/api/documents",
+        "/api/documents/doc-note",
+        "/api/search?q=durable",
+    ],
+)
+def test_auth_guard(workspace, path):
+    settings, db = workspace
+    secret = uuid4().hex
+    client = TestClient(
+        create_dashboard_app(
+            settings.model_copy(
+                update={
+                    "dashboard_token": secret,
+                }
+            ),
+            db,
+        )
+    )
+    assert client.get("/").status_code == 200
+    response = client.get(path)
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert client.get(path, headers={"Authorization": "Basic " + secret}).status_code == 401
+    assert client.get(path, headers={"Authorization": "Bearer " + secret}).status_code == 200
+    assert client.get(path, params={"token": secret, "q": "durable"}).status_code == 200
+
+
+def test_dashboard_cli(monkeypatch, tmp_path):
+    calls = []
+
+    def serve(web_app, **options):
+        assert TestClient(web_app).get("/api/overview").json()["sources_count"] == 0
+        calls.append(options)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCLAW_DASHBOARD_TOKEN", "")
+    monkeypatch.setattr(uvicorn, "run", serve)
+    runner = CliRunner()
+    result = runner.invoke(app, ["dashboard"])
+    assert result.exit_code == 0, result.output
+    assert calls == [{"host": "127.0.0.1", "port": 8000, "access_log": False}]
+    assert "Warning" not in result.output
+    result = runner.invoke(app, ["dashboard", "--host", "0.0.0.0", "--port", "8080"])
+    assert result.exit_code == 0
+    assert "Warning" in result.output
+    assert calls[-1]["host"] == "0.0.0.0" and calls[-1]["port"] == 8080
+    assert runner.invoke(app, ["dashboard", "--port", "65536"]).exit_code == 2
+    assert runner.invoke(app, ["dashboard", "--host", ""]).exit_code == 2
+
+
+def test_dashboard_cli_missing_dependency(monkeypatch):
+    import_module = builtins.__import__
+
+    def missing_uvicorn(name, *args, **kwargs):
+        if name == "uvicorn":
+            raise ModuleNotFoundError("No module named uvicorn", name="uvicorn")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_uvicorn)
+    result = CliRunner().invoke(app, ["dashboard"])
+    assert result.exit_code == 1
+    assert "uv sync --extra web" in result.output

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Xclaw Dashboard</title>
+<style>
+:root{color-scheme:light dark;font:16px system-ui;background:#10181c;color:#e4eef0}
+*{box-sizing:border-box}body{margin:0}header,main{max-width:76rem;margin:auto;padding:1.5rem}
+header{border-bottom:1px solid #39535b;display:flex;align-items:center;flex-wrap:wrap;gap:1rem}
+h1{font-size:1.45rem;margin:0 auto 0 0}h2{margin-top:0}h3{margin-bottom:.5rem}
+form,nav{display:flex;align-items:end;flex-wrap:wrap;gap:.65rem}
+label{display:grid;gap:.25rem;color:#b9cbd0;font-size:.85rem}
+input,select,button{font:inherit;padding:.45rem .7rem;border-radius:.35rem;border:1px solid #557078;
+background:#18272c;color:#e4eef0}button{cursor:pointer}button:hover,button[aria-current=true]{
+border-color:#85dec6;color:#85dec6}button:disabled{opacity:.5;cursor:default}
+nav{margin-bottom:1.4rem}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));
+gap:.65rem}.card,pre,.table{background:#18272c;border:1px solid #39535b;border-radius:.45rem}
+.card{padding:.75rem}.card strong{display:block;color:#85dec6;font-size:1.3rem}
+.table{overflow:auto;margin-top:.8rem}table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:.55rem .75rem;border-bottom:1px solid #39535b;vertical-align:top}
+th{color:#b9cbd0}pre{padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere}
+#status{color:#ffd296}form{margin-bottom:.7rem}header form{margin:0}
+</style>
+<header>
+  <h1>Xclaw Dashboard</h1>
+  <form id="auth"><label>Dashboard token<input id="token" type="password" autocomplete="off"></label>
+    <button>Connect</button></form>
+</header>
+<main>
+  <nav aria-label="Dashboard">
+    <button data-view="overview">Overview</button><button data-view="runs">Pipeline runs</button>
+    <button data-view="traces">Traces</button><button data-view="documents">Knowledge base</button>
+  </nav>
+  <p id="status" role="status" hidden></p><section id="view"></section>
+</main>
+<script>
+const view = document.querySelector('#view'), status = document.querySelector('#status');
+const tokenBox = document.querySelector('#token');
+const locationURL = new URL(location.href);
+let token = locationURL.searchParams.get('token') || '', current = 'overview', requestId = 0;
+if (locationURL.searchParams.has('token')) {
+  locationURL.searchParams.delete('token');
+  history.replaceState(null, '', locationURL);
+}
+tokenBox.value = token;
+
+function add(parent, type, content) {
+  const node = document.createElement(type);
+  if (content !== undefined) node.textContent = content;
+  parent.append(node);
+  return node;
+}
+const encoded = encodeURIComponent;
+function table(parent, rows, columns, open) {
+  if (!rows.length) { add(parent, 'p', 'No records found.'); return; }
+  const wrapper = add(parent, 'div'); wrapper.className = 'table';
+  const grid = add(wrapper, 'table'), head = add(add(grid, 'thead'), 'tr');
+  const body = add(grid, 'tbody');
+  columns.forEach(([, title]) => { add(head, 'th', title).scope = 'col'; });
+  rows.forEach(row => {
+    const tr = add(body, 'tr');
+    columns.forEach(([key], i) => {
+      const value = row[key] ?? '—', cell = add(tr, 'td');
+      if (open && i === 0) {
+        add(cell, 'button', value).onclick = () => open(row);
+      } else {
+        cell.textContent = typeof value === 'object' ? JSON.stringify(value) : value;
+      }
+    });
+  });
+}
+async function load(path, render) {
+  const id = ++requestId;
+  status.hidden = false; status.textContent = 'Loading…';
+  try {
+    const headers = token ? {Authorization: 'Bearer ' + token} : {};
+    const response = await fetch('/api/' + path, {headers});
+    if (!response.ok) throw new Error(response.status === 401 ?
+      'Enter the dashboard token to connect.' : 'Request failed (' + response.status + ').');
+    const data = await response.json();
+    if (id === requestId) { status.hidden = true; render(data); }
+  } catch (error) { if (id === requestId) status.textContent = error.message; }
+}
+function filters(fields, action, submit) {
+  const form = add(view, 'form');
+  for (const {name, label, choices, type, value} of fields) {
+    const field = add(form, 'label', label);
+    const input = add(field, choices ? 'select' : 'input'); input.name = name;
+    if (choices) choices.forEach(([key, title]) => { add(input, 'option', title).value = key; });
+    if (type) input.type = type;
+    if (value) input.value = value;
+  }
+  add(form, 'button', action);
+  form.onsubmit = event => {
+    event.preventDefault();
+    submit(new URLSearchParams([...new FormData(form)].filter(([, value]) => value.trim())));
+  };
+}
+const spanColumns = [['created_at','Time'],['run_id','Run'],['span_name','Span'],['model','Model'],
+  ['status','Status'],['latency_ms','ms'],['prompt_tokens','Input'],['completion_tokens','Output'],
+  ['cost_usd','USD'],['metadata','Metadata']];
+const docColumns = [['title','Title'],['doc_tier','Tier'],['published_at','Published'],
+  ['summary','Summary']];
+function details(path, render) { load(path, data => { view.replaceChildren(); render(data); }); }
+function openDocument(row) {
+  details('documents/' + encoded(row.doc_id) + '?include_inbox=' + (row.doc_tier === 'inbox'), doc => {
+    add(view,'button','Back to knowledge base').onclick = () => selectView('documents');
+    add(view,'h2',doc.title);
+    add(view,'p',[doc.doc_tier,doc.doc_id,doc.published_at,doc.source_url].filter(Boolean).join(' · '));
+    add(view,'pre',doc.body_markdown);
+  });
+}
+const pages = {
+  overview() {
+    load('overview', data => {
+      add(view,'h2','Workspace overview');
+      const groups = [
+        ['Storage', {Sources:data.sources_count, Clusters:data.clusters_count, Chunks:data.chunks_count,
+          'Vector coverage': data.embedded_chunks + ' / ' + data.searchable_chunks +
+          ' (' + (100 * data.vector_coverage).toFixed(1) + '%)'}],
+        ['Raw items by state',data.raw_items], ['Documents by tier',data.documents],
+        ['Trace usage', {Traces:data.traces_count, Tokens:data.tokens,
+          'Known cost (USD)':data.cost_usd.toFixed(4), 'Unpriced calls':data.unpriced_calls}],
+        ['Feedback',data.feedback]
+      ];
+      for (const [title, items] of groups) {
+        add(view,'h3',title);
+        const cards = add(view,'div'); cards.className = 'cards';
+        for (const [label,value] of Object.entries(items)) {
+          const card = add(cards,'div',label); card.className = 'card'; add(card,'strong',value);
+        }
+      }
+      add(view,'h3','Sources');
+      table(view,data.by_source,[['name','Source'],['type','Type'],['enabled','Enabled'],
+        ['item_count','Items'],['last_fetched_at','Last fetched']]);
+    });
+  },
+  runs() {
+    add(view,'h2','Pipeline runs');
+    load('runs', rows => table(view,rows,[['run_id','Run'],['pipeline_type','Pipeline'],
+      ['status','Status'],['started_at','Started'],['finished_at','Finished'],['stats','Stats']],
+      row => details('runs/' + encoded(row.run_id), data => {
+        add(view,'button','Back to runs').onclick = () => selectView('runs');
+        add(view,'h2',data.run.run_id);
+        add(view,'pre',JSON.stringify(data.run,null,2));
+        add(view,'h3','Checkpoints');
+        table(view,data.checkpoints,[['step_name','Step'],['created_at','Time'],['state','State']]);
+        add(view,'h3','Trace timeline'); table(view,data.traces,spanColumns);
+      })));
+  },
+  traces() {
+    add(view,'h2','Traces');
+    let results;
+    const refresh = params => load('traces?' + params, rows => {
+      results.replaceChildren(); table(results,rows,spanColumns);
+    });
+    filters(['run_id','span_name','model','status','limit'].map(name => ({
+      name, label:name.replaceAll('_',' '), type:name === 'limit' ? 'number' : 'text',
+      value:name === 'limit' ? '100' : ''
+    })),'Filter',refresh);
+    results = add(view,'div'); refresh('');
+  },
+  documents() {
+    add(view,'h2','Knowledge base');
+    let results;
+    const refresh = (params, offset = 0) => {
+      params = new URLSearchParams(params);
+      params.set('limit', 100); params.set('offset', offset);
+      load('documents?' + params, rows => {
+        results.replaceChildren(); table(results,rows,docColumns,openDocument);
+        const controls = add(results,'p');
+        const previous = add(controls,'button','Previous'); previous.disabled = offset === 0;
+        previous.onclick = () => refresh(params, offset - 100);
+        const next = add(controls,'button','Next'); next.disabled = rows.length < 100;
+        next.onclick = () => refresh(params, offset + 100);
+      });
+    };
+    filters([{name:'doc_tier',label:'Tier',choices:[['','All'],['note','Note'],['digest','Digest'],
+      ['inbox','Inbox']]},{name:'include_inbox',label:'Include inbox',type:'checkbox',value:'true'}],
+      'Browse', params => refresh(params));
+    filters([{name:'q',label:'Search'},{name:'mode',label:'Mode',choices:[['hybrid','Hybrid'],
+      ['bm25','BM25']]}], 'Search', params => load('search?' + params, rows => {
+      results.replaceChildren();
+      table(results,rows,[['title','Title'],['score','Score'],['content','Excerpt']],openDocument);
+    }));
+    results = add(view,'div'); refresh('');
+  }
+};
+function selectView(name) {
+  ++requestId; current = name; view.replaceChildren();
+  document.querySelectorAll('nav button').forEach(button =>
+    button.setAttribute('aria-current', String(button.dataset.view === name)));
+  pages[name]();
+}
+document.querySelectorAll('nav button').forEach(button =>
+  button.onclick = () => selectView(button.dataset.view));
+document.querySelector('#auth').onsubmit = event => {
+  event.preventDefault(); token = tokenBox.value; selectView(current);
+};
+selectView(current);
+</script>
+</html>

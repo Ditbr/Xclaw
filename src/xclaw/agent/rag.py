@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any
 from uuid import uuid4
 
@@ -161,6 +162,7 @@ class AgenticRAG:
         doc_tier: DocumentTier | None = None,
         provider: EmbeddingProvider | None = None,
         run_id: str | None = None,
+        now: datetime | None = None,
     ) -> GroundedAnswer:
         if max_hops < 1:
             raise ValueError("max_hops must be at least 1")
@@ -204,6 +206,7 @@ class AgenticRAG:
                     distinct_documents=True,
                     provider=provider,
                     run_id=run_id,
+                    now=now,
                 )
                 for hit in hits:
                     existing = evidence.get(hit.doc_id)

@@ -15,6 +15,7 @@ from xclaw.storage.db import Database
 
 RetrievalMode = Literal["hybrid", "bm25", "vector"]
 EMBEDDING_REQUIRED = "Configure XCLAW_EMBED_API_KEY in .env to use vector retrieval."
+_RELAXED_BM25_WEIGHT = 0.5
 
 
 @dataclass(frozen=True)
@@ -141,8 +142,22 @@ class HybridRetriever:
             "distinct_documents": distinct_documents,
         }
 
-        async def lexical() -> list[dict[str, Any]]:
-            return await asyncio.to_thread(self._db.search_fts, query, **filters)
+        key_fn = (
+            (lambda row: row["doc_id"])
+            if distinct_documents
+            else (lambda row: (row["doc_id"], row["chunk_index"]))
+        )
+
+        def lexical() -> tuple[list[dict[str, Any]], int]:
+            rows = self._db.search_fts(query, **filters)
+            strict_count = len(rows)
+            if strict_count >= limit:
+                return rows, strict_count
+            strict_keys = {key_fn(row) for row in rows}
+            relaxed_filters = {**filters, "limit": limit}
+            relaxed = self._db.search_fts(query, match_any=True, **relaxed_filters)
+            rows.extend(row for row in relaxed if key_fn(row) not in strict_keys)
+            return rows[:limit], strict_count
 
         async def dense() -> list[dict[str, Any]]:
             if provider is None or not await asyncio.to_thread(
@@ -159,27 +174,23 @@ class HybridRetriever:
             )
 
         if mode == "hybrid" and provider is not None:
-            tasks = (asyncio.create_task(lexical()), asyncio.create_task(dense()))
+            tasks = (asyncio.create_task(asyncio.to_thread(lexical)), asyncio.create_task(dense()))
             try:
-                bm25_rows, vec_rows = await asyncio.gather(*tasks)
+                (bm25_rows, strict_count), vec_rows = await asyncio.gather(*tasks)
             except BaseException:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
         elif mode != "vector":
-            bm25_rows, vec_rows = await lexical(), []
+            bm25_rows, strict_count = await asyncio.to_thread(lexical)
+            vec_rows = []
         else:
             bm25_rows, vec_rows = [], await dense()
+            strict_count = 0
 
         if not bm25_rows and not vec_rows:
             return []
-
-        key_fn = (
-            (lambda row: row["doc_id"])
-            if distinct_documents
-            else (lambda row: (row["doc_id"], row["chunk_index"]))
-        )
 
         merged: dict[Any, dict[str, Any]] = {}
         for rank_idx, row in enumerate(bm25_rows, start=1):
@@ -207,7 +218,9 @@ class HybridRetriever:
             vector_rank = entry["vector_rank"]
             rrf_score = 0.0
             if bm25_rank is not None:
-                rrf_score += 1.0 / (rrf_k + bm25_rank)
+                # Partial matches can support dense evidence, with less weight than strict BM25.
+                bm25_weight = _RELAXED_BM25_WEIGHT if vec_rows and bm25_rank > strict_count else 1.0
+                rrf_score += bm25_weight / (rrf_k + bm25_rank)
             if vector_rank is not None:
                 rrf_score += 1.0 / (rrf_k + vector_rank)
 
@@ -239,5 +252,12 @@ class HybridRetriever:
                 )
             )
 
-        hits.sort(key=lambda h: (-h.score, h.doc_id, h.chunk_index))
+        hits.sort(
+            key=lambda h: (
+                not vec_rows and h.bm25_rank is not None and h.bm25_rank > strict_count,
+                -h.score,
+                h.doc_id,
+                h.chunk_index,
+            )
+        )
         return hits[:limit]

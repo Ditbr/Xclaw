@@ -226,8 +226,8 @@ def _fts_text(value: str) -> str:
     return _HAN_CHAR.sub(r" \g<0> ", unicodedata.normalize("NFC", value))
 
 
-def sanitize_fts_query(raw_query: str) -> str:
-    """Interpret user input as literal phrases combined with implicit AND."""
+def sanitize_fts_query(raw_query: str, *, match_any: bool = False) -> str:
+    """Quote literal phrases and build a relaxed query only for multiple terms."""
     phrases = []
     for word in raw_query.replace("\0", " ").split():
         term = _fts_text(word)
@@ -235,6 +235,9 @@ def sanitize_fts_query(raw_query: str) -> str:
         categories = (unicodedata.category(char) for char in term)
         if any(category[0] in "LN" or category == "Co" for category in categories):
             phrases.append('"' + term.replace('"', '""') + '"')
+    if match_any:
+        phrases = list(dict.fromkeys(phrases))
+        return " OR ".join(phrases) if len(phrases) > 1 else ""
     return " ".join(phrases)
 
 
@@ -268,13 +271,16 @@ def raw_item_from_row(row: Mapping[str, Any]) -> RawItem:
 class Database:
     """SQLite database manager using WAL mode and explicit transactions."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_only = read_only
+        if not read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
     def connect(self, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=timeout)
+        path = self.db_path.resolve().as_uri() + "?mode=ro" if self._read_only else self.db_path
+        conn = sqlite3.connect(path, timeout=timeout, uri=self._read_only)
         try:
             conn.row_factory = sqlite3.Row
             conn.create_function("fts_text", 1, _fts_text, deterministic=True)
@@ -809,9 +815,10 @@ class Database:
         include_inbox: bool = False,
         doc_tier: DocumentTier | None = None,
         distinct_documents: bool = False,
+        match_any: bool = False,
     ) -> list[dict[str, Any]]:
-        """Run BM25 full-text search over notes and digests by default."""
-        match = sanitize_fts_query(query)
+        """Run BM25 with literal AND by default, or literal OR for fallback."""
+        match = sanitize_fts_query(query, match_any=match_any)
         if not match:
             return []
         query_sql = """

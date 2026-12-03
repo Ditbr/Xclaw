@@ -24,6 +24,10 @@ feishu = [
 vec = [
     "sqlite-vec>=0.1.6",
 ]
+web = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+]
 
 [project.scripts]
 xclaw = "xclaw.cli:app"
@@ -34,6 +38,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/xclaw"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"evals/datasets" = "xclaw/evals/datasets"
 
 [dependency-groups]
 dev = [

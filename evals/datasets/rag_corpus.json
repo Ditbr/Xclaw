@@ -1,0 +1,202 @@
+[
+  {
+    "doc_id": "note-context-budget",
+    "title": "Context packing with fixed budgets",
+    "source_type": "rss",
+    "summary": "The original context packer reserved 1,024 output tokens before admitting conversation turns. A fixed system budget protected policies and tool descriptions from eviction.",
+    "source_url": "https://handbook.example.org/context-budget",
+    "published_at": "2025-01-10T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe original context packer reserved 1,024 output tokens before admitting conversation turns. A fixed system budget protected policies and tool descriptions from eviction.\n\nEach turn was admitted atomically so the model never saw half a user message. Long tool responses still crowded out old turns because every response consumed its full serialized size.\n\n## Related notes\n\nReplay with oversized traces showed that admission worked for dialogue, while attachment-heavy workloads needed the handle-based design in [[note-context-handles]]."
+  },
+  {
+    "doc_id": "note-context-handles",
+    "title": "Context packing with attachment handles",
+    "source_type": "rss",
+    "summary": "The revised packer uses stable attachment handles for tool outputs that exceed the message budget. An omission marker names the handle and keeps the first and last log lines.",
+    "source_url": "https://handbook.example.org/context-handles",
+    "published_at": "2025-05-06T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe revised packer uses stable attachment handles for tool outputs that exceed the message budget. An omission marker names the handle and keeps the first and last log lines.\n\nA per-section token ceiling protects recent user intent during a tool-heavy turn. Opening a handle loads a bounded slice and charges its tokens to the current context.\n\n## Related notes\n\nThis extends [[note-context-budget]]. Tool payload quotas in [[note-mcp-quotas]] also reduce oversized results before the packer sees them."
+  },
+  {
+    "doc_id": "note-memory-summary",
+    "title": "Session memory and rolling summaries",
+    "source_type": "rss",
+    "summary": "Early session memory folds old conversation into a rolling summary after every eight turns. The summarizer carries open tasks and explicit preferences forward.",
+    "source_url": "https://handbook.example.org/memory-summary",
+    "published_at": "2025-01-23T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nEarly session memory folds old conversation into a rolling summary after every eight turns. The summarizer carries open tasks and explicit preferences forward.\n\nThe complete transcript remains under the session ID until retention expires. The summary sometimes treats an inferred preference as explicit because it does not track provenance.\n\n## Related notes\n\nThe preference store in [[note-memory-ledger]] gives durable statements a separate lifecycle. Keep transient plans in the summary to avoid cross-session drift."
+  },
+  {
+    "doc_id": "note-memory-ledger",
+    "title": "Long-term memory provenance and expiry",
+    "source_type": "rss",
+    "summary": "Durable preferences use a provenance ledger keyed by user and namespace. Each fact records its source event and revision for conflict detection.",
+    "source_url": "https://handbook.example.org/memory-ledger",
+    "published_at": "2025-06-18T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nDurable preferences use a provenance ledger keyed by user and namespace. Each fact records its source event and revision for conflict detection.\n\nRevocation writes an expiry tombstone and invalidates derived summaries. A read filters expired rows before ranking, including cached facts with a stale revision.\n\n## Related notes\n\nThis replaces the durable-preference role of [[note-memory-summary]]. The deletion logic uses transactional state similar to [[note-checkpoint-commit]]."
+  },
+  {
+    "doc_id": "note-mcp-discovery",
+    "title": "MCP stdio discovery and tool schemas",
+    "source_type": "rss",
+    "summary": "The first MCP client discovers each server's tool schemas at session startup. The cache is session-scoped and preserves the announced tool namespace.",
+    "source_url": "https://handbook.example.org/mcp-discovery",
+    "published_at": "2025-02-04T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe first MCP client discovers each server's tool schemas at session startup. The cache is session-scoped and preserves the announced tool namespace.\n\nThe client exposes typed tool names and argument schemas to the agent. When stdout closes, outstanding tool calls fail and the next turn opens a new session.\n\n## Related notes\n\nThe design keeps MCP out of the retrieval-only path in [[note-rag-reflection]]. Later negotiation rules are described in [[note-mcp-quotas]]."
+  },
+  {
+    "doc_id": "note-mcp-quotas",
+    "title": "MCP capability negotiation and quotas",
+    "source_type": "rss",
+    "summary": "The later MCP client negotiates a capability intersection when reconnecting, then invalidates cached schemas if the negotiated tool set changed.",
+    "source_url": "https://handbook.example.org/mcp-quotas",
+    "published_at": "2025-07-11T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe later MCP client negotiates a capability intersection when reconnecting, then invalidates cached schemas if the negotiated tool set changed.\n\nA 16 KiB result quota caps structured tool replies and attaches an explicit truncation marker. Clients can fetch additional details through attachment handles when a server supports them.\n\n## Related notes\n\nThis adds runtime controls to [[note-mcp-discovery]] and feeds the omissions used by [[note-context-handles]]."
+  },
+  {
+    "doc_id": "note-checkpoint-intent",
+    "title": "Durable checkpointing with tool intents",
+    "source_type": "rss",
+    "summary": "The first durable agent journal writes an intent row before sending a tool request. An idempotency key identifies the logical request across process restarts.",
+    "source_url": "https://handbook.example.org/checkpoint-intent",
+    "published_at": "2025-02-16T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe first durable agent journal writes an intent row before sending a tool request. An idempotency key identifies the logical request across process restarts.\n\nThe crash window after sending but before recording success requires replay protection from the provider. A provider with no deduplication support needs manual reconciliation.\n\n## Related notes\n\nPipeline step atomicity is a separate problem solved in [[note-checkpoint-commit]]. Feishu delivery has a similar replay risk in [[note-feishu-events]]."
+  },
+  {
+    "doc_id": "note-checkpoint-commit",
+    "title": "Atomic step checkpoints and recovery",
+    "source_type": "rss",
+    "summary": "A step checkpoint is committed in the same SQLite transaction as its durable writes. The resume cursor points to the first incomplete step after the last committed checkpoint.",
+    "source_url": "https://handbook.example.org/checkpoint-commit",
+    "published_at": "2025-06-04T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nA step checkpoint is committed in the same SQLite transaction as its durable writes. The resume cursor points to the first incomplete step after the last committed checkpoint.\n\nNote generation stores its document before the vault file is atomically replaced. A retry loads the stored note and repeats the filesystem write without another model call.\n\n## Related notes\n\nThis extends [[note-checkpoint-intent]] for pipeline state. It also preserves trace identity across retries for [[note-eval-replay]]."
+  },
+  {
+    "doc_id": "note-bm25-index",
+    "title": "FTS5 BM25 for curated notes",
+    "source_type": "rss",
+    "summary": "FTS5 ranks lexical matches with BM25 and phrase quoting protects reserved query characters. The index stores the title, tags, and chunk text.",
+    "source_url": "https://handbook.example.org/bm25-index",
+    "published_at": "2025-02-25T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nFTS5 ranks lexical matches with BM25 and phrase quoting protects reserved query characters. The index stores the title, tags, and chunk text.\n\nNote and digest chunks are searchable by default. Inbox results require an explicit opt-in, keeping raw imports from crowding the curated index.\n\n## Related notes\n\nThe lexical channel becomes one candidate list in [[note-hybrid-rrf]]. Index lifecycle and embeddings are described in [[note-vector-cache]]."
+  },
+  {
+    "doc_id": "note-hybrid-rrf",
+    "title": "Hybrid retrieval and reciprocal rank fusion",
+    "source_type": "rss",
+    "summary": "Reciprocal rank fusion sums 1/(60 + rank) across BM25 and vector results. A chunk present in both lists gets both contributions without normalizing raw scores.",
+    "source_url": "https://handbook.example.org/hybrid-rrf",
+    "published_at": "2025-04-02T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nReciprocal rank fusion sums 1/(60 + rank) across BM25 and vector results. A chunk present in both lists gets both contributions without normalizing raw scores.\n\nDeduplicating by document before fusion avoids a popular note filling the evidence budget. Retrieval still keeps the best chunk as the supporting excerpt.\n\n## Related notes\n\nThis combines [[note-bm25-index]] with [[note-vector-cache]]. Time-aware ranking later adds the multiplier in [[note-hybrid-decay]]."
+  },
+  {
+    "doc_id": "note-hybrid-decay",
+    "title": "Hybrid retrieval with time decay",
+    "source_type": "rss",
+    "summary": "The time-aware ranker multiplies the fused score by a bounded recency factor. It defaults to a 30-day half-life and uses published time before created time.",
+    "source_url": "https://handbook.example.org/hybrid-decay",
+    "published_at": "2025-07-19T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe time-aware ranker multiplies the fused score by a bounded recency factor. It defaults to a 30-day half-life and uses published time before created time.\n\nAn as-of clock freezes recency during benchmarks. Relevance to historical questions may require separate time-specific searches so older evidence still reaches synthesis.\n\n## Related notes\n\nThis builds on [[note-hybrid-rrf]]. The temporal question slices in [[note-eval-evidence]] catch regressions that a recent-only benchmark would miss."
+  },
+  {
+    "doc_id": "note-vector-cache",
+    "title": "Vector storage and embedding migrations",
+    "source_type": "rss",
+    "summary": "The dense channel uses cosine distance over float32 chunk vectors. The cache is keyed by chunk and embedding model and checks vector dimension.",
+    "source_url": "https://handbook.example.org/vector-cache",
+    "published_at": "2025-03-07T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe dense channel uses cosine distance over float32 chunk vectors. The cache is keyed by chunk and embedding model and checks vector dimension.\n\nThe backfill scans by ascending chunk ID in batches and skips already-embedded chunks. After a model migration, the previous model's vectors remain available for rollback.\n\n## Related notes\n\nThe cache supplies [[note-hybrid-rrf]]. Search coverage is computed against the selected model in [[note-observe]]."
+  },
+  {
+    "doc_id": "note-rag-reflection",
+    "title": "Agentic RAG decomposition and reflection",
+    "source_type": "rss",
+    "summary": "Agentic RAG plans up to three keyword queries and runs a reflection step after the first hop. Reflection asks for targeted follow-up searches when evidence is insufficient.",
+    "source_url": "https://handbook.example.org/rag-reflection",
+    "published_at": "2025-05-28T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nAgentic RAG plans up to three keyword queries and runs a reflection step after the first hop. Reflection asks for targeted follow-up searches when evidence is insufficient.\n\nThe second hop can also read a retrieved note in full to expand a truncated passage. A bounded evidence set is then passed to answer synthesis.\n\n## Related notes\n\nThe second hop complements time-aware ranking in [[note-hybrid-decay]]. The final answer uses the document ID checks in [[note-rag-citations]]."
+  },
+  {
+    "doc_id": "note-rag-citations",
+    "title": "RAG citation verification and repair",
+    "source_type": "rss",
+    "summary": "Citation verification checks exact bracketed document IDs against the retrieved allowlist. A single repair attempt is allowed when IDs are invalid or a draft has no citations.",
+    "source_url": "https://handbook.example.org/rag-citations",
+    "published_at": "2025-07-25T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nCitation verification checks exact bracketed document IDs against the retrieved allowlist. A single repair attempt is allowed when IDs are invalid or a draft has no citations.\n\nAn empty repair keeps the draft and its audit. A valid document ID confirms access to that evidence, while claim-level support still requires inspecting the referenced content.\n\n## Related notes\n\nThis grounds the multi-hop answers from [[note-rag-reflection]]. The evaluation protocol in [[note-eval-evidence]] measures separate evidence coverage."
+  },
+  {
+    "doc_id": "note-feishu-events",
+    "title": "Feishu event intake and retry deduplication",
+    "source_type": "rss",
+    "summary": "The Feishu bot reads message and card events over a websocket long connection. The handler acknowledges quickly after queuing work so model latency does not block intake.",
+    "source_url": "https://handbook.example.org/feishu-events",
+    "published_at": "2025-03-28T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe Feishu bot reads message and card events over a websocket long connection. The handler acknowledges quickly after queuing work so model latency does not block intake.\n\nDuplicate event delivery uses a durable event key for feedback writes. A unique constraint on channel and event key prevents a retry from adding a second vote.\n\n## Related notes\n\nThe durable key plays a role similar to the intent ID in [[note-checkpoint-intent]]. The later feedback path in [[note-feishu-feedback]] applies these votes during search."
+  },
+  {
+    "doc_id": "note-feishu-feedback",
+    "title": "Feishu feedback and bounded rank adjustments",
+    "source_type": "rss",
+    "summary": "Feishu card actions record likes, dislikes, and bookmarks as feedback events. Net likes affect retrieval through a bounded tanh multiplier rather than a raw vote sum.",
+    "source_url": "https://handbook.example.org/feishu-feedback",
+    "published_at": "2025-08-05T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nFeishu card actions record likes, dislikes, and bookmarks as feedback events. Net likes affect retrieval through a bounded tanh multiplier rather than a raw vote sum.\n\nBookmarks are counted for observability while scoring uses likes minus dislikes. The same note cannot receive duplicate votes from a redelivered action event.\n\n## Related notes\n\nThis consumes the durable feedback path from [[note-feishu-events]]. See [[note-hybrid-decay]] for the independent time multiplier."
+  },
+  {
+    "doc_id": "note-eval-replay",
+    "title": "Evaluation with frozen replay fixtures",
+    "source_type": "rss",
+    "summary": "Replay evaluation freezes input records and fixture timestamps to reproduce ranking changes. The harness records a gold event cluster for duplicate intake scoring.",
+    "source_url": "https://handbook.example.org/eval-replay",
+    "published_at": "2025-03-13T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nReplay evaluation freezes input records and fixture timestamps to reproduce ranking changes. The harness records a gold event cluster for duplicate intake scoring.\n\nProvider token usage is read from traces. Offline stubs have zero cost and report token estimates, so offline reports cannot predict provider billing.\n\n## Related notes\n\nThe evidence protocol in [[note-eval-evidence]] extends fixtures to RAG. Checkpoint state in [[note-checkpoint-commit]] lets interrupted pipeline replays resume at stage boundaries."
+  },
+  {
+    "doc_id": "note-eval-evidence",
+    "title": "RAG evaluation of full evidence and key facts",
+    "source_type": "rss",
+    "summary": "Full-evidence recall requires every gold note on a synthesis or temporal question. Recall@5 instead measures the fraction of gold notes in the first five ranks.",
+    "source_url": "https://handbook.example.org/eval-evidence",
+    "published_at": "2025-08-15T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nFull-evidence recall requires every gold note on a synthesis or temporal question. Recall@5 instead measures the fraction of gold notes in the first five ranks.\n\nKey-fact coverage matches expected phrases in normalized answer text. Citation validity and fact coverage are measured separately because IDs alone do not validate the claims.\n\n## Related notes\n\nThis extends [[note-eval-replay]] with question slices and uses the citation audit in [[note-rag-citations]]. Leave time decay enabled for temporal comparisons."
+  },
+  {
+    "doc_id": "note-observe",
+    "title": "Pipeline traces and read-only observability",
+    "source_type": "rss",
+    "summary": "The dashboard joins run records, checkpoints, and traces by run ID. Traces retain usage, latency, and model metadata in database order.",
+    "source_url": "https://handbook.example.org/observe",
+    "published_at": "2025-08-22T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nThe dashboard joins run records, checkpoints, and traces by run ID. Traces retain usage, latency, and model metadata in database order.\n\nAn unpriced-call count distinguishes missing prices from zero cost. Vector coverage counts searchable chunks with an embedding for the configured model.\n\n## Related notes\n\nThe denominator excludes inbox chunks by default, matching [[note-bm25-index]]. The coverage metric makes model changes in [[note-vector-cache]] visible."
+  },
+  {
+    "doc_id": "note-routing",
+    "title": "Model routing and token ledgers",
+    "source_type": "rss",
+    "summary": "Fast-tier calls handle triage and planning; strong-tier calls synthesize notes and answers. The router records prompt and completion tokens separately.",
+    "source_url": "https://handbook.example.org/routing",
+    "published_at": "2025-04-18T12:00:00Z",
+    "tags": [],
+    "body_markdown": "## Mechanism\n\nFast-tier calls handle triage and planning; strong-tier calls synthesize notes and answers. The router records prompt and completion tokens separately.\n\nPer-million rates produce cost estimates when both rate and usage are known. Otherwise the trace records missing pricing separately from zero billable cost.\n\n## Related notes\n\nThe dashboard in [[note-observe]] sums known costs and counts missing prices. Evaluation replays in [[note-eval-replay]] use the same usage schema."
+  }
+]

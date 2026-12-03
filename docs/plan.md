@@ -202,16 +202,37 @@ flowchart TD
 
 ---
 
-### Stage 5（第 5 周）：可观测性 Trace 看板 + 双轨 Eval 自动化评测 ⬜ 待开始
-- [ ] **轻量可观测 Web 看板**（`src/xclaw/observability/`）：
-  - 基于 FastAPI + 单页 HTML/HTMX 提供只读看板：查看漏斗过滤比例、Trace 调用树、每阶段耗时、模型 Token/费用统计、知识库文档浏览
-- [ ] **Track A：情报漏斗评测集**（`evals/run_triage_eval.py`）：
-  - 构造 120~150 条标注数据（高价值 / 重复报道 / 水文噪音）
-  - 量化对比：无漏斗直出 L2 vs `L0+L1+L2` 三级漏斗的 **重复归并准确率、高价值召回率（Recall）、精确率（Precision）、Token 总成本降幅（%）**
-- [ ] **Track B：知识库 Agentic RAG 评测集**（`evals/run_rag_eval.py`）：
-  - 构造 40~50 道单跳事实题、多跳综合题、时序演进对比题
-  - 消融对比 `Naive Vector RAG` vs `Hybrid (BM25+Vec+RRF)` vs `Agentic Multi-hop RAG` 的 **Recall@5、MRR、Citation Precision、Faithfulness**
-- **阶段验收标准（DoD）**：一键运行两条评测脚本，自动输出 Markdown 对比报告并沉淀到 `docs/benchmark.md`，为简历和面试提供一手真实数据。
+### Stage 5（第 5 周）：可观测性 Trace 看板 + 双轨 Eval 自动化评测 ✅ 已完成
+
+#### 5.1 轻量只读可观测 Web 看板（`src/xclaw/observability/`）
+- [x] 新增可选依赖 `--extra web`（`fastapi` + `uvicorn`），提供默认绑定 `127.0.0.1` 的只读看板（可选 `XCLAW_DASHBOARD_TOKEN` Bearer 鉴权，方便云服务器反代保护）
+- [x] 提供 JSON API 与单页 HTML/CSS/Vanilla-JS 看板（零 Node 构建依赖）：
+  - 总览指标：信源状态、漏斗各状态转化（`new`/`deduped`/`filtered`/`synthesized`/`failed`）、文档分层计数与向量覆盖率、LLM 总 Token/成本与未计价调用数、👍/👎 反馈统计
+  - 流水线运行与 Checkpoint 详情：按 `run_id` 查看 5 步 Checkpoint 状态与关联 `traces` 耗时时间线
+  - Trace 审计表：支持按 `run_id` / `span_name` / `model` / `status` 过滤查看每笔调用延迟、Token 与费用
+  - 知识库浏览与在线混合检索：浏览 `note`/`digest` 详情并调用 `HybridRetriever` 实时检索
+- [x] CLI 命令：`xclaw dashboard [--host 127.0.0.1] [--port 8000]`
+
+#### 5.2 Track A：情报漏斗评测集与自动化脚本（`evals/run_triage_eval.py`）
+- [x] 构造 120 条高质量标注评测集 `evals/datasets/triage_eval.jsonl`（覆盖高价值 AI Agent/RAG/MCP/Memory 技术内容、多源改写重复事件簇、边界技术帖与水文/营销噪音）
+- [x] 实现双模式评测（`--mode offline` 确定性离线回归 + `--mode live` 真实模型实测），对比 **Baseline（全量直出 L2）** vs **Xclaw 三级漏斗（L0 + L1 + L2）**：
+  - 重复簇归并 Pairwise Precision / Recall / F1
+  - 高价值内容 Recall / Precision / F1 与噪音拦截率
+  - Token 与费用降幅（%）及端到端耗时
+
+#### 5.3 Track B：知识库 Agentic RAG 评测集与消融脚本（`evals/run_rag_eval.py`）
+- [x] 构造 20 篇互联 AI Agent 技术笔记语料 `evals/datasets/rag_corpus.json`（含时间演进链）+ 45 道标注问答 `evals/datasets/rag_eval.jsonl`（单跳事实 15 题 / 多跳综合 15 题 / 时序演进对比 15 题）
+- [x] 实现四路消融对比（支持 `--mode offline` 与 `--mode live`）：`Naive Vector RAG` vs `BM25 Only` vs `Hybrid (RRF+TimeDecay)` vs `Agentic Multi-hop RAG`
+  - 检索指标：**Recall@5**、**MRR**、**Multi-hop Full-Evidence Recall**
+  - 生成与溯源指标：**Citation Precision**、**Zero-Hallucination Citation Rate**、**Key-Fact Coverage / Faithfulness**、平均 Hops 与平均 Token
+
+#### 5.4 统一 CLI、Benchmark 报告与文档沉淀
+- [x] 提供 `xclaw eval triage` / `xclaw eval rag` 命令与自动 Markdown 报告生成器，生成 `docs/benchmark.md`（明确区分离线确定性基线与真实模型实测结果）
+- [x] 补全 `tests/test_observability.py` 与 `tests/test_evals.py` 单元测试，同步更新 `docs/learn.md`（Stage 5 原理与面试 Q&A）与 `README.md`
+- **验证记录**：双轨离线实跑生成 [Benchmark](benchmark.md)。Track A 覆盖 120 条报道，Track B 覆盖 20 篇笔记与 45 道题。本次验证未调用 Live API。
+  复跑验证 FIX-022 后，Hybrid / Agentic 的 Overall Recall@5 分别为 98.9% / 99.3%，单跳均为 100.0%。
+  `pytest -v` 通过 137 项，`ruff check src tests evals` 与 `git diff --check` 均通过。
+- **阶段验收标准（DoD）**：一键运行 `xclaw dashboard` 与双轨评测脚本，产出完整 `docs/benchmark.md` 消融报告，且全量 `pytest` 与 `ruff check` 零警告通过。
 
 ---
 
@@ -223,8 +244,8 @@ flowchart TD
 
 ---
 
-## 5. 预期简历量化指标目标（Stage 5 跑出实测值后替换）
+## 5. Stage 5 离线实测与可靠性目标
 
-- **情报漏斗降本**：引入 L0 语义聚类去重 + L1 轻量模型路由后，过滤约 `70%~80%` 噪音与重复报道，日均 Token 成本较全量旗舰模型方案降低 `XX%`，高价值内容召回率保持 `>= 90%`。
-- **知识库检索质量**：相比纯向量 Naive RAG，`FTS5 + sqlite-vec` 混合检索 + Agentic 多跳改写使多跳问答 `Recall@5` 提升 `XX%`，引用溯源准确率达到 `XX%`。
+- **情报漏斗**：离线估算总 Token 减少 41.93%，高价值事件召回率 94.3%，噪音拦截率 96.7%。
+- **知识库检索**：多跳题完整证据召回率从纯向量的 93.3% 提升到 Agentic 的 100.0%。统一前五项预算时均为 93.3%。
 - **系统可靠性**：通过 SQLite Checkpoint + URL Hash 幂等约束，异常中断恢复成功率 `100%`，重复入库/重复推送率为 `0`。

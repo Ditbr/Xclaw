@@ -164,7 +164,9 @@ async def test_recency_feedback_bounds_and_l1_examples(db):
     fresh, old = await retriever.search("cursor", now=NOW)
     assert (fresh.doc_id, fresh.time_decay) == ("doc-b-new", 1.0)
     assert (old.doc_id, old.time_decay) == ("doc-a-old", 0.5)
-    assert old.score == pytest.approx((1 - 0.5 * settings.retrieval_time_decay_weight) / 61)
+    assert old.score == pytest.approx(
+        (1 - 0.5 * settings.retrieval_time_decay_weight) / (settings.rrf_k + old.bm25_rank)
+    )
 
     for _ in range(20):
         db.record_feedback(doc_id=old.doc_id, action="like", channel="cli", note="useful")
@@ -180,6 +182,54 @@ async def test_recency_feedback_bounds_and_l1_examples(db):
         [{"action": "dislike", "title": "b-new", "note": "noise"}] * 5
         + [{"action": "like", "title": "a-old", "note": "useful"}] * 5
     )
+
+
+async def test_recency_preserves_old_exact_match_and_breaks_equal_similarity_tie(db):
+    exact = add_document(db, "exact", ["checkpoint"], published_at=NOW - timedelta(days=90))
+    older_tie = add_document(db, "a-older-tie", ["replay"], published_at=NOW - timedelta(days=30))
+    fresher_tie = add_document(db, "b-fresher-tie", ["resume"])
+    vectors = {exact.doc_id: [1.0, 0.0], older_tie.doc_id: [1.0, 0.2]}
+    vectors[fresher_tie.doc_id] = vectors[older_tie.doc_id]
+    for i in range(5):
+        weaker = add_document(db, f"related-{i}", ["storage"])
+        vectors[weaker.doc_id] = [1.0, 0.3 + 0.1 * i]
+    db.save_chunk_embeddings(
+        "test",
+        {row["chunk_id"]: vectors[row["doc_id"]] for row in db.list_unembedded_chunks("test")},
+    )
+
+    retriever = HybridRetriever(db, Settings(_env_file=None, embed_model="test"))
+    hits = await retriever.search("cursor", provider=QueryProvider(), now=NOW)
+
+    assert all(hit.bm25_rank is None for hit in hits)
+    by_doc = {hit.doc_id: hit for hit in hits}
+    assert exact.doc_id in by_doc
+    assert by_doc[exact.doc_id].vector_rank == 1
+    assert by_doc[exact.doc_id].time_decay == pytest.approx(0.125)
+    fresh, old = by_doc[fresher_tie.doc_id], by_doc[older_tie.doc_id]
+    assert fresh.vector_similarity == pytest.approx(old.vector_similarity)
+    assert old.vector_rank < fresh.vector_rank
+    assert hits.index(fresh) < hits.index(old)
+
+
+async def test_bm25_relaxes_literal_terms_and_keeps_strict_matches_first(db):
+    strict = add_document(
+        db, "strict", ["cursor checkpoint"], published_at=NOW - timedelta(days=90)
+    )
+    partial = add_document(db, "partial", ["cursor cursor", "cursor"])
+    add_document(db, "inbox", ["cursor checkpoint"], tier=DocumentTier.INBOX)
+    add_document(db, "unrelated", ["semantic replay"])
+    retriever = HybridRetriever(db, Settings(_env_file=None))
+
+    assert [row["doc_id"] for row in db.search_fts("cursor checkpoint")] == [strict.doc_id]
+    hits = await retriever.search("cursor checkpoint", mode="bm25", limit=2, now=NOW)
+    assert [(hit.doc_id, hit.bm25_rank) for hit in hits] == [
+        (strict.doc_id, 1),
+        (partial.doc_id, 2),
+    ]
+    hits = await retriever.search('cursor "absent-term" !!!', now=NOW)
+    assert db.search_fts('cursor "absent-term" !!!') == []
+    assert {hit.doc_id for hit in hits} == {strict.doc_id, partial.doc_id}
 
 
 async def test_backfill_batches_traces_and_skips_existing_chunks(db):

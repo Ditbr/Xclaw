@@ -11,7 +11,7 @@ Xclaw is built from first principles (no black-box agent frameworks) to combine:
 ## Quick Start
 
 ```bash
-uv sync --group dev --extra llm --extra vec --extra feishu
+uv sync --group dev --extra llm --extra vec --extra feishu --extra web
 cp -n .env.example .env
 
 # Initialize SQLite database & Markdown vault
@@ -158,6 +158,52 @@ The card buttons record feedback for retrieval and the next L1 scoring pass
 or queue a deep dive in the current chat. Press Ctrl+C to stop the server.
 The optional Heartbeat uses the same workspace lock as the standalone commands.
 
+## Open the observability dashboard
+
+Install the dashboard with `uv sync --extra web`. Add `--extra llm` to the
+same sync for configured query embeddings and evaluation.
+
+```bash
+uv run --no-sync xclaw dashboard
+uv run --no-sync xclaw dashboard --host 127.0.0.1 --port 8080
+```
+
+Open [the local dashboard](http://127.0.0.1:8000) to inspect source activity,
+funnel counts, pipeline checkpoints, traces, and Markdown notes. The page
+serves its styles and scripts locally. Hybrid search uses BM25 and adds vector
+retrieval when the configured embedding model has indexed vectors. Query
+embeddings use the configured provider, while the dashboard database
+connection remains read-only.
+
+Set `XCLAW_DASHBOARD_TOKEN` before exposing the server beyond localhost. Enter
+the token in the dashboard or send `Authorization: Bearer <token>` to JSON
+endpoints. The API also accepts `?token=...`. The CLI warns about an
+unauthenticated non-local bind.
+
+## Run evaluations
+
+Install the SDK with `uv sync --extra llm`, retaining other extras as needed.
+
+```bash
+uv run --no-sync xclaw eval triage --mode offline
+uv run --no-sync xclaw eval rag --mode offline --sample 9
+uv run --no-sync xclaw eval all --mode offline --output docs/benchmark.md
+```
+
+Offline runs use fixed fixtures, local providers, and temporary SQLite
+databases. Each command can write Markdown with `--output PATH`. The
+`evals/run_triage_eval.py` and `evals/run_rag_eval.py` scripts expose the same
+options when run in the Xclaw environment.
+
+Live triage needs `XCLAW_L1_API_KEY` and optionally `XCLAW_EMBED_API_KEY` for
+semantic deduplication. Live RAG needs `XCLAW_EMBED_API_KEY` and at least one
+of `XCLAW_L1_API_KEY` or `XCLAW_L2_API_KEY`. Live triage runs L0 and L1 and
+projects L2 usage. Live RAG makes provider calls for queries, indexing, and
+answers. Start with `--sample N` to bound the number of examples.
+
+The checked-in report contains the offline results, metric definitions, and
+failure examples. [Stage 5 benchmark](docs/benchmark.md)
+
 ## Project Docs
 
 * **Roadmap & Architecture**: [docs/plan.md](docs/plan.md)
@@ -168,6 +214,6 @@ The optional Heartbeat uses the same workspace lock as the standalone commands.
 
 ```bash
 uv run --no-sync pytest -v
-uv run --no-sync ruff check src tests
+uv run --no-sync ruff check src tests evals
 git diff --check
 ```

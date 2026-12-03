@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     sources_config: Path = Field(default=Path("./config/sources.yaml"))
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None
+    dashboard_token: str = ""
 
     # LLM routing (OpenAI-compatible)
     llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
@@ -58,7 +59,8 @@ class Settings(BaseSettings):
     # Hybrid retrieval (Stage 4)
     rrf_k: int = Field(default=60, ge=1)
     retrieval_time_decay_half_life_days: float = Field(default=30.0, gt=0, allow_inf_nan=False)
-    retrieval_time_decay_weight: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+    # A 5% maximum recency penalty fits below the 5/(60+6) rank-1 to rank-6 gap.
+    retrieval_time_decay_weight: float = Field(default=0.05, ge=0.0, le=1.0, allow_inf_nan=False)
     retrieval_feedback_weight: float = Field(default=0.15, ge=0.0, le=0.5, allow_inf_nan=False)
 
     # Collector settings

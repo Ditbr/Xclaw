@@ -19,6 +19,7 @@ from yaml import YAMLError
 
 from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_sources
+from xclaw.evals.cli import app as eval_app
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, index_document_chunks
@@ -32,7 +33,39 @@ app = typer.Typer(
     help="Xclaw: Proactive Intelligence & Local-First Agentic RAG Knowledge-Base Agent.",
     no_args_is_help=True,
 )
+app.add_typer(eval_app, name="eval")
 console = Console()
+
+
+@app.command()
+def dashboard(
+    host: Annotated[str, typer.Option(help="Bind address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
+) -> None:
+    """Serve the read-only workspace dashboard."""
+    if not host.strip():
+        raise typer.BadParameter("Enter a bind address.", param_hint="--host")
+    try:
+        import uvicorn
+
+        from xclaw.observability.app import create_dashboard_app
+    except ModuleNotFoundError as error:
+        if error.name not in {"fastapi", "uvicorn"}:
+            raise
+        console.print("[red]Install the dashboard dependencies with uv sync --extra web.[/red]")
+        raise typer.Exit(1) from error
+
+    with _pipeline_errors():
+        settings = Settings()
+        db = Database(settings.db_path)
+        if not db.db_path.exists():
+            db.init_schema()
+        if not settings.dashboard_token and host.lower() not in {"127.0.0.1", "localhost"}:
+            console.print(
+                "[yellow]Warning: dashboard is binding outside localhost without "
+                "XCLAW_DASHBOARD_TOKEN.[/yellow]"
+            )
+        uvicorn.run(create_dashboard_app(settings, db), host=host, port=port, access_log=False)
 
 
 def _load_runtime(

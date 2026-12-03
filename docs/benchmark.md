@@ -1,0 +1,118 @@
+# Xclaw Stage 5 benchmark
+
+**Offline deterministic benchmark.** Fictional fixtures and local providers. Metrics and token estimates are reproducible. Wall-clock timings vary by machine. API spend was $0. No live benchmark was run.
+
+## Track A — Triage funnel
+
+120 reports. L0 semantic clustering enabled. L0 merged 26, L1 filtered 59, and 0 reports failed scoring.
+
+| Metric | All to L2 | L0 + L1 + selected L2 |
+| --- | ---: | ---: |
+| Duplicate pairwise precision | 0.0% | 88.2% |
+| Duplicate pairwise recall | 0.0% | 100.0% |
+| Duplicate pairwise f1 | 0.0% | 93.8% |
+| High-value event precision | 36.8% | 94.3% |
+| High-value event recall | 100.0% | 94.3% |
+| High-value event f1 | 53.8% | 94.3% |
+| High-value item precision | 50.0% | 94.3% |
+| High-value item recall | 100.0% | 55.0% |
+| High-value item f1 | 66.7% | 69.5% |
+| Noise rejection | 0.0% | 96.7% |
+| Reports sent to L2 | 120 | 35 |
+| L0/L1 tokens | 0 | 36,736 |
+| Estimated L2 input tokens | 68,637 | 20,461 |
+| Estimated L2 output tokens | 60,000 | 17,500 |
+| Total tokens | 128,637 | 74,697 |
+| Known cost subtotal (USD) | 0.000000 | 0.000000 |
+| Unpriced calls (including projected L2) | 0 | 0 |
+| Token reduction | — | **41.9319%** |
+| Cost reduction | — | — |
+| Wall time through L2 selection (ms) | — | 261.8 |
+
+High-value event recall credits any selected report covering a relevant event. Item recall shows how many individual reports survived. Borderline items count as noise. Baseline assigns a singleton to every report. The funnel uses the fixture profile and one batch sized to the sample, so the production per-run L2 cap does not truncate the comparison.
+
+L2 projections count a 500-token prompt allowance plus the item metadata estimate and a 500-token output allowance per call. L2 calls, context/history lookup, and L2 wall time are outside this run. Live L0/L1 tokens use reported usage when available. Offline provider tokens use one token per four UTF-8 bytes, rounded up with message overhead. A cost subtotal can be incomplete when pricing or usage is missing.
+
+### Bad cases
+
+**Missed high-value events (2)**
+
+- triage-029 · VaultPrune preserves memory sources across summary rebuilds — Outside the profile topics
+- triage-044 · ScopeLock: Session-local preferences for agent memory — Merged into another representative
+
+**Non-relevant reports sent to L2 (2)**
+
+- triage-120 · MCP tool routing sample app adds a second weather endpoint — Core topic with a reported integration test
+- triage-072 · Vector retrieval optimization for game collision meshes — Core topic with a reported benchmark
+
+## Track B — Knowledge-base RAG
+
+45 questions, 20 indexed chunks, retrieval clock frozen at 2025-08-29.
+
+Single-hop strategies use the same keyword rewrite and return up to five distinct notes. Agentic RAG can fetch five notes per query and use up to ten for synthesis over two hops. Full-evidence recall uses the evidence passed to synthesis. Full evidence @5 controls for that larger budget. MRR uses the first gold rank in the available list.
+
+Citation precision is the mean share of distinct cited IDs present in the evidence. A citation-free answer scores zero on both citation metrics. The zero-hallucination citation metric requires at least one verified ID and no invalid IDs. Key-fact coverage uses normalized phrase matches and measures a different property from citation validity.
+
+Offline citation repair ran 10 times. The stub injects invalid IDs on a deterministic subset of initial agentic drafts. The answer scorer uses only the final draft.
+
+### Overall
+
+| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naive Vector RAG | 45 | 99.3% | 0.926 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 3.4 | 1,001 |
+| BM25 Only | 45 | 98.1% | 0.919 | 93.3% | 93.3% | 100.0% | 100.0% | 71.1% | 1.00 | 2.3 | 802 |
+| Hybrid (RRF + Time Decay) | 45 | 98.9% | 0.876 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.2 | 1,000 |
+| Agentic Multi-hop RAG | 45 | 99.3% | 0.876 | 100.0% | 96.7% | 100.0% | 100.0% | 71.1% | 1.67 | 8.5 | 2,934 |
+
+### Single hop
+
+| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naive Vector RAG | 15 | 100.0% | 0.811 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 3.4 | 955 |
+| BM25 Only | 15 | 100.0% | 0.833 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 2.0 | 635 |
+| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.2 | 960 |
+| Agentic Multi-hop RAG | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 5.5 | 2,260 |
+
+### Multi hop
+
+| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naive Vector RAG | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 3.2 | 1,023 |
+| BM25 Only | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 2.2 | 880 |
+| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.922 | 100.0% | 100.0% | 100.0% | 100.0% | 68.9% | 1.00 | 4.0 | 1,020 |
+| Agentic Multi-hop RAG | 15 | 97.8% | 0.922 | 100.0% | 93.3% | 100.0% | 100.0% | 68.9% | 2.00 | 10.6 | 2,986 |
+
+### Temporal evolution
+
+| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naive Vector RAG | 15 | 100.0% | 0.967 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 1.00 | 3.7 | 1,025 |
+| BM25 Only | 15 | 96.7% | 0.922 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 2.6 | 892 |
+| Hybrid (RRF + Time Decay) | 15 | 96.7% | 0.933 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 4.3 | 1,021 |
+| Agentic Multi-hop RAG | 15 | 100.0% | 0.933 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 2.00 | 9.3 | 3,556 |
+
+### Bad-case inspection
+
+**Naive Vector RAG** — 1 evidence misses, 22 incomplete fact sets, 0 citation failures.
+
+- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing evidence note-hybrid-decay, missing facts unique constraint, bounded recency factor.
+- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
+- rag-38 · How did initial Feishu intake handle retry duplicates; how did the later feedback ranker use accepted votes? — missing facts durable event key, bounded tanh multiplier.
+
+**BM25 Only** — 2 evidence misses, 22 incomplete fact sets, 0 citation failures.
+
+- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing evidence note-hybrid-decay, missing facts unique constraint, bounded recency factor.
+- rag-44 · What did the first temporal hybrid ranker freeze; what did later RAG evaluation check for historical comparisons? — missing evidence note-hybrid-decay, missing facts as-of clock.
+- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
+
+**Hybrid (RRF + Time Decay)** — 1 evidence misses, 22 incomplete fact sets, 0 citation failures.
+
+- rag-44 · What did the first temporal hybrid ranker freeze; what did later RAG evaluation check for historical comparisons? — missing evidence note-hybrid-decay, missing facts as-of clock.
+- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
+- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing facts unique constraint, bounded tanh multiplier.
+
+**Agentic Multi-hop RAG** — 0 evidence misses, 22 incomplete fact sets, 0 citation failures.
+
+- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
+- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing facts unique constraint, bounded tanh multiplier.
+- rag-38 · How did initial Feishu intake handle retry duplicates; how did the later feedback ranker use accepted votes? — missing facts durable event key, bounded tanh multiplier.

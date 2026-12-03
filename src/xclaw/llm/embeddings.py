@@ -37,7 +37,7 @@ def validate_embeddings(vectors: list[list[float]], size: int) -> None:
 
 
 class OpenAIEmbeddingProvider:
-    def __init__(self, client: AsyncOpenAI, db: Database, model: str) -> None:
+    def __init__(self, client: AsyncOpenAI, db: Database | None, model: str) -> None:
         self._client = client
         self._db = db
         self._model = model
@@ -63,16 +63,17 @@ class OpenAIEmbeddingProvider:
                 vectors.extend(returned)
                 status = "ok"
             finally:
-                usage = response.usage if response else None
-                self._db.record_trace(
-                    run_id=run_id,
-                    span_name="llm.embed",
-                    model=self._model,
-                    latency_ms=(time.perf_counter() - started) * 1000,
-                    prompt_tokens=usage.prompt_tokens if usage else 0,
-                    status=status,
-                    metadata={"items": len(batch), "usage_reported": usage is not None},
-                )
+                if self._db is not None:
+                    usage = response.usage if response else None
+                    self._db.record_trace(
+                        run_id=run_id,
+                        span_name="llm.embed",
+                        model=self._model,
+                        latency_ms=(time.perf_counter() - started) * 1000,
+                        prompt_tokens=usage.prompt_tokens if usage else 0,
+                        status=status,
+                        metadata={"items": len(batch), "usage_reported": usage is not None},
+                    )
         return vectors
 
 
@@ -94,7 +95,7 @@ def embedding_client(settings: Settings) -> AsyncOpenAI | None:
 
 @asynccontextmanager
 async def configured_embeddings(
-    settings: Settings, db: Database
+    settings: Settings, db: Database | None
 ) -> AsyncIterator[EmbeddingProvider | None]:
     """Open a traced embedding provider for the duration of an operation."""
     client = embedding_client(settings)

@@ -39,6 +39,7 @@
 | [FIX-019](#fix-019-rawitemmodel_validaterow-静默丢弃了-authors_jsontags_jsonextra_json) | P1 | `VERIFIED` | Pipeline / Storage | `get_cluster_representative()` 返回 `*_json` 列名，`RawItem.model_validate(row)` 会静默忽略并置空 `authors`/`tags`/`extra` | `src/xclaw/pipeline/synthesize.py`, `src/xclaw/storage/db.py` |
 | [FIX-020](#fix-020-无新条目且无新笔记时-run_digest-仍写入空-digest-并入库) | P2 | `VERIFIED` | Pipeline / Digest | `notes == []` 且无新输入时仍生成空日报文件并建立 FTS5 索引，后续 Heartbeat 定时空转会不断污染 `vault/digests/` 与检索库 | `src/xclaw/pipeline/digest.py`, `src/xclaw/cli.py` |
 | [FIX-021](#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收) | P2 | `VERIFIED` | Engineering / Git | Stage 3.3 新增与修改文件尚未提交，且本地 `data/xclaw.db` 35 条真实数据尚未跑通端到端 `xclaw digest` 落盘 | `git`, `data/xclaw.db` |
+| [FIX-022](#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5) | P1 | `VERIFIED` | Retrieval / Eval | Track B 消融中 `Hybrid (RRF+TimeDecay)` 单跳 Recall@5（80.0%）低于 `Naive Vector`（100.0%），因 `rrf_k=60` 排名梯度仅 7.6% 而 `time_decay_weight=0.25` 振幅达 25%，叠加 BM25 全词 AND 零命中 | `src/xclaw/storage/retrieval.py`, `src/xclaw/storage/db.py`, `src/xclaw/config.py`, `docs/benchmark.md` |
 
 ---
 
@@ -397,6 +398,28 @@
 * **验证计划**：
   * `uv run --extra llm pytest` 与 `uv run ruff check src tests` 全绿；`git status` 干净，双端远程同步。
 * **修复结果**：主库 35 条真实记录均完成 L1 打分，25 条过滤。首次运行 `d70a4045693e` 在第 3 次 L2 研读遇到 API 超时，已保留 2 篇笔记。补跑 `80fafb55ae39` 临时使用 120 秒请求超时和剩余 6 个名额，完成后主库共有 8 篇笔记、2 条待研读候选。日报 `digest-80fafb55ae39` 收录了补跑的 6 篇笔记，默认搜索命中笔记和日报。Chat 成功调用 `get_document`，输出笔记 ID 与来源链接。两次 Digest Trace 报告 44,368 输入、24,194 输出 Token。58 项测试、Ruff 和差异检查均通过。Stage 3.3 提交 `feb156e` 已同步至 GitHub 和 Gitee。
+
+---
+
+### FIX-022: Track B Eval 暴露 RRF 平坦梯度与时间衰减权重失衡，导致旧高相关笔记被挤出 Top-5
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-03
+* **坏例**：Track B 中，向量基线单跳 Recall@5 为 100.0%，Hybrid 与 Agentic 均为 80.0%。`rag-07`、`rag-10`、`rag-13` 的旧笔记被挤出前五。
+* **根因**：固定 `rrf_k=60` 时，单路第 6 名相对第 1 名只低 `5/66 = 7.58%`。半衰期为 30 天时，90 天前笔记的衰减值为 `1/8`，旧权重 `0.25` 使它相对刚发布的笔记损失 21.875% 的分数。字面 AND 在任一词缺失时也会失去整条 BM25 信号。
+* **修复**：默认时间权重由 `0.25` 降至 `0.05`。90 天扣分降至 4.375%，全龄上限为 5%。在同一路且反馈相同的条件下，第 1 名即使承受最大扣分仍高于零扣分的第 6 名。严格 BM25 结果不足时，以转义后的字面 OR 补齐候选，按文档或分块去重。词法单路优先返回严格命中，混合检索中部分命中的 BM25 RRF 贡献减半。`Database.search_fts` 默认仍使用字面 AND。
+* **离线实测**：复跑 `xclaw eval all --mode offline --output docs/benchmark.md`。Track A 覆盖 120 条，确定性指标与修复前复跑一致，包括 Token 减少 41.9319%、高价值事件召回 94.3%、噪音拦截 96.7%。Track B 覆盖 45 题，每组 15 题，下表为修复前 → 修复后。
+
+| 策略 | 分组 | Recall@5 | MRR | 完整证据召回 | 完整证据 @5 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Hybrid | Overall | 87.8% → 98.9% | 0.824 → 0.876 | 83.3% → 96.7% | 83.3% → 96.7% |
+| Hybrid | Single hop | 80.0% → 100.0% | 0.656 → 0.772 | — | — |
+| Hybrid | Multi hop | 88.9% → 100.0% | 0.893 → 0.922 | 80.0% → 100.0% | 80.0% → 100.0% |
+| Hybrid | Temporal evolution | 94.4% → 96.7% | 0.922 → 0.933 | 86.7% → 93.3% | 86.7% → 93.3% |
+| Agentic | Overall | 92.6% → 99.3% | 0.837 → 0.876 | 100.0% → 100.0% | 96.7% → 96.7% |
+| Agentic | Single hop | 80.0% → 100.0% | 0.656 → 0.772 | — | — |
+| Agentic | Multi hop | 97.8% → 97.8% | 0.922 → 0.922 | 100.0% → 100.0% | 93.3% → 93.3% |
+| Agentic | Temporal evolution | 100.0% → 100.0% | 0.933 → 0.933 | 100.0% → 100.0% | 100.0% → 100.0% |
+
+* **回归验证**：旧的向量第 1 名留在前五，等余弦相似度的候选由较新笔记领先。补召保留严格命中优先级且不会混入默认排除的 Inbox 条目。全量 pytest、Ruff 与差异检查通过。
 
 ---
 
