@@ -86,6 +86,27 @@ leaves the source database and vault intact. A full run with new notes writes
 them and a digest to the vault and indexes them for default `xclaw search`.
 An empty run records its stats in SQLite.
 
+## Schedule and resume collection
+
+```bash
+uv run --extra llm xclaw run-heartbeat --limit 35
+uv run --extra llm xclaw run-heartbeat --loop --interval 360
+uv run --extra llm xclaw resume RUN_ID
+uv run --extra llm xclaw resume --latest
+```
+
+Heartbeat collects configured sources before running the same funnel as
+`digest`. The loop starts a run immediately and waits between successful runs.
+Its default interval is `XCLAW_HEARTBEAT_INTERVAL_MINUTES=360`. The
+POSIX lock at `data/.heartbeat.lock` is shared by heartbeat, digest, and resume.
+
+On a pipeline failure, SIGINT, or SIGTERM, the CLI reports how to resume the
+unfinished run. `resume` without a run ID also selects the latest unfinished
+checkpointed run. The resumed run uses its original L2 selection, skips
+completed notes, and publishes one digest with all notes from that run.
+Configure model request timeouts with `XCLAW_LLM_TIMEOUT_SECONDS` (120 seconds
+by default). Collectors use `XCLAW_HTTP_TIMEOUT_SECONDS` (20 seconds by default).
+
 ## Project Docs
 
 * **Roadmap & Architecture**: [docs/plan.md](docs/plan.md)

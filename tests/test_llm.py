@@ -196,3 +196,18 @@ async def test_model_router_retries_validates_and_records_usage(
     assert streamed["cost_usd"] == pytest.approx(0.00005)
     assert interrupted["status"] == "interrupted"
     assert json.loads(interrupted["meta_json"])["usage_reported"] is False
+
+
+async def test_model_router_uses_llm_timeout(tmp_path: Path) -> None:
+    pytest.importorskip("openai")
+    from xclaw.llm.router import ModelRouter
+
+    settings = Settings(
+        _env_file=None, http_timeout_seconds=0.25, llm_timeout_seconds=125.0,
+        l1_api_key="test-fast", l2_api_key="test-strong",
+    )
+    async with ModelRouter(settings, Database(tmp_path / "test.db")) as router:
+        for tier in ("fast", "strong"):
+            client = router._client(tier, router._models[tier])
+            assert client.timeout == 125.0
+    assert settings.http_timeout_seconds == 0.25

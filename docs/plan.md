@@ -112,7 +112,7 @@ flowchart TD
 
 ---
 
-### Stage 3（第 3 周）：三级情报漏斗 + Heartbeat 主动心跳与断点续跑 🟡 进行中
+### Stage 3（第 3 周）：三级情报漏斗 + Heartbeat 主动心跳与断点续跑 ✅ 已完成
 
 > **核心目标**：把 Stage 1 采集到的原始 `raw_items`（目前已有 35 条真实数据）通过 **L0 语义聚类去重 → L1 轻量画像初筛 → L2 关联历史知识深度研读 → 日报 Digest** 转化为高质量知识笔记写入 `vault/notes/` 与 `documents(doc_tier='note')`，同时用 SQLite Checkpoint 实现**异常中断后无损续跑、绝不重复调 L2 模型**。
 
@@ -152,27 +152,33 @@ flowchart TD
 #### 3.4 Durable Execution（Checkpoint 断点续跑）与 Heartbeat 编排
 * **新增/修改文件**：`src/xclaw/pipeline/heartbeat.py`、`src/xclaw/storage/db.py`
 * **具体任务**：
-  - [ ] 在 `Database` 封装 Checkpoint 读写方法：`save_checkpoint(run_id, step_name, state)`、`load_checkpoints(run_id)`、`get_latest_resumable_run()`
-  - [ ] 实现 5 步持久化状态机（每步完成立即写入 `checkpoints` 表）：
+  - [x] 在 `Database` 封装 Checkpoint 读写方法：`save_checkpoint(run_id, step_name, state)`、`load_checkpoints(run_id)`、`get_latest_resumable_run()`
+  - [x] 实现 5 步持久化状态机（每步完成立即写入 `checkpoints` 表）：
     1. `collect`：保存本轮纳入处理的 `raw_item_ids`（`xclaw digest` 模式可跳过网络抓取直接纳入库内 `status='new' AND l1_score IS NULL` 条目）
     2. `dedup`：保存本轮产出的 `cluster_ids` 与去重计数
     3. `triage`：保存已打分与入选的 `selected_cluster_ids`（依托 `l1_score IS NOT NULL` 断点跳过已打分条目）
     4. `synthesize`：**逐簇落盘更新** `completed_clusters: {cluster_id: doc_id}`；若第 K 个簇崩溃，重启 `resume` 严格跳过前 K-1 个簇，绝不重复调 L2 模型
-    5. `digest`：保存 `digest_doc_id` 与路径，更新 `pipeline_runs.status = 'completed'`
-  - [ ] 复用 POSIX `fcntl.flock` 实现单实例心跳锁（`data/.heartbeat.lock`），防止定时任务重叠并发执行；支持单次执行与 `--loop` 间隔循环（响应 `SIGINT`/`SIGTERM` 优雅停止并保留断点）
+    5. `digest`：汇总本次 `run_id` 全部已完成簇（含断点前与续跑后）的笔记生成同一份完整 Digest，保存 `digest_doc_id` 与路径，更新 `pipeline_runs.status = 'completed'`
+  - [x] 复用 POSIX `fcntl.flock` 实现单实例心跳锁（`data/.heartbeat.lock`），防止定时任务重叠并发执行；支持单次执行与 `--loop` 间隔循环（响应 `SIGINT`/`SIGTERM` 优雅停止并保留断点）
 * **验收测试（核心必测）**：故障注入测试——模拟 L2 合成第 2 个簇时抛出异常，验证 `pipeline_runs.status='failed'`、第 1 篇已安全落盘；调用 `resume(run_id)` 后断言第 1 篇**零重复调用 L2**，剩余 2 篇与 Digest 完整产出且无重复文档。
 
 #### 3.5 配置项、CLI 命令与文档收口
-* **修改文件**：`src/xclaw/config.py`、`.env.example`、`src/xclaw/cli.py`、`tests/test_pipeline.py`、`docs/learn.md`、`README.md`
+* **修改文件**：`src/xclaw/config.py`、`.env.example`、`src/xclaw/llm/router.py`、`src/xclaw/cli.py`、`tests/`、`docs/learn.md`、`README.md`
 * **具体任务**：
-  - [ ] `Settings` 与 `.env.example` 新增漏斗可调参数：`dedup_similarity_threshold`（0.86）、`dedup_window_days`（7）、`l1_min_score`（6.5）、`l2_max_items`（8）、`heartbeat_interval_minutes`（360）
-  - [ ] 新增 3 条 CLI 命令：
+  - [x] `Settings` 与 `.env.example` 补齐并核对可调参数：将模型调用超时 `llm_timeout_seconds`（默认 `120.0`）与采集器 `http_timeout_seconds`（`20.0`）解耦并接入 `ModelRouter`，避免 L2 深度研读触发 20s 采集超时；补齐 `heartbeat_interval_minutes`（360）并复核 `dedup_similarity_threshold`（0.86）、`dedup_window_days`（7）、`l1_min_score`（6.5）、`l2_max_items`（8）
+  - [x] 新增 3 条 CLI 命令：
     - `xclaw digest [--dry-run] [--limit N]`：对库内未处理条目跑 `L0 -> L1 -> L2 -> digest`（`--dry-run` 只跑 L0+L1 输出漏斗预览表，不花 L2 费用）
-    - `xclaw run-heartbeat [--loop] [--interval MINUTES]`：跑完整 `collect -> L0 -> L1 -> L2 -> digest`
+    - `xclaw run-heartbeat [--loop] [--interval MINUTES] [--limit N]`：跑完整 `collect -> L0 -> L1 -> L2 -> digest`
     - `xclaw resume [RUN_ID | --latest]`：从指定或最近一次失败/中断的 `run_id` 无损续跑
-  - [ ] 补全离线单元测试 `tests/test_pipeline.py` 与本地真实 35 条数据的端到端实测验证，并同步沉淀 `docs/learn.md` Stage 3 详解与面试 Q&A
+  - [x] 补全离线单元测试 `tests/test_heartbeat.py`、`tests/test_cli.py` 和 `tests/test_llm.py`，用本地 35 条真实数据进行端到端验证，并在 `docs/learn.md` 补充 Stage 3 详解与面试 Q&A
 
 * **启动进度（2026-12-02）**：3.1、3.2 与 `xclaw digest --dry-run` 已实现。离线验证覆盖模型分批与 Trace、跨日向量缓存、聚类代表选择、L1 阈值与失败隔离。用 35 条现有原始条目和本地模拟 L1 端点跑通了 CLI 预览，并核对源库条目状态未被预览修改。真实 DeepSeek L1 校准在同一批 35 条记录上验证了评分锚点。最终 11 条通过、24 条过滤（68.6%）、8 条入选、3 条递延，维持 6.5 门槛。语义阈值 0.86 待 Embedding 联网实测。详见 [FIX-015](fix.md)。
+
+* **3.4/3.5 验收结果（2026-12-03）**
+  - 离线注入第 2 个 L2 簇失败。失败轮次保留第 1 篇笔记及其 Checkpoint，续跑第 1 簇的 L2 调用数为 0。最终发布 3 篇笔记和 1 份统一日报，文档与 Vault 文件均无重复。
+  - 离线验证锁竞争、SIGINT/SIGTERM、部分 L1 结果复用、聚类事务回滚、日报补写、残留 `running` 轮次恢复、模型与采集超时解耦，以及 CLI 参数与错误提示。
+  - 在 35 条真实记录的隔离库与 Vault 副本上运行新版 `digest --dry-run` 和 `digest`。预览复用两条待研读候选的已有评分。正式轮次 `28f664bd5c98` 用真实 L2 完成两篇笔记与一份可搜索日报，五个 Checkpoint 全部落盘，输入/输出为 4,682/6,176 Token。完整 35 条的 L1 校准、旧版正式 Digest 和 Chat 验收见 [FIX-015](fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑-dry-run-校准) 与 [FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)。
+  - `.venv/bin/pytest -v` 通过 72 项测试，无警告。`.venv/bin/ruff check src tests` 无违规。
 
 * **Stage 3 渐进开发与校准建议**：
   1. 先完成 **3.1（Embedding + L0 语义聚类）** 与 **3.2（L1 画像初筛）**，并提前接好 `xclaw digest --dry-run`（仅执行 L0 + L1，打印聚类归并、每条 `relevance`/`novelty`/综合分与过滤理由，不调用 L2 模型）。

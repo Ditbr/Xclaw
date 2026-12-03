@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from math import fsum, hypot
+from sqlite3 import Connection
 from typing import Any
 
 from xclaw.llm.embeddings import EMBEDDING_BATCH_SIZE, EmbeddingProvider, validate_embeddings
@@ -61,6 +62,7 @@ async def run_dedup(
     threshold: float = 0.86,
     window_days: int = 7,
     now: datetime | None = None,
+    on_complete: Callable[[DedupResult, Connection], None] | None = None,
 ) -> DedupResult:
     if not 0 < threshold <= 1 or window_days < 1:
         raise ValueError("Dedup requires a similarity in (0, 1] and a positive window")
@@ -75,9 +77,6 @@ async def run_dedup(
     ]
     pending.sort(key=_priority, reverse=True)
     result = DedupResult(semantic_dedup=provider is not None)
-    if not items:
-        return result
-
     vectors: dict[int, Sequence[float]] = {}
     if provider is not None:
         vectors.update(db.get_raw_embeddings([item["id"] for item in pending], model))
@@ -103,7 +102,7 @@ async def run_dedup(
                     conn, model, now - timedelta(days=window_days)
                 )
             }
-            if provider is not None
+            if provider is not None and pending
             else {}
         )
         current: dict[int, tuple[float, ...]] = {}
@@ -138,5 +137,7 @@ async def run_dedup(
                     current[cluster_id] = vector
             else:
                 result.merged += 1
-    result.cluster_ids = sorted(cluster_ids)
+        result.cluster_ids = sorted(cluster_ids)
+        if on_complete is not None:
+            on_complete(result, conn)
     return result

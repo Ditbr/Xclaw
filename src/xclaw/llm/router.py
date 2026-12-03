@@ -73,7 +73,7 @@ class ModelRouter:
 
     def __init__(self, settings: Settings, db: Database) -> None:
         self._db = db
-        self._timeout = settings.http_timeout_seconds
+        self._timeout = settings.llm_timeout_seconds
         self._models: dict[ModelTier, ModelConfig] = {
             "fast": ModelConfig(
                 settings.l1_model,

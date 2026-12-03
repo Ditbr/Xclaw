@@ -127,7 +127,14 @@ async def run_triage(
                     tags=decision.tags,
                 )
 
-        await asyncio.gather(*(evaluate(item) for item in pending))
+        tasks = [asyncio.create_task(evaluate(item)) for item in pending]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         items = db.list_triage_representatives(cluster_ids)
 
     pending_ids = {item["id"] for item in pending}

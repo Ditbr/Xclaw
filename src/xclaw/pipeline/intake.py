@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from xclaw.config import Settings
-from xclaw.llm.embeddings import OpenAIEmbeddingProvider, embedding_client
+from xclaw.llm.embeddings import EmbeddingProvider, OpenAIEmbeddingProvider, embedding_client
 from xclaw.llm.router import ModelRouter
 from xclaw.pipeline.dedup import DedupResult, run_dedup
 from xclaw.pipeline.triage import TriageResult, run_triage
@@ -18,6 +19,18 @@ class IntakeResult:
     inputs: int
     dedup: DedupResult
     triage: TriageResult
+
+
+@asynccontextmanager
+async def intake_embeddings(
+    settings: Settings, db: Database, *, has_items: bool
+) -> AsyncIterator[EmbeddingProvider | None]:
+    client = embedding_client(settings) if has_items else None
+    if client is None:
+        yield None
+    else:
+        async with client:
+            yield OpenAIEmbeddingProvider(client, db, settings.embed_model)
 
 
 async def run_intake(
@@ -32,12 +45,7 @@ async def run_intake(
     if items and settings.l1_api_key.strip() in {"", "your_api_key_here"}:
         raise ValueError("Configure XCLAW_L1_API_KEY in .env to run L1 scoring.")
 
-    async with AsyncExitStack() as stack:
-        client = embedding_client(settings) if items else None
-        provider = None
-        if client is not None:
-            await stack.enter_async_context(client)
-            provider = OpenAIEmbeddingProvider(client, db, settings.embed_model)
+    async with intake_embeddings(settings, db, has_items=bool(items)) as provider:
         dedup = await run_dedup(
             db,
             provider,
@@ -47,11 +55,5 @@ async def run_intake(
             threshold=settings.dedup_similarity_threshold,
             window_days=settings.dedup_window_days,
         )
-        triage = await run_triage(
-            db,
-            router,
-            settings,
-            cluster_ids=dedup.cluster_ids,
-            run_id=run_id,
-        )
+    triage = await run_triage(db, router, settings, cluster_ids=dedup.cluster_ids, run_id=run_id)
     return IntakeResult(len(items), dedup, triage)

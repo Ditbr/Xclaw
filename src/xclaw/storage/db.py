@@ -883,6 +883,8 @@ class Database:
         status: str,
         stats: dict[str, Any] | None = None,
         error: str | None = None,
+        *,
+        initial_checkpoint: tuple[str, dict[str, Any]] | None = None,
     ) -> None:
         now = _iso(datetime.now(UTC))
         with self.connect() as conn:
@@ -903,11 +905,66 @@ class Database:
                     pipeline_type,
                     status,
                     now,
-                    now if status in {"completed", "completed_with_errors", "failed"} else None,
+                    now if status != "running" else None,
                     json.dumps(stats or {}, ensure_ascii=False),
                     error,
                 ),
             )
+            if initial_checkpoint is not None:
+                self.save_checkpoint(run_id, *initial_checkpoint, conn=conn)
+
+    def save_checkpoint(
+        self,
+        run_id: str,
+        step_name: str,
+        state: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        """Replace a step's state, optionally in the same transaction as its writes."""
+        if conn is None:
+            with self.connect() as connection:
+                self.save_checkpoint(run_id, step_name, state, conn=connection)
+            return
+        conn.execute(
+            """
+            INSERT INTO checkpoints (run_id, step_name, state_json, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(run_id, step_name) DO UPDATE SET state_json = excluded.state_json
+            """,
+            (run_id, step_name, json.dumps(state, ensure_ascii=False), _iso(datetime.now(UTC))),
+        )
+
+    def load_checkpoints(self, run_id: str) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT step_name, state_json FROM checkpoints WHERE run_id = ?", (run_id,)
+            )
+            return {row["step_name"]: json.loads(row["state_json"]) for row in rows}
+
+    def get_pipeline_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_latest_resumable_run(self) -> dict[str, Any] | None:
+        """Select an unfinished checkpointed run, including stale running rows."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM pipeline_runs AS runs
+                WHERE pipeline_type IN ('digest', 'heartbeat')
+                  AND status IN ('running', 'failed', 'interrupted')
+                  AND EXISTS (
+                      SELECT 1 FROM checkpoints
+                      WHERE run_id = runs.run_id AND step_name = 'collect'
+                  )
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
+                """
+            ).fetchone()
+        return dict(row) if row else None
 
     def list_recent_items(self, limit: int = 10) -> list[dict[str, Any]]:
         with self.connect() as conn:

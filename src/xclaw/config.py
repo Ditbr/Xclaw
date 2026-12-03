@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     mcp_config: Path | None = None
 
     # LLM routing (OpenAI-compatible)
+    llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     l1_base_url: str = "https://api.deepseek.com/v1"
     l1_api_key: str = ""
     l1_model: str = "deepseek-chat"
@@ -48,6 +49,7 @@ class Settings(BaseSettings):
     l1_min_score: float = Field(default=6.5, ge=0, le=10)
     l2_max_items: int = Field(default=8, ge=1)
     l2_candidate_window_days: int = Field(default=30, ge=1)
+    heartbeat_interval_minutes: int = Field(default=360, ge=1)
 
     # Collector settings
     github_token: str = ""

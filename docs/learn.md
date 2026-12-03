@@ -8,7 +8,7 @@
 ## 目录
 - [Stage 1：工程骨架、并发采集、SQLite WAL/FTS5 与双写知识库](#stage-1工程骨架并发采集sqlite-walfts5-与双写知识库)（✅ 已完成，详解已沉淀）
 - [Stage 2：手写异步 Agent Runtime、LLM 路由与 MCP 工具层](#stage-2手写异步-agent-runtime-llm-路由与-mcp-工具层)（✅ 已完成）
-- [Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑](#stage-3三级控本漏斗l0l1l2与-heartbeat-断点续跑)（🟡 进行中）
+- [Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑](#stage-3三级控本漏斗l0l1l2与-heartbeat-断点续跑)（✅ 已完成）
 - [Stage 4：混合检索 Agentic RAG、强溯源与飞书长连接闭环](#stage-4混合检索-agentic-rag强溯源与飞书长连接闭环)（⬜ 待开发后补充）
 - [Stage 5：可观测 Trace 看板与双轨自动化 Eval 评测体系](#stage-5可观测-trace-看板与双轨自动化-eval-评测体系)（⬜ 待开发后补充）
 - [Stage 6：工程化打包与简历 STAR 面试话术库](#stage-6工程化打包与简历-star-面试话术库)（⬜ 待开发后补充）
@@ -236,10 +236,6 @@ POSIX 下每个会话持有文件锁。新会话启动时只清理超过 24 小�
 ---
 
 # Stage 3：三级控本漏斗（L0/L1/L2）与 Heartbeat 断点续跑
-> 后续小节
-> - 3.3 L2 关联历史知识库做对比式深度研读（RAG-before-Synthesis）
-> - 3.4 Durable Execution：基于 SQLite Checkpoint 的断点续跑状态机
-> - 3.5 Stage 3 面试高频追问 Q&A
 
 ## 3.1 L0 语义聚类
 
@@ -275,6 +271,45 @@ Obsidian 正向链接指向原笔记，反向链接由 Obsidian 构建。
 `synthesized`。Vault 写入失败时，重试同一个簇可从 SQLite 恢复已生成的笔记。
 日报收录本轮笔记及漏斗统计，并按 `run_id` 汇总 Token 和已配置费率的费用估算。
 缺少费率的调用单独计数。无新笔记的轮次仅记录统计。
+
+## 3.4 SQLite Checkpoint 与 Heartbeat 调度
+
+| 阶段 | Checkpoint 保存的内容 | 续跑行为 |
+| --- | --- | --- |
+| `collect` | 本轮 `--limit`、原始条目 ID 和采集统计 | 复用已确定的输入。采集尚未完成时可重试，原始条目按 URL 哈希去重 |
+| `dedup` | 簇 ID 和新建、归并计数 | 聚类变更与 Checkpoint 在同一个 SQLite 事务提交 |
+| `triage` | 待打分条目 ID、冻结的入选簇 ID 和过滤、失败计数 | 评分写入条目后可复用。入选集合落盘后直接按原顺序执行 |
+| `synthesize` | 每个已完成簇及其笔记 ID | 每篇笔记完成后更新映射。续跑跳过全部已记录的簇 |
+| `digest` | 日报文档 ID 和相对 Vault 路径 | 按冻结顺序从 SQLite 读取本轮所有完成的笔记，发布同一份日报。空轮次记录空结果 |
+
+Heartbeat、正式 Digest 和 Resume 共用 `data/.heartbeat.lock` 的 POSIX 排他锁。
+进程关闭锁文件时，内核释放锁。循环立即开始第一轮，在成功的轮次之间等待。
+`SIGINT` 和 `SIGTERM` 取消在途任务或等待，执行中的轮次会保存为 `interrupted`。
+进程被强制终止时，`running` 记录仍可通过 `xclaw resume --latest` 找到。
+循环遇到执行错误时退出并显示恢复命令。
+
+## 3.5 配置、命令与面试 Q&A
+
+`xclaw digest` 处理已有未评分条目及符合条件的 L2 积压，`xclaw run-heartbeat`
+先采集再执行同一套漏斗。`--limit` 管理新条目的预算，`XCLAW_L2_MAX_ITEMS`
+限制每轮研读数。模型请求由 `XCLAW_LLM_TIMEOUT_SECONDS` 控制，默认 120 秒。
+采集请求独立使用 `XCLAW_HTTP_TIMEOUT_SECONDS`，默认 20 秒。Heartbeat 循环默认
+间隔 360 分钟，可用 `XCLAW_HEARTBEAT_INTERVAL_MINUTES` 或 `--interval` 调整。
+
+**问：为什么保存 L2 入选集合和完成映射？**
+
+入选集合固定本轮承诺处理的簇及顺序。完成映射提供每个簇的已发布文档 ID，
+既确定续跑从哪里开始，也用于重建本轮完整的日报。
+
+**问：模型返回、SQLite 提交和 Vault 写入之间中断怎么办？**
+
+提交后可按确定性笔记 ID 读回已生成的文档并补写 Vault。若在模型响应落库前中断，
+当前簇可能需要重新调用模型。前面已完成落盘的簇无需再次调用。
+
+**问：为什么不能用 Checkpoint 代替进程锁？**
+
+两个进程可能同时读到同一份未完成状态，并各自发出 L2 请求。排他锁覆盖整个读写过程，
+Checkpoint 保存进度供后来取得锁的进程恢复。
 
 ---
 

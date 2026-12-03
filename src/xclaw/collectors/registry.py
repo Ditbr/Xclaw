@@ -51,13 +51,15 @@ async def run_collection(
     write_vault: bool = True,
     index_inbox: bool = False,
     client: httpx.AsyncClient | None = None,
+    record_run: bool = True,
 ) -> list[CollectionStats]:
     """Run all enabled collectors concurrently with semaphore throttling and DB persistence."""
     if index_inbox and not write_vault:
         raise ValueError("Indexing inbox requires writing the vault")
     mode = "index" if index_inbox else "vault" if write_vault else "raw"
-    run_id = f"collect-{uuid.uuid4().hex[:12]}"
-    db.record_pipeline_run(run_id, "collect", "running")
+    if record_run:
+        run_id = f"collect-{uuid.uuid4().hex[:12]}"
+        db.record_pipeline_run(run_id, "collect", "running")
 
     enabled_sources = [source for source in sources if db.upsert_source(source)]
 
@@ -121,14 +123,15 @@ async def run_collection(
                 )
             )
 
-    summary = {
-        "sources": len(enabled_sources),
-        "fetched": sum(s.fetched for s in all_stats),
-        "inserted": sum(s.inserted for s in all_stats),
-        "skipped_duplicate": sum(s.skipped_duplicate for s in all_stats),
-        "vault_written": sum(s.vault_written for s in all_stats),
-        "errors": [s.model_dump() for s in all_stats if s.error or s.repo_errors],
-    }
-    status = "completed" if not summary["errors"] else "completed_with_errors"
-    db.record_pipeline_run(run_id, "collect", status, stats=summary)
+    if record_run:
+        summary = {
+            "sources": len(enabled_sources),
+            "fetched": sum(s.fetched for s in all_stats),
+            "inserted": sum(s.inserted for s in all_stats),
+            "skipped_duplicate": sum(s.skipped_duplicate for s in all_stats),
+            "vault_written": sum(s.vault_written for s in all_stats),
+            "errors": [s.model_dump() for s in all_stats if s.error or s.repo_errors],
+        }
+        status = "completed" if not summary["errors"] else "completed_with_errors"
+        db.record_pipeline_run(run_id, "collect", status, stats=summary)
     return all_stats

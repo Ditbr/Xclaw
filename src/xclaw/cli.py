@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated
+from sqlite3 import Error as SQLiteError
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from yaml import YAMLError
 
 from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, load_sources
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
+
+if TYPE_CHECKING:
+    from xclaw.pipeline.heartbeat import DigestResult
 
 app = typer.Typer(
     name="xclaw",
@@ -214,6 +221,43 @@ def search(
         console.print(f"   Match : {snippet}...", markup=False)
 
 
+@contextmanager
+def _pipeline_errors() -> Iterator[None]:
+    try:
+        from openai import APIError
+
+        from xclaw.pipeline.heartbeat import HeartbeatInterrupted
+    except ModuleNotFoundError as error:
+        if error.name != "openai":
+            raise
+        console.print("Install pipeline dependencies with `uv sync --extra llm`.", style="yellow")
+        raise typer.Exit(code=1) from error
+
+    try:
+        yield
+    except (APIError, OSError, ValueError, RuntimeError, SQLiteError, YAMLError) as error:
+        detail = type(error).__name__ if isinstance(error, APIError) else str(error)
+        console.print(detail, style="yellow", markup=False)
+        for note in getattr(error, "__notes__", ()):
+            console.print(note, markup=False)
+        exit_code = 128 + error.signum if isinstance(error, HeartbeatInterrupted) else 1
+        raise typer.Exit(code=exit_code) from error
+
+
+def _print_digest_result(result: DigestResult, vault: MarkdownVault) -> None:
+    console.print(f"Run ID: {result.run_id}")
+    if result.digest is None:
+        console.print("No new notes to publish.")
+    else:
+        console.print(f"Digest: {vault.vault_dir / result.digest.vault_path}", markup=False)
+    console.print(
+        f"{result.stats.synthesized} notes, {result.stats.filtered} filtered, "
+        f"{result.stats.failed} failed L1. "
+        f"Usage: {result.stats.prompt_tokens} input / "
+        f"{result.stats.completion_tokens} output tokens."
+    )
+
+
 @app.command()
 def digest(
     dry_run: Annotated[
@@ -222,18 +266,10 @@ def digest(
     limit: Annotated[int | None, typer.Option(min=1, help="Maximum new items to process.")] = None,
 ) -> None:
     """Generate a digest from collected items, or preview L0 and L1."""
-    try:
-        from openai import APIError
-
+    with _pipeline_errors():
         from xclaw.pipeline.digest import run_digest
         from xclaw.pipeline.preview import preview_funnel
-    except ModuleNotFoundError as error:
-        if error.name != "openai":
-            raise
-        console.print("Install pipeline dependencies with `uv sync --extra llm`.", style="yellow")
-        raise typer.Exit(code=1) from error
 
-    try:
         if dry_run:
             with console.status("Running L0 and L1 preview..."):
                 result = asyncio.run(preview_funnel(Settings(), limit=limit))
@@ -241,23 +277,8 @@ def digest(
             settings, db, vault = _load_runtime()
             with console.status("Running intelligence funnel..."):
                 completed = asyncio.run(run_digest(db, vault, settings, limit=limit))
-            if completed.digest is None:
-                console.print("No new notes to publish.")
-            else:
-                console.print(
-                    f"Digest: {vault.vault_dir / completed.digest.vault_path}", markup=False
-                )
-            console.print(
-                f"{completed.stats.synthesized} notes, {completed.stats.filtered} filtered, "
-                f"{completed.stats.failed} failed L1. "
-                f"Usage: {completed.stats.prompt_tokens} input / "
-                f"{completed.stats.completion_tokens} output tokens."
-            )
+            _print_digest_result(completed, vault)
             return
-    except (APIError, OSError, ValueError) as error:
-        detail = type(error).__name__ if isinstance(error, APIError) else str(error)
-        console.print(detail, style="yellow", markup=False)
-        raise typer.Exit(code=1) from error
 
     semantic = str(result.dedup.semantic_dedup).lower()
     console.print(
@@ -289,6 +310,53 @@ def digest(
         f"L1: {len(picked)} selected. "
         f"Preview usage: {result.prompt_tokens} input / {result.completion_tokens} output tokens."
     )
+
+
+@app.command()
+def run_heartbeat(
+    loop: Annotated[bool, typer.Option("--loop", help="Repeat on an interval.")] = False,
+    interval: Annotated[
+        int | None, typer.Option(min=1, metavar="MINUTES", help="Minutes between loop runs.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option(min=1, help="Maximum new items to process.")] = None,
+) -> None:
+    """Collect intelligence and run the checkpointed funnel."""
+    with _pipeline_errors():
+        from xclaw.pipeline.heartbeat import Heartbeat
+
+        settings, db, vault = _load_runtime()
+        heartbeat = Heartbeat(db, vault, settings)
+        if loop:
+            asyncio.run(
+                heartbeat.run_forever(
+                    interval_minutes=interval,
+                    limit=limit,
+                    on_result=lambda result: _print_digest_result(result, vault),
+                )
+            )
+        else:
+            with console.status("Running heartbeat..."):
+                result = asyncio.run(heartbeat.run_once(limit=limit))
+            _print_digest_result(result, vault)
+
+
+@app.command()
+def resume(
+    run_id: Annotated[str | None, typer.Argument(help="Run ID to resume.")] = None,
+    latest: Annotated[bool, typer.Option("--latest", help="Resume the latest unfinished run.")] = (
+        False
+    ),
+) -> None:
+    """Resume a failed or interrupted heartbeat or digest."""
+    if latest and run_id is not None:
+        raise typer.BadParameter("Choose a run ID or --latest.", param_hint="--latest")
+    with _pipeline_errors():
+        from xclaw.pipeline.heartbeat import Heartbeat
+
+        settings, db, vault = _load_runtime()
+        with console.status("Resuming intelligence funnel..."):
+            result = asyncio.run(Heartbeat(db, vault, settings).resume(run_id))
+        _print_digest_result(result, vault)
 
 
 @app.command()

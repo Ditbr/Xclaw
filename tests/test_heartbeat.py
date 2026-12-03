@@ -1,0 +1,310 @@
+"""Offline recovery and scheduling tests for the durable intelligence funnel."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import signal
+from pathlib import Path
+
+import pytest
+import yaml
+
+from xclaw.config import Settings
+from xclaw.models import CollectionStats, RawItem, RawItemStatus, SourceConfig, SourceType
+from xclaw.storage.db import Database
+from xclaw.storage.vault import MarkdownVault
+
+
+@pytest.fixture
+def heartbeat(tmp_path: Path):
+    pytest.importorskip("openai")
+    from xclaw.pipeline.heartbeat import Heartbeat
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        vault_dir=tmp_path / "vault",
+        sources_config=tmp_path / "sources.yaml",
+        profile_path=tmp_path / "profile.md",
+        l1_api_key="test-fast",
+        l2_api_key="test-strong",
+        embed_api_key="",
+        l1_min_score=6.5,
+        l2_max_items=3,
+    )
+    settings.sources_config.write_text("sources: []\n", encoding="utf-8")
+    db = Database(settings.db_path)
+    db.init_schema()
+    db.upsert_source(SourceConfig(id="rss", name="Local RSS", type=SourceType.RSS))
+    return Heartbeat(db, MarkdownVault(settings.vault_dir), settings)
+
+
+def _insert(db: Database, number: int) -> str:
+    item = RawItem(
+        source_id="rss",
+        source_type=SourceType.RSS,
+        external_id=str(number),
+        url=f"https://example.test/item/{number}",
+        title=f"Agent runtime {number}",
+        summary=f"A reproducible runtime change in agent release {number}.",
+    )
+    db.insert_raw_item(item)
+    return MarkdownVault.note_doc_id(item)
+
+
+def _note(schema, title: str):
+    return schema(
+        title=title,
+        summary=f"Analysis of {title}",
+        key_takeaways=["Store the cursor."],
+        technical_analysis="A cursor persists the current step.",
+        comparison_with_existing="",
+        related_doc_ids=[],
+        tags=["agent"],
+    )
+
+
+async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch) -> None:
+    from xclaw.llm.router import ModelRouter
+
+    db, vault = heartbeat.db, heartbeat.vault
+    expected = [_insert(db, number) for number in range(1, 4)]
+    calls = []
+    l2_calls = []
+
+    async def complete(self, messages, schema, *, tier, run_id, **kwargs):
+        calls.append(run_id)
+        payload = json.loads(messages[-1]["content"])
+        if tier == "fast":
+            return schema(relevance=8, novelty=8, reason="Relevant", tags=[])
+        title = payload["representative"]["title"]
+        l2_calls.append(title)
+        if len(l2_calls) == 2:
+            raise RuntimeError("injected second-cluster error")
+        return _note(schema, title)
+
+    monkeypatch.setattr(ModelRouter, "complete_structured", complete)
+    with pytest.raises(RuntimeError, match="injected second-cluster error"):
+        await heartbeat.run_once(digest_only=True, limit=3)
+
+    run = db.get_latest_resumable_run()
+    run_id = run["run_id"]
+    assert run["status"] == "failed"
+    checkpoints = db.load_checkpoints(run_id)
+    assert checkpoints["collect"]["raw_item_ids"] == [1, 2, 3]
+    assert checkpoints["dedup"]["created"] == 3
+    assert checkpoints["dedup"]["merged"] == 0
+    frozen = checkpoints["triage"]["selected_cluster_ids"]
+    assert frozen == [3, 2, 1]
+    assert checkpoints["synthesize"]["completed_clusters"] == {"3": expected[2]}
+    assert set(checkpoints) == {"collect", "dedup", "triage", "synthesize"}
+    first = db.get_document_record(expected[2])
+    assert (vault.vault_dir / first.vault_path).read_text() == first.body_markdown
+    assert db.get_cluster_representative(3)["status"] == RawItemStatus.SYNTHESIZED
+    assert db.get_stats()["documents_count"] == 1
+
+    # New arrivals and changed ranking settings cannot change the frozen L2 set.
+    new_note = _insert(db, 4)
+    heartbeat.settings.l2_max_items = 1
+    heartbeat.settings.l1_min_score = 10
+    result = await heartbeat.resume(run_id)
+
+    assert result.run_id == run_id
+    assert result.stats.synthesized == 3
+    assert [note.doc_id for note in result.notes] == expected[::-1]
+    assert l2_calls == [
+        "Agent runtime 3",
+        "Agent runtime 2",
+        "Agent runtime 2",
+        "Agent runtime 1",
+    ]
+    assert calls == [run_id] * 7
+    assert db.get_document_record(new_note) is None
+    assert db.get_stats()["documents_count"] == 4
+    assert len(list(vault.vault_dir.glob("notes/*/*.md"))) == 3
+    assert list(vault.vault_dir.glob("digests/*.md")) == [
+        vault.vault_dir / result.digest.vault_path
+    ]
+    digest_text = (vault.vault_dir / result.digest.vault_path).read_text()
+    assert yaml.safe_load(digest_text.split("---", 2)[1])["note_ids"] == expected[::-1]
+    checkpoints = db.load_checkpoints(run_id)
+    assert checkpoints["triage"]["selected_cluster_ids"] == frozen
+    assert checkpoints["digest"] == {
+        "digest_doc_id": result.digest.doc_id,
+        "path": result.digest.vault_path,
+    }
+    assert db.get_pipeline_run(run_id)["status"] == "completed"
+    assert db.get_latest_resumable_run() is None
+
+
+async def test_resume_repairs_digest_publication_without_recollecting(
+    heartbeat, monkeypatch
+) -> None:
+    from xclaw.llm.router import ModelRouter
+    from xclaw.pipeline import heartbeat as pipeline
+
+    collection_calls = []
+    model_calls = []
+    publish = heartbeat.vault.write_digest
+
+    async def collect(sources, db, vault, registry, **options):
+        collection_calls.append(options)
+        _insert(db, 1)
+        return [CollectionStats(source_id="rss", source_name="RSS", fetched=1, inserted=1)]
+
+    async def complete(self, messages, schema, *, tier, **kwargs):
+        model_calls.append(tier)
+        if tier == "fast":
+            return schema(relevance=9, novelty=9, reason="Relevant", tags=[])
+        return _note(schema, "Agent runtime")
+
+    def fail(_doc):
+        raise OSError("injected digest vault failure")
+
+    monkeypatch.setattr(pipeline, "run_collection", collect)
+    monkeypatch.setattr(ModelRouter, "complete_structured", complete)
+    monkeypatch.setattr(heartbeat.vault, "write_digest", fail)
+    with pytest.raises(OSError, match="injected digest vault failure"):
+        await heartbeat.run_once(limit=1)
+
+    run = heartbeat.db.get_latest_resumable_run()
+    assert run["status"] == "failed"
+    saved = heartbeat.db.get_document_record(f"digest-{run['run_id']}")
+    assert saved is not None
+    assert not (heartbeat.vault.vault_dir / saved.vault_path).exists()
+    assert "digest" not in heartbeat.db.load_checkpoints(run["run_id"])
+
+    monkeypatch.setattr(heartbeat.vault, "write_digest", publish)
+    result = await heartbeat.resume()
+    assert result.digest == saved
+    assert result.stats.fetched == result.stats.synthesized == 1
+    assert (heartbeat.vault.vault_dir / saved.vault_path).read_text() == saved.body_markdown
+    assert len(collection_calls) == 1
+    assert model_calls == ["fast", "strong"]
+    assert heartbeat.db.get_stats()["documents_count"] == 2
+    assert heartbeat.db.get_stats()["pipeline_runs_count"] == 1
+
+
+async def test_heartbeat_lock_contention(heartbeat) -> None:
+    from xclaw.pipeline.heartbeat import HeartbeatBusy
+
+    lock_path = heartbeat.settings.data_dir / ".heartbeat.lock"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(HeartbeatBusy, match="owns the heartbeat lock"):
+            await heartbeat.run_once()
+        with pytest.raises(HeartbeatBusy):
+            await heartbeat.resume()
+        assert heartbeat.db.get_stats()["pipeline_runs_count"] == 0
+
+    result = await heartbeat.run_once()
+    assert heartbeat.db.get_pipeline_run(result.run_id)["status"] == "completed"
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+async def test_heartbeat_signal_preserves_partial_triage(heartbeat, monkeypatch, signum) -> None:
+    from xclaw.llm.router import ModelRouter
+    from xclaw.pipeline.heartbeat import HeartbeatInterrupted
+
+    _insert(heartbeat.db, 1)
+    _insert(heartbeat.db, 2)
+    interrupt = True
+    calls = []
+
+    async def complete(self, messages, schema, *, tier, **kwargs):
+        title = json.loads(messages[-1]["content"])["title"]
+        calls.append((tier, title))
+        if title.endswith("2") and interrupt:
+            signal.raise_signal(signum)
+            await asyncio.Future()
+        return schema(relevance=1, novelty=1, reason="Filtered", tags=[])
+
+    monkeypatch.setattr(ModelRouter, "complete_structured", complete)
+    previous_handler = signal.getsignal(signum)
+    with pytest.raises(HeartbeatInterrupted) as stop:
+        await heartbeat.run_once(digest_only=True)
+
+    assert stop.value.signum == signum
+    assert signal.getsignal(signum) == previous_handler
+    run = heartbeat.db.get_latest_resumable_run()
+    assert run["status"] == "interrupted"
+    assert heartbeat.db.load_checkpoints(run["run_id"])["triage"] == {"pending_item_ids": [1, 2]}
+    assert [row["status"] for row in heartbeat.db.list_raw_items()] == ["filtered", "new"]
+
+    interrupt = False
+    result = await heartbeat.resume()
+    assert result.stats.filtered == 2
+    assert result.digest is None
+    assert calls == [
+        ("fast", "Agent runtime 1"),
+        ("fast", "Agent runtime 2"),
+        ("fast", "Agent runtime 2"),
+    ]
+    assert heartbeat.db.load_checkpoints(run["run_id"])["synthesize"] == {"completed_clusters": {}}
+
+
+async def test_heartbeat_loop_stops_while_waiting(heartbeat) -> None:
+    from xclaw.pipeline.heartbeat import HeartbeatInterrupted
+
+    results = []
+
+    def report(result):
+        results.append(result)
+        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGTERM)
+
+    with pytest.raises(HeartbeatInterrupted, match="SIGTERM"):
+        await asyncio.wait_for(
+            heartbeat.run_forever(interval_minutes=2, on_result=report), timeout=2
+        )
+    assert len(results) == 1
+    assert heartbeat.db.get_pipeline_run(results[0].run_id)["status"] == "completed"
+    assert heartbeat.db.get_latest_resumable_run() is None
+
+
+async def test_resume_recovers_running_row_after_digest_checkpoint(heartbeat, monkeypatch) -> None:
+    db = heartbeat.db
+    record = db.record_pipeline_run
+
+    def crash(run_id, pipeline_type, status, **options):
+        if status == "completed":
+            raise SystemExit("interrupted before final run status")
+        record(run_id, pipeline_type, status, **options)
+
+    monkeypatch.setattr(db, "record_pipeline_run", crash)
+    with pytest.raises(SystemExit, match="before final run status"):
+        await heartbeat.run_once(digest_only=True)
+
+    run = db.get_latest_resumable_run()
+    assert run["status"] == "running"
+    assert db.load_checkpoints(run["run_id"])["digest"] == {"digest_doc_id": None, "path": None}
+
+    def do_not_publish(*args):
+        pytest.fail("The digest checkpoint should skip publishing.")
+
+    monkeypatch.setattr(heartbeat, "_publish_digest", do_not_publish)
+    monkeypatch.setattr(db, "record_pipeline_run", record)
+    result = await heartbeat.resume()
+    assert result.run_id == run["run_id"]
+    assert result.digest is None
+    assert db.get_pipeline_run(result.run_id)["status"] == "completed"
+
+
+async def test_dedup_checkpoint_commits_with_cluster_changes(heartbeat, monkeypatch) -> None:
+    db = heartbeat.db
+    _insert(db, 1)
+    save = db.save_checkpoint
+
+    def fail_dedup(run_id, step_name, state, **kwargs):
+        if step_name == "dedup":
+            raise OSError("checkpoint write failed")
+        save(run_id, step_name, state, **kwargs)
+
+    monkeypatch.setattr(db, "save_checkpoint", fail_dedup)
+    with pytest.raises(OSError, match="checkpoint write failed"):
+        await heartbeat.run_once(digest_only=True)
+
+    run = db.get_latest_resumable_run()
+    assert db.list_raw_items()[0]["cluster_id"] is None
+    assert set(db.load_checkpoints(run["run_id"])) == {"collect"}
