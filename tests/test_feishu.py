@@ -1145,9 +1145,11 @@ def test_websocket_dispatch_and_signal_shutdown(
                         "im.message.receive_v1", f"evt-{kind}-{replay}",
                         {"message": {
                             "message_type": kind, "message_id": f"om_{kind}", "chat_id": "chat",
-                            "content": json.dumps(
-                                {"file_key": "file_key", "file_name": "notes.txt"}
-                            ),
+                            "content": json.dumps({
+                                "image_key": "image_key",
+                                "file_key": "file_key",
+                                "file_name": "notes.txt",
+                            }),
                         }},
                     )
                     client._do_without_validation(payload)
@@ -1178,8 +1180,9 @@ def test_websocket_dispatch_and_signal_shutdown(
     assert "Xclaw 状态" in replies["om_test"]
     assert "已将当前会话绑定" in replies["ou_admin"]
     assert replies["ou_guest"] == "该操作仅限管理员执行。"
-    unsupported = "当前已支持文本、链接和 PDF 文档附件；图片/语音解析暂未开启。"
-    for kind in ("image", "audio", "media"):
+    assert replies["om_image"] == "图片理解尚未启用，请配置 XCLAW_VISION_API_KEY 后使用。"
+    unsupported = "当前已支持文本、链接、PDF 文档和图片分析；语音/视频暂未开启。"
+    for kind in ("audio", "media"):
         assert replies[f"om_{kind}"] == unsupported
     assert replies["om_file"] == "目前仅支持 PDF 文档附件研读入库。"
     assert len(messenger.texts) == len(replies) == 7

@@ -9,13 +9,14 @@ import re
 import signal
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
 from sqlite3 import Error as SQLiteError
 from sqlite3 import IntegrityError
 from typing import TYPE_CHECKING, Any, Protocol
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from pydantic import Field
@@ -29,6 +30,7 @@ from xclaw.config import (
     load_effective_profile,
 )
 from xclaw.llm.embeddings import configured_embeddings
+from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image
 from xclaw.models import DocumentRecord
 from xclaw.pipeline.ingest import IngestError, IngestResult, ingest_pdf_bytes, ingest_url
 from xclaw.pipeline.watchlist import (
@@ -38,9 +40,10 @@ from xclaw.pipeline.watchlist import (
     job_action_row,
     resolve_timezone,
 )
+from xclaw.pipeline.weekly import WeeklyResult, run_weekly_synthesis
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
-from xclaw.storage.vault import MarkdownVault
+from xclaw.storage.vault import MarkdownVault, markdown_body
 from xclaw.tools.knowledge import (
     PROFILE_MAX_LENGTH,
     AddCustomSourceArguments,
@@ -87,6 +90,11 @@ _JOB_COMMANDS = {"/jobs", "/remind", "/watch", "/runjob", "/unjob"}
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"[0-9]{1,19}")
 _MEMORY_MAX_LENGTH = 300
+_IMAGE_PROMPT = (
+    "请用中文分析这张图片。架构图请解释组件、关系和数据流；"
+    "报错截图请提取关键信息并给出排查建议；文章或数据截图请总结要点和可见数据。"
+    "区分可见事实和推测，说明看不清的部分。"
+)
 _SOURCES_USAGE = (
     "用法：/sources [enable|disable|reset 信源ID]\n"
     "/sources add rss <id> <url> [名称]\n"
@@ -163,18 +171,24 @@ def _normalize_incoming_text(text: str) -> str:
     return f"{command} {url}"
 
 
-def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | None:
-    if message_type not in {"text", "post"}:
-        return None
+def _extract_feishu_content(
+    message_type: str, raw_content: str
+) -> tuple[str | None, str | None]:
+    """Return message text and the first image resource key, when present."""
+    if message_type not in {"text", "post", "image"}:
+        return None, None
     try:
         payload = json.loads(raw_content)
     except (ValueError, TypeError):
-        return None
+        return None, None
     if not isinstance(payload, dict):
-        return None
+        return None, None
     if message_type == "text":
         text = payload.get("text")
-        return text if isinstance(text, str) else None
+        return (text if isinstance(text, str) else None), None
+    if message_type == "image":
+        key = payload.get("image_key")
+        return None, (key.strip() or None) if isinstance(key, str) else None
 
     rows = payload.get("content")
     if not isinstance(rows, list):
@@ -186,6 +200,7 @@ def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | N
             [],
         )
     paragraphs = []
+    image_key = None
     for row in rows:
         if not isinstance(row, list):
             continue
@@ -197,8 +212,18 @@ def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | N
                 segments.append(segment["text"])
             elif segment.get("tag") == "a" and isinstance(segment.get("href"), str):
                 segments.append(f" {segment['href'].strip()} ")
+            elif segment.get("tag") == "img" and image_key is None:
+                key = segment.get("image_key")
+                if isinstance(key, str):
+                    image_key = key.strip() or None
         paragraphs.append("".join(segments).strip())
-    return "\n".join(paragraphs).strip() or None
+    if image_key:
+        paragraphs = [paragraph for paragraph in paragraphs if paragraph]
+    return "\n".join(paragraphs).strip() or None, image_key
+
+
+def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | None:
+    return _extract_feishu_content(message_type, raw_content)[0]
 
 
 def _extract_feishu_file(raw_content: str) -> tuple[str, str] | None:
@@ -432,6 +457,17 @@ def build_agent_reply_card(
     return card
 
 
+def build_weekly_card(doc: DocumentRecord, *, note_count: int, days: int) -> dict[str, Any]:
+    text = markdown_body(doc.body_markdown)
+    if text.startswith("# "):
+        text = text.partition("\n")[2].strip()
+    text = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", lambda m: f"`{m[2] or m[1]}`", text)
+    return _markdown_card(
+        f"📊 {doc.title}", f"过去 {days} 天 · {note_count} 篇笔记\n\n{text or doc.summary}",
+        template="indigo",
+    )
+
+
 def build_help_card() -> dict[str, Any]:
     return _markdown_card(
         "🦞 Xclaw 使用帮助",
@@ -440,6 +476,7 @@ def build_help_card() -> dict[str, Any]:
         "- `/memory`：查看长期记忆 · `/memory add <内容>` · `/memory del <ID>`\n"
         "- `/prefix [内容|off|clear]`：查看、设置或清除回复前缀覆盖\n"
         "- `/digest`：查看最新简报 · `/collect`：采集并生成简报\n"
+        "- `/weekly [天数]`：生成趋势周报，默认 7 天，可选 1–90 天\n"
         "- `/bind` / `/unbind`：绑定当前会话或解除简报绑定\n"
         "- `/profile [内容]`：查看或更新兴趣画像\n"
         "- `/sources [enable|disable|reset 信源ID]`：查看或管理信源\n"
@@ -448,6 +485,7 @@ def build_help_card() -> dict[str, Any]:
         "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
         "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
         "- 直接发送 PDF 文件：研读并归档到知识库\n"
+        "- 直接发送图片或图文消息：分析图片，可在同一会话继续追问\n"
         "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖\n\n"
         "直接说「明天早上 9 点提醒我投递简历」或「每天 9 点帮我关注 LangGraph 最新动态」。\n"
         "- `/jobs`：查看当前会话的提醒和主题关注\n"
@@ -750,6 +788,15 @@ class FeishuBotService:
         self._send_card(target, build_digest_card(result))
         return True
 
+    def push_weekly(self, result: WeeklyResult, *, chat_id: str | None = None) -> bool:
+        target = self._digest_target(chat_id)
+        if result.digest is None or not target:
+            return False
+        self._send_card(
+            target, build_weekly_card(result.digest, note_count=result.note_count, days=result.days)
+        )
+        return True
+
     def push_source_alerts(self, result: DigestResult, *, chat_id: str | None = None) -> bool:
         if not result.source_errors:
             return False
@@ -824,8 +871,60 @@ class FeishuBotService:
         if not message_id or self._mark_seen(message_id):
             return False
         await self._send_text(
-            message_id, "当前已支持文本、链接和 PDF 文档附件；图片/语音解析暂未开启。"
+            message_id, "当前已支持文本、链接、PDF 文档和图片分析；语音/视频暂未开启。"
         )
+        return True
+
+    async def handle_image_message(
+        self, *, chat_id: str, message_id: str, image_key: str, prompt: str = "",
+        sender_open_id: str = "",
+    ) -> bool:
+        if not message_id or not image_key or self._mark_seen(message_id):
+            return False
+        if not has_api_key(self._settings.vision_api_key):
+            await self._send_text(
+                message_id, "图片理解尚未启用，请配置 XCLAW_VISION_API_KEY 后使用。"
+            )
+            return True
+
+        chat_id = chat_id.strip()
+        prompt = _MENTION_RE.sub(" ", prompt).strip()
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock()) if chat_id else nullcontext()
+        async with lock:
+            placeholder = None
+            try:
+                placeholder = await asyncio.to_thread(
+                    self._messenger.reply_card, message_id,
+                    build_thinking_card("正在下载并解析图片..."),
+                )
+            except Exception:
+                logger.warning("Could not send Feishu image thinking card", exc_info=True)
+
+            analysis = None
+            try:
+                data = await asyncio.to_thread(
+                    self._messenger.download_message_resource, message_id, image_key,
+                    resource_type="image", max_bytes=_MAX_IMAGE_BYTES,
+                )
+                analysis = await analyze_image(
+                    data, prompt=prompt or _IMAGE_PROMPT, settings=self._settings, db=self._db,
+                    run_id=f"vision-{uuid4().hex[:12]}",
+                )
+            except IngestError as error:
+                text = f"图片下载失败：{error}"
+            except Exception as error:
+                logger.warning("Feishu image analysis failed (%s)", type(error).__name__)
+                text = "暂时无法分析这张图片，请确认格式和大小后重试。"
+            else:
+                text = analysis
+
+            await self._finish_thinking_card(
+                message_id, placeholder, getattr(self._messenger, "patch_card", None),
+                build_agent_reply_card(text), text,
+            )
+            if analysis is not None and chat_id:
+                question = f"[图片] {prompt or '分析这张图片'}"
+                await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, analysis)
         return True
 
     async def handle_text_message(
@@ -840,7 +939,7 @@ class FeishuBotService:
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
         admin_command = (
-            cmd in {"/bind", "/unbind", "/collect"}
+            cmd in {"/bind", "/unbind", "/collect", "/weekly"}
             or (cmd in {"/profile", "/prefix"} and bool(argument))
             or (
                 cmd == "/sources" and bool(argument)
@@ -852,6 +951,8 @@ class FeishuBotService:
         elif cmd == "/collect":
             await self._send_text(message_id, "正在触发采集与情报漏斗，完成后自动推送结果...")
             self._schedule(self._collect(chat_id, message_id))
+        elif cmd == "/weekly":
+            await self._schedule_weekly(chat_id, message_id, argument)
         elif cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned):
             url = argument if cmd == "/ingest" else cleaned
             if not url:
@@ -1234,6 +1335,40 @@ class FeishuBotService:
                     f"采集完成，共采集 {result.stats.fetched} 条，本轮没有新增研读笔记。",
                 )
 
+    async def _schedule_weekly(self, chat_id: str, message_id: str, argument: str) -> None:
+        if argument and not re.fullmatch(r"[0-9]{1,2}", argument):
+            await self._send_text(message_id, "用法：/weekly [天数]，天数须为 1–90。")
+            return
+        days = int(argument) if argument else 7
+        if not 1 <= days <= 90:
+            await self._send_text(message_id, "用法：/weekly [天数]，天数须为 1–90。")
+            return
+        await self._send_text(
+            message_id, f"正在汇总过去 {days} 天知识库笔记生成趋势周报，完成后自动推送..."
+        )
+        self._schedule(self._weekly(chat_id, message_id, days))
+
+    async def _weekly(self, chat_id: str, message_id: str, days: int) -> None:
+        try:
+            result = await run_weekly_synthesis(
+                self._db, self._vault, self._settings, router=self._router,
+                embed_provider=self._embed_provider, days=days,
+            )
+            if result.digest is None:
+                await self._send_text(message_id, f"过去 {days} 天没有知识库笔记可供汇总。")
+            elif chat_id:
+                await asyncio.to_thread(self.push_weekly, result, chat_id=chat_id)
+            else:
+                await self._send_reply_card(
+                    message_id,
+                    build_weekly_card(
+                        result.digest, note_count=result.note_count, days=result.days
+                    ),
+                )
+        except Exception as error:
+            logger.warning("Feishu weekly synthesis or delivery failed (%s)", type(error).__name__)
+            await self._send_text(message_id, "趋势周报暂未送达，请查看服务日志后重试。")
+
     async def _reply_rag_answer(self, question: str, message_id: str) -> None:
         try:
             grounded = await self._run_rag_answer(question)
@@ -1313,7 +1448,17 @@ class FeishuBotService:
                 cited_docs.append(doc)
                 if len(cited_docs) == 5:
                     break
-        card = self._prepare_card(build_agent_reply_card(text, cited_docs))
+        await self._finish_thinking_card(
+            message_id, placeholder_id, patch_card, build_agent_reply_card(text, cited_docs), text
+        )
+        if answered and chat_id:
+            await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, text)
+
+    async def _finish_thinking_card(
+        self, message_id: str, placeholder_id: str | None,
+        patch_card: Callable[[str, dict[str, Any]], None] | None, card: dict[str, Any], text: str,
+    ) -> None:
+        card = self._prepare_card(card)
         if placeholder_id and callable(patch_card):
             card["config"]["update_multi"] = True
             try:
@@ -1327,8 +1472,6 @@ class FeishuBotService:
                     await self._send_text(message_id, text)
         else:
             await asyncio.to_thread(self._messenger.reply_card, message_id, card)
-        if answered and chat_id:
-            await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, text)
 
     async def _run_agent(
         self,
@@ -1670,7 +1813,7 @@ def _serve_on_loop(
         if message is None or not message.message_id:
             return
         message_type = message.message_type
-        if message_type in {"image", "audio", "media"}:
+        if message_type in {"audio", "media"}:
             service._schedule(service.handle_unsupported_media(message_id=message.message_id))
             return
         sender_id = getattr(getattr(event, "sender", None), "sender_id", None)
@@ -1686,6 +1829,14 @@ def _serve_on_loop(
                 service._schedule(
                     service.handle_file_message(file_key=key, file_name=name, **metadata)
                 )
+        elif message_type in {"image", "post"}:
+            text, image_key = _extract_feishu_content(message_type, message.content or "")
+            if image_key:
+                service._schedule(
+                    service.handle_image_message(image_key=image_key, prompt=text or "", **metadata)
+                )
+            elif text is not None:
+                service._schedule(service.handle_text_message(text=text, **metadata))
         else:
             text = _extract_feishu_message_text(message_type, message.content or "")
             if text is not None:

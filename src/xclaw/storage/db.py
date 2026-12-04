@@ -1212,6 +1212,21 @@ class Database:
             row = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
         return _document_from_row(row)
 
+    def list_notes_since(self, since_utc_iso: str, *, limit: int = 60) -> list[DocumentRecord]:
+        """Return synthesis notes created at or after the cutoff, newest first."""
+        since = _iso(datetime.fromisoformat(since_utc_iso))
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM documents
+                WHERE doc_tier = 'note' AND created_at >= ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (since, max(0, limit)),
+            ).fetchall()
+        return [doc for row in rows if (doc := _document_from_row(row)) is not None]
+
     def find_note_by_url(self, normalized_url: str) -> DocumentRecord | None:
         with self.connect() as conn:
             row = conn.execute(

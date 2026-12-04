@@ -541,6 +541,68 @@ def digest(
 
 
 @app.command()
+def weekly(
+    days: Annotated[int, typer.Option("--days", min=1, max=90, help="Note lookback in days.")] = 7,
+    push_feishu: Annotated[
+        bool, typer.Option("--push-feishu", help="Send the report to the bound Feishu chat.")
+    ] = False,
+) -> None:
+    """Synthesize recent knowledge notes into a weekly trend report."""
+    with _pipeline_errors():
+        from xclaw.pipeline.weekly import run_weekly_synthesis
+
+        settings, db, vault = _load_runtime()
+        result = asyncio.run(run_weekly_synthesis(db, vault, settings, days=days))
+        if result.digest is None:
+            console.print(f"No knowledge notes found in the past {days} days.")
+            return
+        console.print(f"Weekly: {vault.vault_dir / result.digest.vault_path}", markup=False)
+        console.print(f"{result.note_count} notes, {result.indexed_vectors} new chunk vectors.")
+        if push_feishu:
+            from xclaw.channels.feishu import FeishuBotService, LarkAPIMessenger
+
+            app_id = settings.feishu_app_id.strip()
+            app_secret = settings.feishu_app_secret.strip()
+            if not app_id or not app_secret:
+                raise ValueError("Configure XCLAW_FEISHU_APP_ID and XCLAW_FEISHU_APP_SECRET.")
+            messenger = LarkAPIMessenger(app_id, app_secret, timeout=settings.http_timeout_seconds)
+            if not FeishuBotService(db, settings, messenger, vault=vault).push_weekly(result):
+                raise ValueError(
+                    "Bind a Feishu chat with /bind or set XCLAW_FEISHU_DEFAULT_CHAT_ID."
+                )
+            console.print("Weekly report sent to Feishu.")
+
+
+@app.command()
+def sync_vault(
+    remote: Annotated[str | None, typer.Option("--remote", help="Vault Git remote URL.")] = None,
+    branch: Annotated[str | None, typer.Option("--branch", help="Vault Git branch.")] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Count vault changes without committing or pushing.")
+    ] = False,
+) -> None:
+    """Commit the vault in its own Git repository and synchronize with its remote."""
+    with _pipeline_errors():
+        from xclaw.storage.vault_sync import sync_vault_git
+
+        settings = Settings()
+        result = sync_vault_git(
+            settings.vault_dir,
+            remote_url=settings.vault_git_remote if remote is None else remote,
+            branch=settings.vault_git_branch if branch is None else branch,
+            dry_run=dry_run,
+        )
+        if result.dry_run:
+            console.print(f"Dry run: {result.changed_files} changed file(s).")
+        elif result.committed:
+            console.print(f"Committed {result.changed_files} file(s) at {result.commit_sha}.")
+        else:
+            console.print("No new vault changes to commit.")
+        if result.pushed:
+            console.print(f"Synced {result.branch} with {result.remote}.", markup=False)
+
+
+@app.command()
 def run_heartbeat(
     loop: Annotated[bool, typer.Option("--loop", help="Repeat on an interval.")] = False,
     interval: Annotated[

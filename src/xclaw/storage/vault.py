@@ -68,6 +68,15 @@ def _markdown(frontmatter: dict[str, Any], body: str) -> str:
     return f"---\n{yaml_block}\n---\n\n{body}\n"
 
 
+def markdown_body(markdown: str) -> str:
+    """Return Markdown content without its optional YAML frontmatter."""
+    if markdown.startswith("---\n"):
+        _, separator, body = markdown[4:].partition("\n---\n")
+        if separator:
+            return body.strip()
+    return markdown.strip()
+
+
 def _wiki_link(doc_id: str, vault_path: str) -> str:
     path = PurePosixPath(vault_path.replace("\\", "/"))
     if not path.name or path.stem == doc_id:

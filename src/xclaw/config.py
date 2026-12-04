@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # Storage & config paths
     data_dir: Path = Field(default=Path("./data"))
     vault_dir: Path = Field(default=Path("./vault"))
+    vault_git_remote: str = ""
+    vault_git_branch: str = "main"
     sources_config: Path = Field(default=Path("./config/sources.yaml"))
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None
@@ -56,6 +58,11 @@ class Settings(BaseSettings):
     embed_base_url: str = "https://api.siliconflow.cn/v1"
     embed_api_key: str = ""
     embed_model: str = "BAAI/bge-m3"
+
+    vision_base_url: str = "https://api.siliconflow.cn/v1"
+    vision_api_key: str = ""
+    vision_model: str = "Qwen/Qwen3-VL-30B-A3B-Instruct"
+    vision_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
 
     dedup_similarity_threshold: float = Field(default=0.86, gt=0, le=1)
     dedup_window_days: int = Field(default=7, ge=1)
