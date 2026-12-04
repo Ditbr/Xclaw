@@ -423,6 +423,182 @@
 
 ---
 
+### FIX-023: 线上未配置 DeepSeek 模型单价，Dashboard 成本统计全为 `$0.0`
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-04
+* **影响位置**：`/opt/xclaw/.env`、`.env.example`、`src/xclaw/llm/router.py`
+* **现象与复现**：
+  * 2026-12-04 晨检 `/api/overview` 显示已累计 `258` 次调用、`653,299 tokens`，但 `cost_usd: 0.0`、`unpriced_calls: 258`。
+* **根因分析**：
+  * 服务器 `/opt/xclaw/.env` 未填写 `XCLAW_L1/L2_INPUT/OUTPUT_USD_PER_MILLION`，导致 `ModelRouter` 无法计算费用并标记为未定价调用。
+* **拟定修复方案**：
+  1. 在 `.env.example` 补充 DeepSeek V4.1-Flash（`deepseek-flash`）官方峰值单价参考（`$0.30 / 1M` 输入、`$1.20 / 1M` 输出，作为保守上界）。
+  2. 在阿里云 ECS `/opt/xclaw/.env` 写入单价配置并重建容器，验证后续新 Trace 自动产出非零 `cost_usd`。
+* **验证计划**：
+  * 触发一次容器内 LLM 调用，查询 `/api/traces` 确认新调用 `cost_usd > 0`。
+* **修复结果**：提交 `8e229e1` 更新 `.env.example`；已在阿里云 ECS `/opt/xclaw/.env` 写入 DeepSeek 峰值单价（`$0.30 / $1.20`）并重启容器。线上实测 `/api/overview` 已记录非零 `cost_usd: 0.0006762`（后续新 Trace 均正常计费，历史未定价调用保留计数 `unpriced_calls: 263`）。
+
+---
+
+### FIX-024: Heartbeat 发布 Digest 后未对日报分块做向量索引，导致向量覆盖率持续跌破 100%
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/pipeline/heartbeat.py:218-253`
+* **现象与复现**：
+  * 2026-12-04 晨检 `/api/overview` 显示 `searchable_chunks: 438`、`embedded_chunks: 421`、`vector_coverage: 0.961`（缺失 17 个分块）。
+* **根因分析**：
+  * `Heartbeat._execute()` 在调用 `_publish_digest()` **之前**仅对 `[note.doc_id for note in notes]` 执行了 `index_document_chunks()`，随后 `_publish_digest()` 写入的 `digest-{run_id}` 分块从未被向量化。
+* **拟定修复方案**：
+  1. 将 `index_document_chunks()` 移至 `_publish_digest()` 之后（或补充对 `digest.doc_id` 的向量索引），使每轮新生成的笔记与日报分块一并完成向量化。
+  2. 在 `tests/test_heartbeat.py` 补充回归单测，断言跑完 `Heartbeat.run_once()` 后笔记与日报向量覆盖率均为 `100%`。
+  3. 线上部署后执行一次 `xclaw index-vectors` 回填历史 17 个日报分块。
+* **验证计划**：
+  * `.venv/bin/pytest -q tests/test_heartbeat.py` 通过；线上 `/api/overview` 确认 `vector_coverage == 1.0`。
+* **修复结果**：提交 `8e229e1` 将 `index_document_chunks` 移至 `_publish_digest()` 之后并同时索引笔记与日报分块，新增回归单测通过（全量 300 passed）。线上部署并执行 `xclaw index-vectors` 回填历史 17 个分块后，`/api/overview` 实测 `searchable_chunks: 438`、`embedded_chunks: 438`、`vector_coverage: 1.0`。
+
+---
+
+### FIX-025: 定时日报推送未绑定目标会话且反馈飞轮尚未启用
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-04
+* **影响位置**：`/opt/xclaw/data/xclaw.db`（`app_settings`）、`src/xclaw/channels/feishu.py`
+* **现象与复现**：
+  * 2026-12-04 晨检发现 `bound_chat: False` 且 `feedback: {like: 0, dislike: 0, bookmark: 0}`，过夜新生成的 5 份日报未主动推送至飞书，反馈闭环暂无样本。
+* **根因分析**：
+  * 飞书私聊尚未执行 `/bind`，`app_settings["feishu_digest_chat_id"]` 为空；且 `/digest` 回发的已存简报卡缺少交互引导。
+* **拟定修复方案**：
+  1. 将当前飞书私聊会话（`oc_53fa877f16356dfd3855a3015ae435ab`）写入线上 `app_settings["feishu_digest_chat_id"]`，立即开启每 6 小时定时日报主动推送（可随时 `/unbind` 取消）。
+  2. 后续收到推送日报卡片后点击 👍/👎 按钮即可正式启动 L1 偏好与检索排序反馈飞轮。
+* **验证计划**：
+  * 校验线上 `app_settings["feishu_digest_chat_id"]` 已生效，确认 `get_system_status` 返回 `bound_digest_chat: True`。
+* **修复结果**：已在线上 `app_settings["feishu_digest_chat_id"]` 绑定当前飞书私聊会话（`oc_53fa877f16356dfd3855a3015ae435ab`），定时日报与信源异常告警将自动推送到该私聊（可随时发 `/unbind` 解绑）；后续在推送卡片点击 👍/👎 即自动驱动反馈飞轮。
+
+---
+
+### FIX-026: 信源采集偶发失败静默跳过，缺少飞书异常告警
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/pipeline/heartbeat.py`、`src/xclaw/channels/feishu.py`
+* **现象与复现**：
+  * 2026-12-04 晨检发现 `run_id=51705f0c8b56`（21:12 UTC）中 `arxiv-ai-agents` 返回 `HTTP 429 Unknown Error`，但整轮流水线静默完成，飞书未收到任何异常通知。
+* **根因分析**：
+  * `Heartbeat._collect()` 虽已将失败信息写入 `collect` Checkpoint 的 `sources` 字段，但 `DigestResult` 未暴露失败信源列表，飞书推送逻辑仅在 `result.notes` 非空时发日报，未对采集失败发告警。
+* **拟定修复方案**：
+  1. 在 `DigestResult` 新增 `source_errors: list[dict[str, str]]` 字段，自动汇总本轮 `collect["sources"]` 中 `error` 非空的失败信源。
+  2. 在 `build_digest_card()` 附带失败信源摘要，并新增 `build_source_alert_card()` 与 `FeishuBotService.push_source_alerts()`；在 `deliver_digest` 及 `/collect` 回调中，即使本轮无新笔记产出，只要存在采集失败就向绑定会话推送告警卡片。
+* **验证计划**：
+  * 在 `tests/test_heartbeat.py` 与 `tests/test_feishu.py` 补充失败信源采集告警的离线回归测试。
+* **修复结果**：提交 `8e229e1` 在 `DigestResult` 新增 `source_errors`（断点续传时保留），日报卡片附带失败信源警告，且无新笔记轮次或手动 `/collect` 出现失败信源时会主动推送 `⚠️ 信源采集异常告警` 卡片。全量 300 项离线测试通过并已部署上线。
+
+---
+
+### FIX-027: 线上 SQLite 缺少每日自动热备份轮转与域名 HTTPS 访问
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/storage/backup.py`、`src/xclaw/cli.py`、阿里云 ECS crontab / Nginx
+* **现象与复现**：
+  * 线上目前仅存在单份 `/opt/xclaw/data/xclaw.db`，无自动化 WAL 安全热备与保留策略；Dashboard 仅通过本机 SSH 隧道访问，尚未配置域名 HTTPS + Basic Auth。
+* **根因分析**：
+  * 首次上线优先验证核心服务与飞书链路，尚未落地定时备份命令及域名反代。
+* **拟定修复方案**：
+  1. 新增 `xclaw backup --output-dir <dir> --keep 7`：使用 Python 标准库 `sqlite3.Connection.backup()` 执行在线 WAL 安全热备，校验 `PRAGMA quick_check`，并与 `vault/` 打包成带日期戳的 `.tar.gz`，自动轮转保留最近 7 份。
+  2. 在阿里云 ECS 配置每日 `03:00 CST` 定时备份 cron 并现场试跑一份校验完整性。
+  3. 域名 HTTPS + Basic Auth 待提供已备案域名及 Nginx 安装方式后再行配置（不影响定时备份落地）。
+* **验证计划**：
+  * `tests/test_storage.py` 覆盖热备、完整性校验与旧备份轮转；ECS 现场执行一次 `xclaw backup` 并校验压缩包内数据库 `PRAGMA integrity_check` 为 `ok`。
+* **修复结果**：提交 `8e229e1` 新增 `src/xclaw/storage/backup.py` 与 `xclaw backup` 命令，单测覆盖 WAL 并发写入热备、权限 `0600` 与旧备份轮转（全量 300 passed）。阿里云 ECS 已配置每日 `03:00 CST` 自动热备 cron（保留 7 份）与 logrotate，现场产出 `xclaw-backup-20261204-010525.tar.gz`（146 个条目），解压验证 `PRAGMA integrity_check == [('ok',)]`。（注：域名 HTTPS + Basic Auth 待提供已备案域名后按 `docs/deploy.md` 启用。）
+
+---
+
+### FIX-028: 飞书普通问答多工具等待期间无“思考中”占位卡片与原地刷新
+* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/channels/feishu.py`
+* **现象与复现**：
+  * 复杂问题触发 2–3 次工具调用（耗时 10–25 秒）时，聊天窗口全程静默，用户无从得知机器人正在检索还是异常卡死。
+* **根因分析**：
+  * 仅 `/collect`、`/ingest`、`/runjob` 会先发送文本占位提示，普通多轮 `AgentLoop` 对话待整轮完成后才一次性 `reply_card`。
+* **拟定修复方案**：
+  1. 在 `LarkAPIMessenger` 补充 `patch_card(message_id, card)`（调用飞书 `im.v1.message.patch`），普通问答先秒回“正在思考与检索中…”占位卡片，工具推进或完成后原地更新为最终回答卡片（失败则回退常规回复）。
+* **验证计划**：
+  * 离线单测覆盖占位发送、原地 `patch_card` 更新及降级兜底路径。
+* **修复结果**：待排期修复。
+
+---
+
+### FIX-029: 飞书尚不支持多模态输入（图片、PDF 文档附件、语音消息）
+* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/channels/feishu.py`、`src/xclaw/pipeline/ingest.py`
+* **现象与复现**：
+  * 在飞书直接发送论文 PDF 附件、报错截图或语音消息时，`on_message` 会忽略非 `text`/`post` 类型消息。
+* **根因分析**：
+  * `_extract_feishu_message_text()` 目前仅解析 `text` 与 `post` 消息，未接入飞书文件/图片资源下载与解析管线。
+* **拟定修复方案**：
+  1. 优先支持飞书 `file` 类型 PDF 附件：通过 `im.v1.message_resource.get` 安全限大小下载 → 提取文本 → 走 L2 研读入库并回发知识卡片。
+  2. 按需扩展图片（调用支持视觉的模型）与语音转写。
+* **验证计划**：
+  * 离线单测覆盖 PDF 附件提取、大小上限防御与入库闭环。
+* **修复结果**：待排期修复。
+
+---
+
+### FIX-030: 飞书内不支持动态新增自定义信源，且缺跨会话长期个人记忆
+* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/storage/db.py`、`src/xclaw/tools/knowledge.py`、`src/xclaw/channels/feishu.py`
+* **现象与复现**：
+  * `/sources` 仅能开关 `config/sources.yaml` 中已有信源，无法在飞书里动态添加新的 RSS 博客或 GitHub 仓库；`chat_messages` 仅保存最近 12 条滑动窗口，`/clear` 后长期背景偏好易丢失。
+* **根因分析**：
+  * Docker 中 `/app/config` 为只读挂载，尚无 SQLite 持久化的自定义信源表与结构化长期记忆表。
+* **拟定修复方案**：
+  1. 支持在 SQLite `sources` 表持久化用户通过飞书新增的自定义 RSS / GitHub 信源（带 SSRF 与格式校验），由 Heartbeat 自动合并采集。
+  2. 增加轻量 `user_memories` 表及 `remember_fact` / `forget_fact` 工具，将用户长期技术栈/目标背景注入系统提示词，与 `/clear` 会话清空解耦。
+* **验证计划**：
+  * 离线单测覆盖自定义信源增删查采闭环与长期记忆跨 `/clear` 持久化。
+* **修复结果**：待排期修复。
+
+---
+
+### FIX-031: 飞书运维指令缺少 `open_id` 管理员白名单隔离
+* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/config.py`、`src/xclaw/channels/feishu.py`
+* **现象与复现**：
+  * 若将机器人拉入多人讨论群，群内任意成员均可执行 `/profile`、`/sources disable`、`/bind`、`/prefix` 等全局写操作。
+* **根因分析**：
+  * 当前默认单人使用，未校验消息发送者 `sender_id.open_id` 是否属于配置的管理员列表。
+* **拟定修复方案**：
+  1. 新增可选配置 `XCLAW_FEISHU_ADMIN_OPEN_IDS`（逗号分隔，空值时保持单人默认全放行）。
+  2. 当配置非空时，对写操作指令（`/bind`、`/unbind`、`/profile <new>`、`/sources enable|disable|reset`、`/prefix <new>`、`/collect`）与对应工具做管理员鉴权。
+* **验证计划**：
+  * 离线单测覆盖白名单为空放行、管理员放行、非管理员拒绝写操作但允许正常问答。
+* **修复结果**：待排期修复。
+
+---
+
+### FIX-032: Web Dashboard 尚未展示 Stage 7 新模块数据
+* **状态**：`OPEN` | **优先级**：`P3` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/observability/queries.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/index.html`
+* **现象与复现**：
+  * Dashboard 目前仅展示 Stage 5 的信源、漏斗、Runs、Traces、Documents 与检索，看不到 `watch_jobs` 定时追踪任务、飞书会话活跃度与手动 `ingest` 记录。
+* **根因分析**：
+  * Stage 7 聚焦飞书端与检索工具升级，尚未同步扩展只读 Observability 视图。
+* **拟定修复方案**：
+  1. 在只读 API 新增 `/api/jobs`（脱敏展示定时追踪与提醒状态）并在 `/api/overview` 补充 `watch_jobs_count`、`chat_sessions_count`、`manual_ingests_count`。
+  2. 在 `index.html` 增加定时任务卡片面板。
+* **验证计划**：
+  * `tests/test_observability.py` 覆盖新增只读接口鉴权与返回字段。
+* **修复结果**：待排期修复。
+
+---
+
+### FIX-033: 离线 Eval 缺少 Agent Tool-Use 轨迹评测（Trajectory Eval）
+* **状态**：`OPEN` | **优先级**：`P3` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/evals/`、`evals/`、`docs/benchmark.md`
+* **现象与复现**：
+  * `xclaw eval` 当前仅覆盖 Track A（漏斗去重/分诊）与 Track B（混合检索/多跳 RAG），尚未量化评测 Stage 7 新增的 16 个 Agent 工具调用准确率、SSRF 拦截率与强制实时搜索遵守率。
+* **根因分析**：
+  * Eval 体系建于 Stage 5，尚未随 Stage 7 工具链扩展新增 Track C。
+* **拟定修复方案**：
+  1. 设计离线 Track C（Tool-Use Trajectory Eval）：覆盖工具路由选择、参数合法性、SSRF 攻击样本拦截、URL 紧粘中文解析与定时任务调度正确率，并接入 `xclaw eval` 输出至 `docs/benchmark.md`。
+* **验证计划**：
+  * `xclaw eval trajectory --mode offline` 稳定产出可复现指标表并纳入单元测试。
+* **修复结果**：待排期修复。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown
