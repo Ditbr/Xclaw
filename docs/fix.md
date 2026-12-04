@@ -569,7 +569,7 @@
 ---
 
 ### FIX-032: Web Dashboard 尚未展示 Stage 7 新模块数据
-* **状态**：`OPEN` | **优先级**：`P3` | **发现日期**：2026-12-04
+* **状态**：`VERIFIED` | **优先级**：`P3` | **发现日期**：2026-12-04
 * **影响位置**：`src/xclaw/observability/queries.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/index.html`
 * **现象与复现**：
   * Dashboard 目前仅展示 Stage 5 的信源、漏斗、Runs、Traces、Documents 与检索，看不到 `watch_jobs` 定时追踪任务、飞书会话活跃度与手动 `ingest` 记录。
@@ -580,13 +580,13 @@
   2. 在 `index.html` 增加定时任务卡片面板。
 * **验证计划**：
   * `tests/test_observability.py` 覆盖新增只读接口鉴权与返回字段。
-* **修复结果**：待排期修复。
+* **修复结果**：提交 `783f871` 扩展只读 `/api/overview`（`watch_jobs_active/total`、`chat_sessions_count`、`chat_messages_count`、`custom_sources_count`、`user_memories_count`、`manual_ingests_count`，对旧库缺表安全回退 0），新增鉴权只读接口 `/api/jobs`（`chat_id_masked` 脱敏），并在 `index.html` 增加定时任务面板（JS 通过 `node --check`）。线上实测 `/api/jobs` 无 Token 返回 `401`、带 Bearer Token 返回 `200`，前端与接口全绿（`339 passed`）。
 
 ---
 
 ### FIX-033: 离线 Eval 缺少 Agent Tool-Use 轨迹评测（Trajectory Eval）
-* **状态**：`OPEN` | **优先级**：`P3` | **发现日期**：2026-12-04
-* **影响位置**：`src/xclaw/evals/`、`evals/`、`docs/benchmark.md`
+* **状态**：`VERIFIED` | **优先级**：`P3` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/evals/track_c.py`、`evals/datasets/track_c_trajectories.jsonl`、`src/xclaw/evals/cli.py`、`src/xclaw/evals/report.py`、`docs/benchmark.md`
 * **现象与复现**：
   * `xclaw eval` 当前仅覆盖 Track A（漏斗去重/分诊）与 Track B（混合检索/多跳 RAG），尚未量化评测 Stage 7 新增的 16 个 Agent 工具调用准确率、SSRF 拦截率与强制实时搜索遵守率。
 * **根因分析**：
@@ -595,7 +595,7 @@
   1. 设计离线 Track C（Tool-Use Trajectory Eval）：覆盖工具路由选择、参数合法性、SSRF 攻击样本拦截、URL 紧粘中文解析与定时任务调度正确率，并接入 `xclaw eval` 输出至 `docs/benchmark.md`。
 * **验证计划**：
   * `xclaw eval trajectory --mode offline` 稳定产出可复现指标表并纳入单元测试。
-* **修复结果**：待排期修复。
+* **修复结果**：提交 `783f871` 新增 Track C 数据集（34 例，覆盖 `ssrf_guardrails` 7/7、`url_and_post_parsing` 5/5、`admin_isolation` 10/10、`schedule_engine` 7/7、`agent_trajectories` 5/5）并接入 `xclaw eval trajectory` / `xclaw eval all`，重跑生成三轨 `docs/benchmark.md`（Track C **34/34 = 100.0%**）。本地全量 **339 passed**，阿里云生产容器内实跑 `xclaw eval trajectory --mode offline` 同样 **34/34（100.0%）** 通过。
 
 ---
 
