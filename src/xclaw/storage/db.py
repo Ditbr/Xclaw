@@ -460,6 +460,13 @@ class Database:
             ).fetchone()
             return bool(row["enabled"])
 
+    def get_source_enabled_overrides(self) -> dict[str, bool]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, enabled_override FROM sources WHERE enabled_override IS NOT NULL"
+            )
+            return {row["id"]: bool(row["enabled_override"]) for row in rows}
+
     def set_source_enabled(self, source: SourceConfig, override: bool | None) -> None:
         """Update the local override, or restore the configured default."""
         with self.connect() as conn:

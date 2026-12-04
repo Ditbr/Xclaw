@@ -5,6 +5,8 @@ import json
 import signal
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from test_agent import ScriptedRouter, call_chunks, choice
@@ -13,7 +15,12 @@ from test_rag import ScriptedRouter as RAGRouter
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.channels import feishu
 from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_digest_card
-from xclaw.config import FEISHU_DIGEST_CHAT_KEY, FEISHU_REPLY_PREFIX_KEY, Settings
+from xclaw.config import (
+    FEISHU_DIGEST_CHAT_KEY,
+    FEISHU_REPLY_PREFIX_KEY,
+    PROFILE_OVERRIDE_KEY,
+    Settings,
+)
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig, SourceType
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.pipeline.ingest import FetchedPage, IngestError, IngestResult
@@ -42,6 +49,19 @@ class Messenger:
         self.texts.append((message_id, text))
 
 
+class PatchingMessenger(Messenger):
+    def __init__(self):
+        super().__init__()
+        self.patches = []
+
+    def reply_card(self, message_id, card):
+        super().reply_card(message_id, card)
+        return "om_placeholder"
+
+    def patch_card(self, message_id, card):
+        self.patches.append((message_id, card))
+
+
 @pytest.fixture
 def workspace(tmp_path):
     settings = Settings(
@@ -51,6 +71,7 @@ def workspace(tmp_path):
         sources_config=tmp_path / "sources.yaml",
         profile_path=tmp_path / "profile.md",
         feishu_default_chat_id=" default-chat ",
+        feishu_admin_open_ids="",
         embed_api_key="",
         retrieval_time_decay_weight=0,
     )
@@ -387,7 +408,7 @@ async def test_turns_serialize_per_chat_while_other_chats_continue(workspace, mo
     started, release = asyncio.Event(), asyncio.Event()
     calls = []
 
-    async def run(chat_id, question):
+    async def run(chat_id, question, **kwargs):
         calls.append(question)
         if question == "first":
             started.set()
@@ -471,6 +492,129 @@ async def test_assistant_only_persists_delivered_turns_with_chat_ids(workspace, 
     assert not db.list_recent_chat_messages("")
 
 
+async def test_thinking_card_waits_for_progress_before_final_patch(workspace, monkeypatch):
+    db, settings, _ = workspace
+    settings.feishu_reply_prefix = "🔔 Xclaw"
+    messenger = PatchingMessenger()
+    router = ScriptedRouter([
+        call_chunks("get_system_status", "{}", "status"),
+        call_chunks("list_recent_items", "{}", "recent"),
+        [choice({"content": "运行正常。"}, "stop")],
+    ])
+    service = FeishuBotService(db, settings, messenger, router=router)
+    loop = asyncio.get_running_loop()
+    progress_started, agent_finished = asyncio.Event(), asyncio.Event()
+    release_progress = Event()
+    run_agent = service._run_agent
+    patch_card = messenger.patch_card
+
+    async def run(*args, **kwargs):
+        assert messenger.replies == [("om_question", feishu.build_thinking_card())]
+        result = await run_agent(*args, **kwargs)
+        agent_finished.set()
+        return result
+
+    def patch(message_id, card):
+        if card["header"]["title"]["content"] == "⏳ Xclaw 思考中":
+            loop.call_soon_threadsafe(progress_started.set)
+            assert release_progress.wait(timeout=5)
+        patch_card(message_id, card)
+
+    monkeypatch.setattr(service, "_run_agent", run)
+    monkeypatch.setattr(messenger, "patch_card", patch)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        task = group.create_task(service.handle_text_message(
+            chat_id="chat", message_id="om_question", text="运行状态如何？"
+        ))
+        try:
+            await progress_started.wait()
+            await agent_finished.wait()
+            assert not task.done()
+            assert not messenger.patches
+        finally:
+            release_progress.set()
+
+    [(_, placeholder)] = messenger.replies
+    assert placeholder["config"]["update_multi"] is True
+    assert placeholder["elements"] == [{"tag": "markdown", "content": "正在思考与检索中..."}]
+    assert [message_id for message_id, _ in messenger.patches] == ["om_placeholder"] * 2
+    progress, final = [card for _, card in messenger.patches]
+    assert progress["elements"] == [{"tag": "markdown", "content": "正在调用 get_system_status..."}]
+    assert final["config"]["update_multi"] is True
+    assert [element["content"] for element in final["elements"]] == ["🔔 Xclaw", "运行正常。"]
+    assert db.list_recent_chat_messages("chat")[-1]["content"] == "运行正常。"
+
+
+@pytest.mark.parametrize("failure", ["no-id", "send-placeholder", "patch", "patch-and-reply"])
+async def test_thinking_card_delivery_fallback(workspace, monkeypatch, caplog, failure):
+    db, settings, _ = workspace
+    settings.feishu_reply_prefix = "前缀"
+    messenger = PatchingMessenger()
+    reply_card = messenger.reply_card
+
+    def reply(message_id, card):
+        thinking = card["header"]["title"]["content"] == "⏳ Xclaw 思考中"
+        if (thinking and failure == "send-placeholder") or (
+            not thinking and failure == "patch-and-reply"
+        ):
+            raise RuntimeError("offline reply failure")
+        result = reply_card(message_id, card)
+        return None if failure == "no-id" else result
+
+    def patch(message_id, card):
+        assert message_id == "om_placeholder"
+        assert failure in {"patch", "patch-and-reply"}
+        raise RuntimeError("offline patch failure")
+
+    monkeypatch.setattr(messenger, "reply_card", reply)
+    monkeypatch.setattr(messenger, "patch_card", patch)
+    router = ScriptedRouter([[choice({"content": "回答。"}, "stop")]])
+    service = FeishuBotService(db, settings, messenger, router=router)
+    assert await service.handle_text_message(chat_id="chat", message_id="incoming", text="Hi")
+
+    if failure == "patch-and-reply":
+        assert messenger.replies == [("incoming", feishu.build_thinking_card())]
+        assert messenger.texts == [("incoming", "前缀\n回答。")]
+    else:
+        message_id, card = messenger.replies[-1]
+        assert message_id == "incoming"
+        assert [element["content"] for element in card["elements"]] == ["前缀", "回答。"]
+        assert len(messenger.replies) == (1 if failure == "send-placeholder" else 2)
+    if failure in {"patch", "patch-and-reply"}:
+        assert "Could not replace Feishu thinking card" in caplog.text
+    assert db.list_recent_chat_messages("chat")[-1]["content"] == "回答。"
+
+
+async def test_thinking_card_finishes_with_error_if_agent_fails(workspace, monkeypatch):
+    db, settings, _ = workspace
+    settings.feishu_reply_prefix = "前缀"
+    messenger = PatchingMessenger()
+    patch_card = messenger.patch_card
+    router = ScriptedRouter([
+        call_chunks("get_system_status", "{}", "status"),
+        [choice({"content": "Incomplete"}, "length")],
+    ])
+    service = FeishuBotService(db, settings, messenger, router=router)
+    patch_titles = []
+
+    def patch(message_id, card):
+        title = card["header"]["title"]["content"]
+        patch_titles.append(title)
+        if title == "⏳ Xclaw 思考中":
+            raise RuntimeError("offline progress failure")
+        patch_card(message_id, card)
+
+    monkeypatch.setattr(messenger, "patch_card", patch)
+    assert await service.handle_text_message(chat_id="chat", message_id="incoming", text="Hi")
+    assert patch_titles == ["⏳ Xclaw 思考中", "🦞 Xclaw 助手"]
+    assert messenger.replies == [("incoming", feishu.build_thinking_card())]
+    [(message_id, card)] = messenger.patches
+    assert message_id == "om_placeholder"
+    assert [e["content"] for e in card["elements"]] == ["前缀", "暂时无法完成回答，请稍后重试。"]
+    assert not messenger.texts
+    assert not db.list_recent_chat_messages("chat")
+
+
 async def test_operational_commands(workspace):
     db, settings, notes = workspace
     settings.profile_path.write_text("来自文件的画像", encoding="utf-8")
@@ -526,6 +670,132 @@ async def test_operational_commands(workspace):
     assert not db.list_recent_chat_messages("chat")
 
 
+@pytest.mark.parametrize(
+    ("allowlist", "sender_open_id", "allowed"),
+    [
+        ("", "ou_guest", True),
+        (" ou_other ,, ou_admin, ou_admin ", " ou_admin ", True),
+        ("ou_admin", "ou_guest", False),
+        ("ou_admin", "", False),
+    ],
+)
+async def test_admin_allowlist_on_slash_commands(
+    workspace, monkeypatch, allowlist, sender_open_id, allowed
+):
+    db, settings, _ = workspace
+    monkeypatch.setenv("XCLAW_FEISHU_ADMIN_OPEN_IDS", allowlist)
+    settings.feishu_admin_open_ids = Settings(_env_file=None).feishu_admin_open_ids
+    assert settings.admin_open_id_set == frozenset(
+        value for entry in allowlist.split(",") if (value := entry.strip())
+    )
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    collected = []
+
+    async def collect(chat_id, message_id):
+        collected.append((chat_id, message_id))
+
+    monkeypatch.setattr(service, "_collect", collect)
+
+    async def send(command):
+        assert await service.handle_text_message(
+            chat_id="chat", message_id=command, text=command, sender_open_id=sender_open_id,
+        )
+        return messenger.texts[-1][1]
+
+    for command, expected in (
+        ("/bind", "绑定为简报推送目标"),
+        ("/profile 新画像", "已更新兴趣画像"),
+        ("/sources disable demo", "已禁用"),
+        ("/prefix 前缀", "已设置回复前缀"),
+        ("/collect", "正在触发采集"),
+    ):
+        reply = await send(command)
+        assert (expected if allowed else "该操作仅限管理员执行。") in reply
+    await asyncio.gather(*service._background_tasks)
+    assert collected == ([("chat", "/collect")] if allowed else [])
+    assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == ("chat" if allowed else None)
+    assert db.get_app_setting(PROFILE_OVERRIDE_KEY) == ("新画像" if allowed else None)
+    assert db.get_app_setting(FEISHU_REPLY_PREFIX_KEY) == ("前缀" if allowed else None)
+    assert db.get_source_enabled_overrides() == ({"demo": False} if allowed else {})
+
+    if not allowed:
+        db.set_app_setting(FEISHU_DIGEST_CHAT_KEY, "admin-chat")
+    for command in (
+        "/unbind", "/sources enable demo", "/sources reset demo", "/prefix off", "/prefix clear"
+    ):
+        reply = await send(command)
+        assert ("该操作仅限管理员执行。" in reply) == (not allowed)
+    assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == (None if allowed else "admin-chat")
+
+
+async def test_non_admin_read_commands_and_agent_tool_isolation(workspace):
+    db, settings, [note, _] = workspace
+    settings.feishu_admin_open_ids = "ou_admin"
+    db.set_app_setting(PROFILE_OVERRIDE_KEY, "管理员画像")
+    db.set_app_setting(FEISHU_REPLY_PREFIX_KEY, "前缀")
+    db.set_source_enabled(SourceConfig(id="demo", name="Demo", type="rss"), False)
+    with settings.sources_config.open("a", encoding="utf-8") as file:
+        file.write("  - id: fresh\n    name: Fresh\n    type: rss\n")
+    router = ScriptedRouter([
+        call_chunks("update_profile", '{"content":"Guest profile"}', "profile"),
+        call_chunks("manage_sources", '{"action":"enable","source_id":"demo"}', "enable"),
+        call_chunks("manage_sources", '{"action":"disable","source_id":"fresh"}', "disable"),
+        call_chunks("manage_sources", '{"action":"reset","source_id":"demo"}', "reset"),
+        call_chunks("manage_sources", '{"action":"list"}', "list"),
+        call_chunks(
+            "record_feedback", json.dumps({"doc_id": note.doc_id, "action": "like"}), "feedback"
+        ),
+        [choice({"content": "这是正常问答。"}, "stop")],
+    ])
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+
+    for command, expected in (
+        ("/status", "Xclaw 状态"), ("/profile", "管理员画像"), ("/prefix", "前缀"),
+        ("/sources", "Demo · 已禁用\n- fresh · Fresh · 已启用"),
+    ):
+        assert await service.handle_text_message(
+            chat_id="chat", message_id=command, text=command, sender_open_id="ou_guest"
+        )
+        assert expected in messenger.texts[-1][1]
+
+    assert await service.handle_text_message(
+        chat_id="chat", message_id="question", text="你好", sender_open_id="ou_guest"
+    )
+    tools = {tool["function"]["name"]: tool["function"] for tool in router.requests[0][1]["tools"]}
+    assert "update_profile" not in tools
+    assert tools["manage_sources"]["parameters"]["properties"]["action"]["const"] == "list"
+    assert {
+        "search_knowledge", "get_document", "ask_knowledge_base", "list_recent_items",
+        "get_system_status", "read_profile", "web_search", "read_url", "github_repo_updates",
+        "ingest_url", "record_feedback", "create_watch_job", "list_watch_jobs", "manage_watch_job",
+    } <= tools.keys()
+    results = [json.loads(messages[-1]["content"]) for messages, _ in router.requests[1:]]
+    assert [result["ok"] for result in results] == [False, False, False, False, True, True]
+    assert results[0]["error"] == "Unknown tool: update_profile"
+    assert [(row["id"], row["enabled"]) for row in results[4]["result"]] == [
+        ("demo", False), ("fresh", True),
+    ]
+    assert db.get_app_setting(PROFILE_OVERRIDE_KEY) == "管理员画像"
+    assert db.get_source_enabled_overrides() == {"demo": False}
+    assert db.get_stats()["sources_count"] == 1
+    assert db.get_feedback_scores([note.doc_id]) == {note.doc_id: 1}
+    assert messenger.replies[-1][1]["elements"][-1]["content"] == "这是正常问答。"
+
+    admin_router = ScriptedRouter([
+        call_chunks("update_profile", '{"content":"新管理员画像"}', "profile"),
+        call_chunks("manage_sources", '{"action":"enable","source_id":"demo"}', "enable"),
+        [choice({"content": "已更新。"}, "stop")],
+    ])
+    admin_service = FeishuBotService(db, settings, messenger, router=admin_router)
+    assert await admin_service.handle_text_message(
+        chat_id="chat", message_id="admin-question", text="更新设置", sender_open_id="ou_admin"
+    )
+    assert db.get_app_setting(PROFILE_OVERRIDE_KEY) == "新管理员画像"
+    assert db.get_source_enabled_overrides() == {"demo": True}
+
+
 @pytest.mark.parametrize("outcome", ["notes", "empty", "busy", "source-error"])
 async def test_collect_acknowledges_before_bounded_background_run(
     workspace, monkeypatch, outcome, source_errors
@@ -536,7 +806,7 @@ async def test_collect_acknowledges_before_bounded_background_run(
     started, release = asyncio.Event(), asyncio.Event()
     answering, finish_answer = asyncio.Event(), asyncio.Event()
 
-    async def run_agent(chat_id, question):
+    async def run_agent(chat_id, question, **kwargs):
         answering.set()
         await finish_answer.wait()
         return "Chat reply"
@@ -717,14 +987,14 @@ async def test_openapi_messenger_builds_send_and_reply_requests(monkeypatch):
 
     def take(request):
         requests.append(request)
-        return type("Response", (), {"success": lambda self: True})()
+        return SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_reply"))
 
     messenger = feishu.LarkAPIMessenger("cli_test", "offline")
     monkeypatch.setattr(messenger._client.im.v1.message, "create", take)
     monkeypatch.setattr(messenger._client.im.v1.message, "reply", take)
     card = {"elements": []}
     messenger.send_card("oc_test", card)
-    messenger.reply_card("om_test", card)
+    assert messenger.reply_card("om_test", card) == "om_reply"
     messenger.reply_text("om_test", "hello")
     create, reply, plain = requests
     assert create.queries == [("receive_id_type", "chat_id")]
@@ -733,6 +1003,33 @@ async def test_openapi_messenger_builds_send_and_reply_requests(monkeypatch):
     assert [req.body.msg_type for req in requests] == ["interactive", "interactive", "text"]
     assert [json.loads(req.body.content) for req in (create, reply)] == [card, card]
     assert json.loads(plain.body.content) == {"text": "hello"}
+    monkeypatch.setattr(
+        messenger._client.im.v1.message, "reply", lambda _: SimpleNamespace(success=lambda: True)
+    )
+    assert messenger.reply_card("om_test", card) is None
+
+
+async def test_openapi_messenger_builds_patch_request_and_checks_response(monkeypatch):
+    pytest.importorskip("lark_oapi")
+    from lark_oapi.api.im.v1 import PatchMessageRequest, PatchMessageRequestBody
+
+    messenger = feishu.LarkAPIMessenger("cli_test", "offline")
+    card = feishu.build_thinking_card()
+    requests = []
+
+    def patch(request):
+        requests.append(request)
+        return SimpleNamespace(success=lambda: len(requests) == 1, code=42, msg="offline failure")
+
+    monkeypatch.setattr(messenger._client.im.v1.message, "patch", patch)
+    messenger.patch_card("om_reply", card)
+    [request] = requests
+    assert isinstance(request, PatchMessageRequest)
+    assert request.paths["message_id"] == "om_reply"
+    assert isinstance(request.body, PatchMessageRequestBody)
+    assert request.body.content == json.dumps(card, ensure_ascii=False)
+    with pytest.raises(RuntimeError, match="Feishu patch_card failed: code=42 msg=offline failure"):
+        messenger.patch_card("om_reply", card)
 
 
 @pytest.mark.parametrize("with_heartbeat", [False, True])
@@ -742,6 +1039,7 @@ def test_websocket_dispatch_and_signal_shutdown(
     db, settings, [note, _] = workspace
     settings.feishu_app_id = "cli_offline"
     settings.feishu_app_secret = "offline"
+    settings.feishu_admin_open_ids = "ou_admin"
     messenger = Messenger()
     calls = []
     scheduler_calls = []
@@ -823,9 +1121,24 @@ def test_websocket_dispatch_and_signal_shutdown(
                 },
             )
             client._do_without_validation(text)
+            for open_id in ("ou_admin", "ou_guest"):
+                bind = event(
+                    "im.message.receive_v1",
+                    f"evt-{open_id}",
+                    {
+                        "sender": {"sender_id": {"open_id": open_id}},
+                        "message": {
+                            "message_type": "text",
+                            "message_id": open_id,
+                            "chat_id": open_id,
+                            "content": json.dumps({"text": "/bind"}),
+                        },
+                    },
+                )
+                client._do_without_validation(bind)
             async with asyncio.timeout(2):
                 while (
-                    not messenger.texts or not scheduler_calls
+                    len(messenger.texts) < 3 or not scheduler_calls
                     or (with_heartbeat and "heartbeat" not in calls)
                 ):
                     await asyncio.sleep(0.001)
@@ -846,7 +1159,11 @@ def test_websocket_dispatch_and_signal_shutdown(
     assert db.get_watch_job(watch_job["id"])["enabled"] == 0
     assert signal.getsignal(signal.SIGTERM) == original_handler
     assert db.get_feedback_scores([note.doc_id]) == {note.doc_id: 1}
-    assert messenger.texts[0][0] == "om_test"
+    replies = dict(messenger.texts)
+    assert "Xclaw 状态" in replies["om_test"]
+    assert "已将当前会话绑定" in replies["ou_admin"]
+    assert replies["ou_guest"] == "该操作仅限管理员执行。"
+    assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == "ou_admin"
     assert {target for target, _ in messenger.cards} == (
         {"job-chat", "default-chat"} if with_heartbeat else {"job-chat"}
     )

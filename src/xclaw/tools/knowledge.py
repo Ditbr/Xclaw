@@ -51,6 +51,10 @@ class SourceArguments(ToolArguments):
     source_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None
 
 
+class ListSourceArguments(SourceArguments):
+    action: Literal["list"] = "list"
+
+
 class FeedbackArguments(ToolArguments):
     doc_id: Annotated[str, Field(min_length=1, max_length=128)]
     action: Literal["like", "dislike", "bookmark"]
@@ -65,15 +69,24 @@ class KnowledgeQuestion(ToolArguments):
     question: Annotated[str, Field(min_length=1)]
 
 
-def manage_sources(db: Database, sources_path: Path, args: SourceArguments) -> list[dict] | dict:
+def manage_sources(
+    db: Database, sources_path: Path, args: SourceArguments, *, allow_writes: bool = True
+) -> list[dict] | dict:
+    if not allow_writes and args.action != "list":
+        raise ToolError("该操作仅限管理员执行。")
     sources = {source.id: source for source in load_sources(sources_path)}
     if args.action == "list":
+        overrides = db.get_source_enabled_overrides() if not allow_writes else {}
         return [
             {
                 "id": source.id,
                 "name": source.name,
                 "type": source.type.value,
-                "enabled": db.upsert_source(source),
+                "enabled": (
+                    db.upsert_source(source)
+                    if allow_writes
+                    else overrides.get(source.id, source.enabled)
+                ),
             }
             for source in sources.values()
         ]
@@ -101,6 +114,7 @@ def register_knowledge_tools(
     provider: EmbeddingProvider | None = None,
     channel: str = "cli",
     retriever: HybridRetriever | None = None,
+    allow_source_writes: bool = True,
 ) -> None:
     retriever = retriever or HybridRetriever(db, settings or Settings(_env_file=None))
 
@@ -137,7 +151,7 @@ def register_knowledge_tools(
         return db.list_recent_items(args.limit)
 
     async def manage(args: SourceArguments) -> list[dict] | dict:
-        return manage_sources(db, sources_path, args)
+        return manage_sources(db, sources_path, args, allow_writes=allow_source_writes)
 
     async def feedback(args: FeedbackArguments) -> dict:
         if db.get_document(args.doc_id, include_inbox=True) is None:
@@ -165,9 +179,13 @@ def register_knowledge_tools(
     )
     registry.register(
         "manage_sources",
-        "List configured sources. Only on explicit user request, enable or disable a source "
-        "locally or reset it to the YAML default.",
-        SourceArguments,
+        (
+            "List configured sources. Only on explicit user request, enable or disable a source "
+            "locally or reset it to the YAML default."
+            if allow_source_writes
+            else "List configured sources."
+        ),
+        SourceArguments if allow_source_writes else ListSourceArguments,
         manage,
     )
     registry.register(
@@ -186,6 +204,7 @@ def register_assistant_tools(
     *,
     retriever: HybridRetriever,
     provider: EmbeddingProvider | None = None,
+    allow_profile_updates: bool = True,
 ) -> None:
     async def system_status(args: ToolArguments) -> dict:
         stats = db.get_stats()
@@ -227,12 +246,13 @@ def register_assistant_tools(
     registry.register(
         "read_profile", "Read the current user interest profile.", ToolArguments, read_profile
     )
-    registry.register(
-        "update_profile",
-        "Replace the interest profile only when the user explicitly requests a change.",
-        ProfileArguments,
-        update_profile,
-    )
+    if allow_profile_updates:
+        registry.register(
+            "update_profile",
+            "Replace the interest profile only when the user explicitly requests a change.",
+            ProfileArguments,
+            update_profile,
+        )
     registry.register(
         "ask_knowledge_base",
         "Run multi-hop retrieval and grounded synthesis for a complex knowledge-base question.",

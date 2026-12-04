@@ -8,7 +8,7 @@ import logging
 import re
 import signal
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -75,6 +75,7 @@ _CARD_MARKDOWN_LIMIT = 3500
 _REPLY_PREFIX_MAX_LENGTH = 200
 _FEISHU_AGENT_TOKEN_BUDGET = 80_000
 _FEISHU_AGENT_MAX_STEPS = 8
+_THINKING_PATCH_INTERVAL = 1.5
 _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
 _JOB_COMMANDS = {"/jobs", "/remind", "/watch", "/runjob", "/unjob"}
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
@@ -99,8 +100,8 @@ _ASSISTANT_PROMPT = (
     "快速阅读网页、论文或仓库并回答问题时，用 read_url(url)，无需保存。"
     "用户要求保存、归档或深入研读链接并纳入知识库时，用 ingest_url(url)，回复摘要与文档 ID。"
     "用 list_recent_items 看采集条目，get_system_status 查看运行状态，"
-    "manage_sources 管理信源，record_feedback 记录反馈，read_profile 读取兴趣画像，"
-    "update_profile 更新兴趣画像。只有用户明确请求时才执行修改或记录反馈。"
+    "manage_sources 查看信源，record_feedback 记录反馈，read_profile 读取兴趣画像。"
+    "只有用户明确请求时才执行修改或记录反馈。"
     "用户要求定时提醒或关注主题时，用 create_watch_job，kind 分别为 reminder 或 watch。"
     "按当前北京时间推算相对日期；一次用 once（YYYY-MM-DDTHH:MM），"
     "每天用 daily（HH:MM），每周用 weekly（MON–SUN HH:MM）。"
@@ -188,11 +189,11 @@ def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | N
 
 
 class FeishuMessenger(Protocol):
-    """Outbound Feishu messaging abstraction for clean offline testing."""
+    """Outbound messaging with optional patch_card(message_id, card) support."""
 
     def send_card(self, chat_id: str, card: dict[str, Any]) -> None: ...
 
-    def reply_card(self, message_id: str, card: dict[str, Any]) -> None: ...
+    def reply_card(self, message_id: str, card: dict[str, Any]) -> str | None: ...
 
     def reply_text(self, message_id: str, text: str) -> None: ...
 
@@ -378,6 +379,12 @@ def _markdown_card(title: str, text: str, *, template: str = "turquoise") -> dic
     }
 
 
+def build_thinking_card(stage: str = "正在思考与检索中...") -> dict[str, Any]:
+    card = _markdown_card("⏳ Xclaw 思考中", stage, template="blue")
+    card["config"]["update_multi"] = True
+    return card
+
+
 def build_agent_reply_card(
     text: str, cited_docs: list[DocumentRecord] | None = None
 ) -> dict[str, Any]:
@@ -538,7 +545,7 @@ class LarkAPIMessenger:
         if not resp.success():
             raise RuntimeError(f"Feishu send_card failed: code={resp.code} msg={resp.msg}")
 
-    def reply_card(self, message_id: str, card: dict[str, Any]) -> None:
+    def reply_card(self, message_id: str, card: dict[str, Any]) -> str | None:
         from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
 
         req = (
@@ -555,6 +562,24 @@ class LarkAPIMessenger:
         resp = self._client.im.v1.message.reply(req)
         if not resp.success():
             raise RuntimeError(f"Feishu reply_card failed: code={resp.code} msg={resp.msg}")
+        return getattr(getattr(resp, "data", None), "message_id", None)
+
+    def patch_card(self, message_id: str, card: dict[str, Any]) -> None:
+        from lark_oapi.api.im.v1 import PatchMessageRequest, PatchMessageRequestBody
+
+        req = (
+            PatchMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                PatchMessageRequestBody.builder()
+                .content(json.dumps(card, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp = self._client.im.v1.message.patch(req)
+        if not resp.success():
+            raise RuntimeError(f"Feishu patch_card failed: code={resp.code} msg={resp.msg}")
 
     def reply_text(self, message_id: str, text: str) -> None:
         from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
@@ -669,11 +694,19 @@ class FeishuBotService:
         text = self._apply_reply_prefix(text, self._effective_reply_prefix())
         await asyncio.to_thread(self._messenger.reply_text, message_id, text)
 
-    async def _send_reply_card(self, message_id: str, card: dict[str, Any]) -> None:
-        card = self._apply_card_prefix(card, self._effective_reply_prefix())
-        await asyncio.to_thread(self._messenger.reply_card, message_id, card)
+    def _prepare_card(self, card: dict[str, Any]) -> dict[str, Any]:
+        return self._apply_card_prefix(card, self._effective_reply_prefix())
 
-    async def handle_text_message(self, *, chat_id: str, message_id: str, text: str) -> bool:
+    async def _send_reply_card(self, message_id: str, card: dict[str, Any]) -> None:
+        await asyncio.to_thread(self._messenger.reply_card, message_id, self._prepare_card(card))
+
+    def _is_admin(self, open_id: str) -> bool:
+        allowed = self._settings.admin_open_id_set
+        return not allowed or open_id.strip() in allowed
+
+    async def handle_text_message(
+        self, *, chat_id: str, message_id: str, text: str, sender_open_id: str = ""
+    ) -> bool:
         """Handle an incoming Feishu text message. Returns False if deduplicated/empty."""
         cleaned = _normalize_incoming_text(text)
         if not message_id or not cleaned or self._mark_seen(message_id):
@@ -681,23 +714,34 @@ class FeishuBotService:
 
         chat_id = chat_id.strip()
         cmd, *tail = cleaned.split(maxsplit=1)
-        if cmd == "/collect":
+        argument = tail[0] if tail else ""
+        admin_command = (
+            cmd in {"/bind", "/unbind", "/collect"}
+            or (cmd in {"/profile", "/prefix"} and bool(argument))
+            or (
+                cmd == "/sources" and bool(argument)
+                and argument.split(maxsplit=1)[0] in {"enable", "disable", "reset"}
+            )
+        )
+        if admin_command and not self._is_admin(sender_open_id):
+            await self._send_text(message_id, "该操作仅限管理员执行。")
+        elif cmd == "/collect":
             await self._send_text(message_id, "正在触发采集与情报漏斗，完成后自动推送结果...")
             self._schedule(self._collect(chat_id, message_id))
         elif cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned):
-            url = (tail[0] if tail else "") if cmd == "/ingest" else cleaned
+            url = argument if cmd == "/ingest" else cleaned
             if not url:
                 await self._send_text(message_id, "用法：/ingest <URL>")
             else:
                 await self._send_text(message_id, "正在抓取并研读该链接，完成后自动推送知识卡片...")
                 self._schedule(self._ingest(chat_id, message_id, url))
         elif cmd in _JOB_COMMANDS:
-            await self._handle_watch_command(chat_id, message_id, cmd, tail[0] if tail else "")
+            await self._handle_watch_command(chat_id, message_id, cmd, argument)
         elif chat_id:
             async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
-                await self._handle_message(chat_id, message_id, cleaned)
+                await self._handle_message(chat_id, message_id, cleaned, sender_open_id)
         else:
-            await self._handle_message(chat_id, message_id, cleaned)
+            await self._handle_message(chat_id, message_id, cleaned, sender_open_id)
         return True
 
     async def _handle_watch_command(
@@ -748,7 +792,9 @@ class FeishuBotService:
         if await asyncio.to_thread(self._db.get_watch_job, job["id"]) is not None:
             await asyncio.to_thread(self._send_card, job["chat_id"], card)
 
-    async def _handle_message(self, chat_id: str, message_id: str, cleaned: str) -> None:
+    async def _handle_message(
+        self, chat_id: str, message_id: str, cleaned: str, sender_open_id: str
+    ) -> None:
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
 
@@ -824,7 +870,9 @@ class FeishuBotService:
             return
 
         if cmd == "/sources":
-            await self._reply_sources(message_id, argument)
+            await self._reply_sources(
+                message_id, argument, allow_writes=self._is_admin(sender_open_id)
+            )
             return
 
         if cmd == "/ask":
@@ -896,9 +944,9 @@ class FeishuBotService:
             await self._send_text(message_id, "未知命令，请用 /help 查看可用命令。")
             return
 
-        await self._reply_agent(chat_id, message_id, cleaned)
+        await self._reply_agent(chat_id, message_id, cleaned, sender_open_id=sender_open_id)
 
-    async def _reply_sources(self, message_id: str, argument: str) -> None:
+    async def _reply_sources(self, message_id: str, argument: str, *, allow_writes: bool) -> None:
         parts = argument.split()
         if parts and (len(parts) != 2 or parts[0] not in {"enable", "disable", "reset"}):
             await self._send_text(message_id, "用法：/sources [enable|disable|reset 信源ID]")
@@ -907,7 +955,9 @@ class FeishuBotService:
             args = (
                 SourceArguments(action=parts[0], source_id=parts[1]) if parts else SourceArguments()
             )
-            result = manage_sources(self._db, self._settings.sources_config, args)
+            result = manage_sources(
+                self._db, self._settings.sources_config, args, allow_writes=allow_writes
+            )
         except (OSError, ValueError) as error:
             logger.warning("Could not manage Feishu sources: %s", error)
             reply = "无法管理信源，请检查信源 ID 和配置。"
@@ -990,12 +1040,63 @@ class FeishuBotService:
         else:
             await self._send_reply_card(message_id, build_answer_card(grounded))
 
-    async def _reply_agent(self, chat_id: str, message_id: str, question: str) -> None:
+    async def _reply_agent(
+        self, chat_id: str, message_id: str, question: str, *, sender_open_id: str = ""
+    ) -> None:
+        patch_card = getattr(self._messenger, "patch_card", None)
+        placeholder_id = None
+        if callable(patch_card):
+            try:
+                placeholder_id = await asyncio.to_thread(
+                    self._messenger.reply_card, message_id, build_thinking_card()
+                )
+            except Exception:
+                logger.warning("Could not send Feishu thinking card", exc_info=True)
+
+        progress_task: asyncio.Task[None] | None = None
+        progress_enabled = bool(placeholder_id)
+        last_progress = float("-inf")
+        loop = asyncio.get_running_loop()
+
+        async def patch_progress(tool_name: str) -> None:
+            try:
+                await asyncio.to_thread(
+                    patch_card, placeholder_id, build_thinking_card(f"正在调用 {tool_name}...")
+                )
+            except Exception:
+                logger.debug("Could not update Feishu thinking card", exc_info=True)
+
+        def on_tool(tool_name: str, status: str) -> None:
+            nonlocal last_progress, progress_task
+            if not progress_enabled or status != "running":
+                return
+            if progress_task is not None and not progress_task.done():
+                return
+            now = loop.time()
+            if now - last_progress >= _THINKING_PATCH_INTERVAL:
+                last_progress = now
+                progress_task = loop.create_task(patch_progress(tool_name))
+
+        answered = False
         try:
-            text = await self._run_agent(chat_id, question)
+            text = await self._run_agent(
+                chat_id,
+                question,
+                sender_open_id=sender_open_id,
+                on_tool=on_tool if progress_enabled else None,
+            )
+            answered = True
         except Exception:
             logger.exception("Feishu assistant turn failed")
-            await self._send_text(message_id, "暂时无法完成回答，请稍后重试。")
+            text = "暂时无法完成回答，请稍后重试。"
+        finally:
+            progress_enabled = False
+            # Wait for the SDK call in the worker thread before replacing the card.
+            if progress_task is not None:
+                await progress_task
+
+        if not answered and not placeholder_id:
+            await self._send_text(message_id, text)
             return
 
         cited_docs = []
@@ -1008,11 +1109,31 @@ class FeishuBotService:
                 cited_docs.append(doc)
                 if len(cited_docs) == 5:
                     break
-        await self._send_reply_card(message_id, build_agent_reply_card(text, cited_docs))
-        if chat_id:
+        card = self._prepare_card(build_agent_reply_card(text, cited_docs))
+        if placeholder_id and callable(patch_card):
+            card["config"]["update_multi"] = True
+            try:
+                await asyncio.to_thread(patch_card, placeholder_id, card)
+            except Exception:
+                logger.warning("Could not replace Feishu thinking card", exc_info=True)
+                try:
+                    await asyncio.to_thread(self._messenger.reply_card, message_id, card)
+                except Exception:
+                    logger.warning("Could not send Feishu answer card", exc_info=True)
+                    await self._send_text(message_id, text)
+        else:
+            await asyncio.to_thread(self._messenger.reply_card, message_id, card)
+        if answered and chat_id:
             await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, text)
 
-    async def _run_agent(self, chat_id: str, question: str) -> str:
+    async def _run_agent(
+        self,
+        chat_id: str,
+        question: str,
+        *,
+        sender_open_id: str = "",
+        on_tool: Callable[[str, str], None] | None = None,
+    ) -> str:
         from xclaw.agent.context import ContextManager
         from xclaw.agent.loop import AgentLoop
 
@@ -1028,6 +1149,7 @@ class FeishuBotService:
                         ]
                     )
 
+        is_admin = self._is_admin(sender_open_id)
         async with self._model_router() as router:
             with ContextManager(
                 self._settings.data_dir / "tool_outputs", output_limit=8000
@@ -1040,6 +1162,7 @@ class FeishuBotService:
                     provider=self._embed_provider,
                     channel="feishu",
                     retriever=self._retriever,
+                    allow_source_writes=is_admin,
                 )
                 register_assistant_tools(
                     registry,
@@ -1048,6 +1171,7 @@ class FeishuBotService:
                     router,
                     retriever=self._retriever,
                     provider=self._embed_provider,
+                    allow_profile_updates=is_admin,
                 )
                 register_web_tools(
                     registry, db=self._db, settings=self._settings, router=router,
@@ -1059,17 +1183,20 @@ class FeishuBotService:
                 weekday = "一二三四五六日"[now.weekday()]
                 current_time = f"当前北京时间：{now:%Y-%m-%d %H:%M} (周{weekday})"
                 search_status = _search_backend_status(self._settings)
+                prompt = _ASSISTANT_PROMPT
+                if is_admin:
+                    prompt += "\n用 manage_sources 管理信源，用 update_profile 更新兴趣画像。"
                 agent = AgentLoop(
                     router,
                     context,
                     tier="fast",
                     max_steps=_FEISHU_AGENT_MAX_STEPS,
                     token_budget=_FEISHU_AGENT_TOKEN_BUDGET,
-                    system_prompt=f"{_ASSISTANT_PROMPT}\n{current_time}\n{search_status}",
+                    system_prompt=f"{prompt}\n{current_time}\n{search_status}",
                     initial_history=history,
                     finalize_on_last_step=True,
                 )
-                return (await agent.run(question, registry)).text
+                return (await agent.run(question, registry, on_tool=on_tool)).text
 
     def handle_card_action(
         self,
@@ -1313,16 +1440,19 @@ def _serve_on_loop(
                 await asyncio.sleep(interval * 60)
 
     def on_message(data: Any) -> None:
-        message = getattr(getattr(data, "event", None), "message", None)
+        event = getattr(data, "event", None)
+        message = getattr(event, "message", None)
         if message is None or not message.message_id:
             return
         text = _extract_feishu_message_text(message.message_type, message.content or "")
         if text is not None:
+            sender_id = getattr(getattr(event, "sender", None), "sender_id", None)
             service._schedule(
                 service.handle_text_message(
                     chat_id=message.chat_id or "",
                     message_id=message.message_id,
                     text=text,
+                    sender_open_id=getattr(sender_id, "open_id", None) or "",
                 )
             )
 

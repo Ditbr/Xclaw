@@ -85,6 +85,11 @@ class Settings(BaseSettings):
     feishu_app_secret: str = ""
     feishu_default_chat_id: str = ""
     feishu_reply_prefix: str = ""
+    feishu_admin_open_ids: str = ""
+
+    @property
+    def admin_open_id_set(self) -> frozenset[str]:
+        return frozenset(filter(None, map(str.strip, self.feishu_admin_open_ids.split(","))))
 
     @property
     def db_path(self) -> Path:
