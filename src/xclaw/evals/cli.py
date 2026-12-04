@@ -8,7 +8,7 @@ import typer
 
 from xclaw.evals.common import EvalMode
 
-app = typer.Typer(help="Run isolated triage and RAG benchmarks.", no_args_is_help=True)
+app = typer.Typer(help="Run isolated triage, RAG, and trajectory benchmarks.", no_args_is_help=True)
 
 Mode = Annotated[EvalMode, typer.Option(help="Local fixtures or configured live providers.")]
 Sample = Annotated[int | None, typer.Option(min=1, help="Maximum examples per track.")]
@@ -23,7 +23,12 @@ def _run(track: str, mode: EvalMode, sample: int | None, output: Path | None) ->
 
         triage = await run_triage_eval(mode, sample) if track in {"triage", "all"} else None
         rag = await run_rag_eval(mode, sample) if track in {"rag", "all"} else None
-        return render_report(mode.value, triage=triage, rag=rag)
+        trajectory = None
+        if track == "trajectory" or (track == "all" and mode == EvalMode.OFFLINE):
+            from xclaw.evals.track_c import run_trajectory_eval
+
+            trajectory = await run_trajectory_eval(mode, sample)
+        return render_report(mode.value, triage=triage, rag=rag, trajectory=trajectory)
 
     try:
         report = asyncio.run(evaluate())
@@ -54,7 +59,13 @@ def rag(mode: Mode = EvalMode.OFFLINE, sample: Sample = None, output: Output = N
     _run("rag", mode, sample, output)
 
 
+@app.command()
+def trajectory(mode: Mode = EvalMode.OFFLINE, sample: Sample = None, output: Output = None) -> None:
+    """Evaluate agent tool use and guardrails with offline fixtures."""
+    _run("trajectory", mode, sample, output)
+
+
 @app.command("all")
 def all_tracks(mode: Mode = EvalMode.OFFLINE, sample: Sample = None, output: Output = None) -> None:
-    """Run both tracks and write one report."""
+    """Write one report for all offline tracks or the two live provider tracks."""
     _run("all", mode, sample, output)

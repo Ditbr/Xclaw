@@ -1,6 +1,12 @@
 """Render evaluation results as Markdown without trusting fixture or model text as markup."""
 
+import json
+from typing import TYPE_CHECKING
+
 from xclaw.evals.rag import CATEGORIES, STRATEGIES
+
+if TYPE_CHECKING:
+    from xclaw.evals.track_c import TrajectoryReport
 
 
 def _percent(value: float | None) -> str:
@@ -197,8 +203,45 @@ def render_rag(result: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
-def render_report(mode: str, *, triage: dict | None = None, rag: dict | None = None) -> str:
-    title = "# Xclaw Stage 5 benchmark\n\n"
+def render_trajectory(result: "TrajectoryReport") -> str:
+    lines = [
+        "## Track C — Agent tool use and guardrails",
+        "",
+        "Production Feishu routing, URL validation, scheduling, and agent tool calls run against "
+        "isolated SQLite and Vault fixtures with scripted model responses and mocked DNS and HTTP.",
+        "",
+        "| Category | Cases | Passed | Pass rate |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name, metrics in [("Overall", result.overall), *result.by_category.items()]:
+        lines.append(
+            f"| {name} | {metrics.total} | {metrics.passed} | {_percent(metrics.pass_rate)} |"
+        )
+    lines.extend(("", "### Case outcomes", "", "| Case | Result |", "| --- | --- |"))
+    for case in result.cases:
+        lines.append(f"| {_text(case.id)} | {'Pass' if case.passed else 'Fail'} |")
+    failures = [case for case in result.cases if not case.passed]
+    if failures:
+        lines.extend(("", "### Failure details"))
+        for case in failures:
+            lines.extend(("", f"**{_text(case.id)}**", ""))
+            for label, result_value in (
+                ("Expected", case.expected),
+                ("Observed", case.observed),
+                ("Error", case.error),
+            ):
+                lines.append(f"    {label} = {json.dumps(result_value, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
+def render_report(
+    mode: str,
+    *,
+    triage: dict | None = None,
+    rag: dict | None = None,
+    trajectory: "TrajectoryReport | None" = None,
+) -> str:
+    title = "# Xclaw benchmark\n\n"
     if mode == "offline":
         intro = (
             "**Offline deterministic benchmark.** Fictional fixtures and local providers. "
@@ -215,4 +258,6 @@ def render_report(mode: str, *, triage: dict | None = None, rag: dict | None = N
         sections.append(render_triage(triage))
     if rag is not None:
         sections.append(render_rag(rag))
+    if trajectory is not None:
+        sections.append(render_trajectory(trajectory))
     return title + "\n\n".join(sections) + "\n"

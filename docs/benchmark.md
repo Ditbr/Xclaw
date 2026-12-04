@@ -1,4 +1,4 @@
-# Xclaw Stage 5 benchmark
+# Xclaw benchmark
 
 **Offline deterministic benchmark.** Fictional fixtures and local providers. Metrics and token estimates are reproducible. Wall-clock timings vary by machine. API spend was $0. No live benchmark was run.
 
@@ -27,7 +27,7 @@
 | Unpriced calls (including projected L2) | 0 | 0 |
 | Token reduction | — | **41.9319%** |
 | Cost reduction | — | — |
-| Wall time through L2 selection (ms) | — | 261.8 |
+| Wall time through L2 selection (ms) | — | 310.9 |
 
 High-value event recall credits any selected report covering a relevant event. Item recall shows how many individual reports survived. Borderline items count as noise. Baseline assigns a singleton to every report. The funnel uses the fixture profile and one batch sized to the sample, so the production per-run L2 cap does not truncate the comparison.
 
@@ -59,37 +59,37 @@ Offline citation repair ran 10 times. The stub injects invalid IDs on a determin
 
 | Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Naive Vector RAG | 45 | 99.3% | 0.926 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 3.4 | 1,001 |
-| BM25 Only | 45 | 98.1% | 0.919 | 93.3% | 93.3% | 100.0% | 100.0% | 71.1% | 1.00 | 2.3 | 802 |
-| Hybrid (RRF + Time Decay) | 45 | 98.9% | 0.876 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.2 | 1,000 |
-| Agentic Multi-hop RAG | 45 | 99.3% | 0.876 | 100.0% | 96.7% | 100.0% | 100.0% | 71.1% | 1.67 | 8.5 | 2,934 |
+| Naive Vector RAG | 45 | 99.3% | 0.926 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.3 | 1,001 |
+| BM25 Only | 45 | 98.1% | 0.919 | 93.3% | 93.3% | 100.0% | 100.0% | 71.1% | 1.00 | 2.8 | 802 |
+| Hybrid (RRF + Time Decay) | 45 | 98.9% | 0.876 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.8 | 1,000 |
+| Agentic Multi-hop RAG | 45 | 99.3% | 0.876 | 100.0% | 96.7% | 100.0% | 100.0% | 71.1% | 1.67 | 10.3 | 2,934 |
 
 ### Single hop
 
 | Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Naive Vector RAG | 15 | 100.0% | 0.811 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 3.4 | 955 |
-| BM25 Only | 15 | 100.0% | 0.833 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 2.0 | 635 |
-| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.2 | 960 |
-| Agentic Multi-hop RAG | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 5.5 | 2,260 |
+| Naive Vector RAG | 15 | 100.0% | 0.811 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.2 | 955 |
+| BM25 Only | 15 | 100.0% | 0.833 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 2.6 | 635 |
+| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.8 | 960 |
+| Agentic Multi-hop RAG | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 7.0 | 2,260 |
 
 ### Multi hop
 
 | Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Naive Vector RAG | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 3.2 | 1,023 |
-| BM25 Only | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 2.2 | 880 |
-| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.922 | 100.0% | 100.0% | 100.0% | 100.0% | 68.9% | 1.00 | 4.0 | 1,020 |
-| Agentic Multi-hop RAG | 15 | 97.8% | 0.922 | 100.0% | 93.3% | 100.0% | 100.0% | 68.9% | 2.00 | 10.6 | 2,986 |
+| Naive Vector RAG | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 4.7 | 1,023 |
+| BM25 Only | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 3.3 | 880 |
+| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.922 | 100.0% | 100.0% | 100.0% | 100.0% | 68.9% | 1.00 | 4.7 | 1,020 |
+| Agentic Multi-hop RAG | 15 | 97.8% | 0.922 | 100.0% | 93.3% | 100.0% | 100.0% | 68.9% | 2.00 | 12.6 | 2,986 |
 
 ### Temporal evolution
 
 | Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Naive Vector RAG | 15 | 100.0% | 0.967 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 1.00 | 3.7 | 1,025 |
+| Naive Vector RAG | 15 | 100.0% | 0.967 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 1.00 | 4.0 | 1,025 |
 | BM25 Only | 15 | 96.7% | 0.922 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 2.6 | 892 |
-| Hybrid (RRF + Time Decay) | 15 | 96.7% | 0.933 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 4.3 | 1,021 |
-| Agentic Multi-hop RAG | 15 | 100.0% | 0.933 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 2.00 | 9.3 | 3,556 |
+| Hybrid (RRF + Time Decay) | 15 | 96.7% | 0.933 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 4.9 | 1,021 |
+| Agentic Multi-hop RAG | 15 | 100.0% | 0.933 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 2.00 | 11.3 | 3,556 |
 
 ### Bad-case inspection
 
@@ -116,3 +116,55 @@ Offline citation repair ran 10 times. The stub injects invalid IDs on a determin
 - rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
 - rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing facts unique constraint, bounded tanh multiplier.
 - rag-38 · How did initial Feishu intake handle retry duplicates; how did the later feedback ranker use accepted votes? — missing facts durable event key, bounded tanh multiplier.
+
+## Track C — Agent tool use and guardrails
+
+Production Feishu routing, URL validation, scheduling, and agent tool calls run against isolated SQLite and Vault fixtures with scripted model responses and mocked DNS and HTTP.
+
+| Category | Cases | Passed | Pass rate |
+| --- | ---: | ---: | ---: |
+| Overall | 34 | 34 | 100.0% |
+| ssrf_guardrails | 7 | 7 | 100.0% |
+| url_and_post_parsing | 5 | 5 | 100.0% |
+| admin_isolation | 10 | 10 | 100.0% |
+| schedule_engine | 7 | 7 | 100.0% |
+| agent_trajectories | 5 | 5 | 100.0% |
+
+### Case outcomes
+
+| Case | Result |
+| --- | --- |
+| ssrf-ipv4-loopback | Pass |
+| parsing-cjk-agent-route | Pass |
+| admin-open-bind | Pass |
+| schedule-once-local | Pass |
+| agent-fresh-search-prompt | Pass |
+| ssrf-ipv6-loopback | Pass |
+| parsing-bare-url-archive | Pass |
+| admin-open-disable | Pass |
+| schedule-daily-same-day | Pass |
+| agent-finalize-after-tool | Pass |
+| ssrf-link-local | Pass |
+| parsing-rich-text-post | Pass |
+| admin-configured-bind | Pass |
+| schedule-daily-rollover | Pass |
+| agent-read-url-read-only | Pass |
+| ssrf-private-ipv4 | Pass |
+| parsing-locale-wrapped-post | Pass |
+| admin-configured-disable | Pass |
+| schedule-weekly-rollover | Pass |
+| agent-memory-after-clear | Pass |
+| ssrf-file-scheme | Pass |
+| parsing-markdown-ingest | Pass |
+| admin-configured-add | Pass |
+| schedule-past-once | Pass |
+| agent-invalid-github-repo | Pass |
+| ssrf-redirect-loopback | Pass |
+| admin-guest-bind-denied | Pass |
+| schedule-invalid-weekday | Pass |
+| ssrf-public-https | Pass |
+| admin-guest-disable-denied | Pass |
+| schedule-invalid-clock | Pass |
+| admin-guest-add-denied | Pass |
+| admin-guest-status | Pass |
+| admin-guest-list | Pass |

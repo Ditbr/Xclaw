@@ -30,6 +30,7 @@ th{color:#b9cbd0}pre{padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere}
   <nav aria-label="Dashboard">
     <button data-view="overview">Overview</button><button data-view="runs">Pipeline runs</button>
     <button data-view="traces">Traces</button><button data-view="documents">Knowledge base</button>
+    <button data-view="jobs">Scheduled Jobs</button>
   </nav>
   <p id="status" role="status" hidden></p><section id="view"></section>
 </main>
@@ -121,6 +122,10 @@ const pages = {
         ['Raw items by state',data.raw_items], ['Documents by tier',data.documents],
         ['Trace usage', {Traces:data.traces_count, Tokens:data.tokens,
           'Known cost (USD)':data.cost_usd.toFixed(4), 'Unpriced calls':data.unpriced_calls}],
+        ['Assistant activity', {'Active Jobs':data.watch_jobs_active + ' / ' + data.watch_jobs_total,
+          'Chat Sessions':data.chat_sessions_count, 'Chat Messages':data.chat_messages_count,
+          'Custom Sources':data.custom_sources_count, Memories:data.user_memories_count,
+          'Manual Ingests':data.manual_ingests_count}],
         ['Feedback',data.feedback]
       ];
       for (const [title, items] of groups) {
@@ -134,6 +139,13 @@ const pages = {
       table(view,data.by_source,[['name','Source'],['type','Type'],['enabled','Enabled'],
         ['item_count','Items'],['last_fetched_at','Last fetched']]);
     });
+  },
+  jobs() {
+    add(view,'h2','Scheduled Jobs');
+    load('jobs', rows => table(view,rows,[['id','ID'],['title','Title'],['kind','Kind'],
+      ['schedule_kind','Frequency'],['schedule_value','Schedule'],['timezone','Time zone'],
+      ['enabled','Enabled'],['next_run_at','Next run'],['last_run_at','Last run'],
+      ['chat_id_masked','Chat'],['created_at','Created']]));
   },
   runs() {
     add(view,'h2','Pipeline runs');

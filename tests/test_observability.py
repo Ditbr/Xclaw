@@ -83,6 +83,7 @@ def test_overview_and_offline_shell(workspace):
     assert page.status_code == 200
     assert page.headers["cache-control"] == "no-store"
     assert "Xclaw Dashboard" in page.text
+    assert "Scheduled Jobs" in page.text and "Manual Ingests" in page.text
     assert "<script src=" not in page.text and "<link rel=" not in page.text
     overview = client.get("/api/overview").json()
     assert overview["sources_count"] == 1
@@ -106,6 +107,112 @@ def test_overview_and_offline_shell(workspace):
     assert overview["unpriced_calls"] == 2
     assert overview["feedback"] == {"like": 1, "dislike": 1, "bookmark": 1}
     assert client.post("/api/overview").status_code == 405
+
+
+def test_jobs_and_stage7_overview(workspace):
+    settings, db = workspace
+    token = uuid4().hex
+    headers = {"Authorization": f"Bearer {token}"}
+    client = TestClient(
+        create_dashboard_app(settings.model_copy(update={"dashboard_token": token}), db)
+    )
+    jobs = []
+    for chat, title, payload, date in (
+        ("private-chat-abcdef", "Weekly briefing", "private search", "2026-12-05"),
+        ("short", "<img src=x onerror=alert(1)>", "another secret", "2026-12-04"),
+        ("private-chat-123456", "secret reminder", "secret reminder", "2026-12-04"),
+        ("private-chat-654321", "Disabled", "secret topic", "2026-12-03"),
+    ):
+        jobs.append(
+            db.create_watch_job(
+                chat_id=chat,
+                kind="watch",
+                title=title,
+                query_or_message=payload,
+                schedule_kind="daily",
+                schedule_value="09:00",
+                next_run_at=f"{date}T01:00:00+00:00",
+            )
+        )
+    db.set_watch_job_enabled(jobs[-1]["id"], False)
+    db.append_chat_turn("first-chat", "Question", "Answer")
+    db.append_chat_message("second-chat", "user", "Hello")
+    db.add_user_memory("user", "A long-term preference")
+    db.upsert_custom_source(SourceConfig(id="user-feed", name="User feed", type="rss"))
+    db.upsert_source(SourceConfig(id="manual-ingest", name="Manual ingest", type="rss"))
+    db.insert_raw_item(
+        RawItem(
+            source_id="manual-ingest",
+            source_type="rss",
+            external_id="manual",
+            url="https://example.test/manual",
+            title="Manually added",
+        )
+    )
+
+    assert client.get("/api/jobs").status_code == 401
+    assert client.post("/api/jobs", headers=headers).status_code == 405
+    response = client.get("/api/jobs", headers=headers)
+    assert response.status_code == 200
+    rows = response.json()
+    assert [row["id"] for row in rows] == [jobs[index]["id"] for index in (2, 1, 0, 3)]
+    assert [row["chat_id_masked"] for row in rows] == ["...123456", "***", "...abcdef", "...654321"]
+    assert rows[0]["title"] == "[redacted]"
+    assert rows[1]["title"] == jobs[1]["title"]
+    assert set(rows[0]) == {
+        "id",
+        "kind",
+        "title",
+        "schedule_kind",
+        "schedule_value",
+        "timezone",
+        "enabled",
+        "next_run_at",
+        "last_run_at",
+        "created_at",
+        "chat_id_masked",
+    }
+    for job in jobs:
+        assert job["chat_id"] not in response.text
+        assert job["query_or_message"] not in response.text
+    assert client.get("/api/jobs?limit=1", headers=headers).json() == rows[:1]
+    assert client.get("/api/jobs?limit=0", headers=headers).status_code == 422
+
+    expected = {
+        "watch_jobs_active": 3,
+        "watch_jobs_total": 4,
+        "chat_sessions_count": 2,
+        "chat_messages_count": 3,
+        "custom_sources_count": 1,
+        "user_memories_count": 1,
+        "manual_ingests_count": 1,
+    }
+    overview = client.get("/api/overview", headers=headers).json()
+    assert {key: overview[key] for key in expected} == expected
+
+
+def test_stage7_views_on_older_workspace(workspace):
+    settings, db = workspace
+    with db.connect() as conn:
+        for table in ("watch_jobs", "chat_messages", "custom_sources", "user_memories"):
+            conn.execute(f"DROP TABLE {table}")
+    client = TestClient(create_dashboard_app(settings, db))
+    response = client.get("/api/overview")
+    assert response.status_code == 200
+    overview = response.json()
+    assert overview["sources_count"] == 1
+    for key in (
+        "watch_jobs_active",
+        "watch_jobs_total",
+        "chat_sessions_count",
+        "chat_messages_count",
+        "custom_sources_count",
+        "user_memories_count",
+        "manual_ingests_count",
+    ):
+        assert overview[key] == 0
+    response = client.get("/api/jobs")
+    assert response.status_code == 200 and response.json() == []
 
 
 def test_run_details_and_trace_filters(workspace):
@@ -178,6 +285,7 @@ def test_documents_and_search(workspace, monkeypatch):
     "path",
     [
         "/api/overview",
+        "/api/jobs",
         "/api/runs",
         "/api/runs/run-1",
         "/api/traces",

@@ -4,6 +4,7 @@ import pytest
 from typer.testing import CliRunner
 
 from xclaw.cli import app
+from xclaw.evals import track_c
 from xclaw.evals.rag import CATEGORIES, STRATEGIES, load_corpus, load_questions, run_rag_eval
 from xclaw.evals.report import render_report
 from xclaw.evals.triage import load_items, run_triage_eval
@@ -60,6 +61,62 @@ def test_rag_fixture_integrity():
             assert dates == sorted(dates) and dates[-1] > dates[0]
 
 
+def test_trajectory_fixture_integrity():
+    cases = track_c.load_trajectories()
+    counts = Counter(case.category for case in cases)
+    assert len(cases) >= 24
+    assert len({case.id for case in cases}) == len(cases)
+    assert counts.keys() == set(track_c.CATEGORIES)
+    minimums = dict(zip(track_c.CATEGORIES, (7, 5, 4, 5, 5), strict=True))
+    assert all(counts[category] >= minimum for category, minimum in minimums.items())
+    assert all(case.inputs and case.expected for case in cases)
+
+
+async def test_offline_trajectory_evaluation_and_report(monkeypatch):
+    def no_network(*_args, **_kwargs):
+        pytest.fail("Offline trajectory attempted a network connection")
+
+    monkeypatch.setattr("socket.socket.connect", no_network)
+    monkeypatch.setattr("socket.socket.connect_ex", no_network)
+    monkeypatch.setattr("socket.getaddrinfo", no_network)
+    monkeypatch.setenv("XCLAW_FEISHU_REPLY_PREFIX", "unrelated external setting")
+    monkeypatch.setenv("XCLAW_MCP_CONFIG", "unrelated-mcp.json")
+    cases = track_c.load_trajectories()
+    report = await track_c.run_trajectory_eval()
+    assert report.overall.model_dump() == {
+        "total": len(cases),
+        "passed": len(cases),
+        "pass_rate": 1.0,
+    }
+    counts = Counter(case.category for case in cases)
+    assert {key: metrics.total for key, metrics in report.by_category.items()} == counts
+    assert all(metrics.pass_rate == 1.0 for metrics in report.by_category.values())
+    for case, outcome in zip(cases, report.cases, strict=True):
+        assert outcome.id == case.id and outcome.category == case.category
+        assert outcome.passed and outcome.observed == case.expected and outcome.error is None
+
+    markdown = render_report("offline", trajectory=report)
+    assert "## Track C — Agent tool use and guardrails" in markdown
+    assert f"| Overall | {len(cases)} | {len(cases)} | 100.0% |" in markdown
+    for category, total in counts.items():
+        assert f"| {category} | {total} | {total} | 100.0% |" in markdown
+    for case in cases:
+        assert f"| {case.id} | Pass |" in markdown
+
+
+async def test_trajectory_mismatches_are_reported(monkeypatch):
+    case = track_c.load_trajectories()[0]
+    changed = case.model_copy(update={"expected": {"error": "different fixture expectation"}})
+    monkeypatch.setattr(track_c, "load_trajectories", lambda: [changed])
+    report = await track_c.run_trajectory_eval()
+    assert report.overall.pass_rate == 0.0
+    assert not report.cases[0].passed
+    assert report.cases[0].observed == case.expected
+    markdown = render_report("offline", trajectory=report)
+    assert f"| {case.id} | Fail |" in markdown
+    assert "different fixture expectation" in markdown and "Observed =" in markdown
+
+
 async def test_offline_evaluations_and_report(monkeypatch):
     async def no_network(*args, **kwargs):
         pytest.fail("Offline evaluation attempted an HTTP request")
@@ -113,7 +170,8 @@ async def test_offline_evaluations_and_report(monkeypatch):
     [
         ("triage", ["Track A"]),
         ("rag", ["Track B"]),
-        ("all", ["Track A", "Track B"]),
+        ("trajectory", ["Track C"]),
+        ("all", ["Track A", "Track B", "Track C"]),
     ],
 )
 def test_eval_cli_offline(command, sections, tmp_path, monkeypatch):
@@ -137,6 +195,9 @@ def test_eval_cli_offline(command, sections, tmp_path, monkeypatch):
     assert all(section in report for section in sections)
     assert ("## Track A" in report) == ("Track A" in sections)
     assert ("## Track B" in report) == ("Track B" in sections)
+    assert ("## Track C" in report) == ("Track C" in sections)
+    if "Track C" in sections:
+        assert "| Overall | 3 | 3 | 100.0% |" in report
     assert "Offline deterministic benchmark" in report
     assert not (tmp_path / "data").exists()
 
@@ -145,3 +206,5 @@ def test_eval_cli_validation():
     runner = CliRunner()
     assert runner.invoke(app, ["eval", "rag", "--sample", "0"]).exit_code == 2
     assert runner.invoke(app, ["eval", "triage", "--mode", "invalid"]).exit_code == 2
+    result = runner.invoke(app, ["eval", "trajectory", "--mode", "live"])
+    assert result.exit_code == 1 and "Track C supports offline mode only" in result.output

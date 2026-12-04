@@ -52,6 +52,10 @@ def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
     def overview():
         return queries.overview(db, settings.embed_model)
 
+    @api.get("/jobs")
+    def jobs(limit: Limit = 100):
+        return queries.watch_jobs(db, limit=limit)
+
     @api.get("/runs")
     def runs(limit: Limit = 50):
         return queries.recent_runs(db, limit)

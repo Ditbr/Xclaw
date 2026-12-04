@@ -21,6 +21,46 @@ def _counts(conn: Connection, sql: str, keys: Iterable[str]) -> dict[str, int]:
     return {key: counts.get(key, 0) for key in keys}
 
 
+def _table_exists(conn: Connection, table_name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _stage7_counts(conn: Connection) -> dict[str, int]:
+    counts = {}
+    for table, projections in (
+        (
+            "watch_jobs",
+            {
+                "watch_jobs_active": "COUNT(*) FILTER (WHERE enabled = 1)",
+                "watch_jobs_total": "COUNT(*)",
+            },
+        ),
+        (
+            "chat_messages",
+            {"chat_sessions_count": "COUNT(DISTINCT chat_id)", "chat_messages_count": "COUNT(*)"},
+        ),
+        ("custom_sources", {"custom_sources_count": "COUNT(*)"}),
+        ("user_memories", {"user_memories_count": "COUNT(*)"}),
+        (
+            "raw_items",
+            {"manual_ingests_count": "COUNT(*) FILTER (WHERE source_id = 'manual-ingest')"},
+        ),
+    ):
+        if _table_exists(conn, table):
+            values = conn.execute(
+                f"SELECT {', '.join(projections.values())} FROM {table}"
+            ).fetchone()
+            counts.update(zip(projections, values, strict=True))
+        else:
+            counts.update(dict.fromkeys(projections, 0))
+    return counts
+
+
 def overview(db: Database, model: str) -> dict[str, Any]:
     with db.connect() as conn:
         conn.execute("BEGIN")
@@ -62,6 +102,7 @@ def overview(db: Database, model: str) -> dict[str, Any]:
             FROM traces
         """).fetchone()
         )
+        stage7 = _stage7_counts(conn)
     searchable = coverage["searchable_chunks"]
     return {
         "sources_count": len(sources),
@@ -73,7 +114,34 @@ def overview(db: Database, model: str) -> dict[str, Any]:
         **usage,
         "vector_coverage": coverage["embedded_chunks"] / searchable if searchable else 0.0,
         "feedback": feedback,
+        **stage7,
     }
+
+
+def watch_jobs(db: Database, limit: int = 100) -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        if not _table_exists(conn, "watch_jobs"):
+            return []
+        # Feishu commands can derive the title directly from the private payload.
+        return [
+            dict(row)
+            for row in conn.execute(
+                """
+            SELECT id, kind,
+                   CASE WHEN instr(query_or_message, title) = 1
+                          OR (query_or_message != '' AND instr(title, query_or_message) > 0)
+                          OR (chat_id != '' AND instr(title, chat_id) > 0)
+                        THEN '[redacted]' ELSE title END AS title,
+                   schedule_kind, schedule_value, timezone, enabled, next_run_at, last_run_at,
+                   created_at,
+                   CASE WHEN length(chat_id) > 6 THEN '...' || substr(chat_id, -6)
+                        ELSE '***' END AS chat_id_masked
+            FROM watch_jobs ORDER BY enabled DESC, next_run_at ASC, id DESC LIMIT ?
+            """,
+                (limit,),
+            )
+        ]
 
 
 def recent_runs(db: Database, limit: int) -> list[dict[str, Any]]:
