@@ -506,7 +506,7 @@
 ---
 
 ### FIX-028: 飞书普通问答多工具等待期间无“思考中”占位卡片与原地刷新
-* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-04
 * **影响位置**：`src/xclaw/channels/feishu.py`
 * **现象与复现**：
   * 复杂问题触发 2–3 次工具调用（耗时 10–25 秒）时，聊天窗口全程静默，用户无从得知机器人正在检索还是异常卡死。
@@ -516,13 +516,13 @@
   1. 在 `LarkAPIMessenger` 补充 `patch_card(message_id, card)`（调用飞书 `im.v1.message.patch`），普通问答先秒回“正在思考与检索中…”占位卡片，工具推进或完成后原地更新为最终回答卡片（失败则回退常规回复）。
 * **验证计划**：
   * 离线单测覆盖占位发送、原地 `patch_card` 更新及降级兜底路径。
-* **修复结果**：待排期修复。
+* **修复结果**：提交 `db7a5c0` 实现 `build_thinking_card()`、`LarkAPIMessenger.patch_card()` 与限频工具进度刷新；最终卡片更新前等待在途进度更新完成避免覆盖，若 `patch_card` 失败自动回退常规回复（`312 passed`，已部署阿里云 ECS）。
 
 ---
 
 ### FIX-029: 飞书尚不支持多模态输入（图片、PDF 文档附件、语音消息）
-* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
-* **影响位置**：`src/xclaw/channels/feishu.py`、`src/xclaw/pipeline/ingest.py`
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/channels/feishu.py`、`src/xclaw/pipeline/ingest.py`、`pyproject.toml`
 * **现象与复现**：
   * 在飞书直接发送论文 PDF 附件、报错截图或语音消息时，`on_message` 会忽略非 `text`/`post` 类型消息。
 * **根因分析**：
@@ -532,13 +532,13 @@
   2. 按需扩展图片（调用支持视觉的模型）与语音转写。
 * **验证计划**：
   * 离线单测覆盖 PDF 附件提取、大小上限防御与入库闭环。
-* **修复结果**：待排期修复。
+* **修复结果**：提交 `0e1e7a4` 引入 `pypdf==7.2.0`，实现 `extract_pdf_text()`、`ingest_pdf_bytes()`（10 MiB 限制、SHA-256 去重、Vault/SQLite 入库与向量索引）及 `LarkAPIMessenger.download_message_resource()` / `FeishuBotService.handle_file_message()`，并对图片/语音等暂未支持附件给出一次性友好提示（`332 passed`，ECS 容器实测 `pypdf 7.2.0` 就绪）。
 
 ---
 
 ### FIX-030: 飞书内不支持动态新增自定义信源，且缺跨会话长期个人记忆
-* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
-* **影响位置**：`src/xclaw/storage/db.py`、`src/xclaw/tools/knowledge.py`、`src/xclaw/channels/feishu.py`
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/storage/db.py`、`src/xclaw/tools/knowledge.py`、`src/xclaw/channels/feishu.py`、`src/xclaw/collectors/rss.py`
 * **现象与复现**：
   * `/sources` 仅能开关 `config/sources.yaml` 中已有信源，无法在飞书里动态添加新的 RSS 博客或 GitHub 仓库；`chat_messages` 仅保存最近 12 条滑动窗口，`/clear` 后长期背景偏好易丢失。
 * **根因分析**：
@@ -548,13 +548,13 @@
   2. 增加轻量 `user_memories` 表及 `remember_fact` / `forget_fact` 工具，将用户长期技术栈/目标背景注入系统提示词，与 `/clear` 会话清空解耦。
 * **验证计划**：
   * 离线单测覆盖自定义信源增删查采闭环与长期记忆跨 `/clear` 持久化。
-* **修复结果**：待排期修复。
+* **修复结果**：提交 `0e1e7a4` 新增 SQLite `custom_sources` 与 `user_memories` 表、`load_effective_sources()`（YAML 优先、删除自定义源保留历史条目、自定义 RSS 采集逐跳校验公网 IP 防 SSRF），并在飞书开放 `/sources add|remove`、`/memory add|del` 及对应 AgentLoop 工具（`/clear` 不清除长期记忆）。全量 `332 passed`，ECS 已建表上线。
 
 ---
 
 ### FIX-031: 飞书运维指令缺少 `open_id` 管理员白名单隔离
-* **状态**：`OPEN` | **优先级**：`P2` | **发现日期**：2026-12-04
-* **影响位置**：`src/xclaw/config.py`、`src/xclaw/channels/feishu.py`
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/config.py`、`src/xclaw/channels/feishu.py`、`src/xclaw/tools/knowledge.py`
 * **现象与复现**：
   * 若将机器人拉入多人讨论群，群内任意成员均可执行 `/profile`、`/sources disable`、`/bind`、`/prefix` 等全局写操作。
 * **根因分析**：
@@ -564,7 +564,7 @@
   2. 当配置非空时，对写操作指令（`/bind`、`/unbind`、`/profile <new>`、`/sources enable|disable|reset`、`/prefix <new>`、`/collect`）与对应工具做管理员鉴权。
 * **验证计划**：
   * 离线单测覆盖白名单为空放行、管理员放行、非管理员拒绝写操作但允许正常问答。
-* **修复结果**：待排期修复。
+* **修复结果**：提交 `db7a5c0` 与 `0e1e7a4` 实现 `XCLAW_FEISHU_ADMIN_OPEN_IDS`（空值默认全放行），非管理员拦截全局写指令（`/bind`、`/unbind`、`/collect`、`/profile <new>`、`/prefix <new|off>`、`/sources enable|disable|reset|add|remove`）及对应 Agent 写工具，保留正常问答、只读查询与会话级任务操作（`332 passed`，已上线）。
 
 ---
 
