@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from xclaw.collectors.registry import create_default_registry, run_collection
-from xclaw.config import Settings, load_sources
+from xclaw.config import Settings, load_effective_sources
 from xclaw.llm.embeddings import EmbeddingProvider
 from xclaw.llm.router import ModelRouter
 from xclaw.models import DigestStats, DocumentRecord, RawItemStatus
@@ -285,7 +285,7 @@ class Heartbeat:
         collection = []
         if pipeline_type == "heartbeat":
             collection = await run_collection(
-                load_sources(self.settings.sources_config),
+                load_effective_sources(self.settings.sources_config, self.db),
                 self.db,
                 self.vault,
                 create_default_registry(self.settings),

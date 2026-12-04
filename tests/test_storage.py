@@ -11,6 +11,7 @@ from sqlite3 import IntegrityError
 
 import pytest
 
+from xclaw.config import load_effective_sources
 from xclaw.models import (
     DocumentRecord,
     DocumentTier,
@@ -299,3 +300,57 @@ def test_workspace_backup_rotation_keeps_newest_and_ignores_unrelated_files(
     assert next_result.archive_path != result.archive_path
     assert next_result.pruned == [newest_old]
     assert set(output.iterdir()) == {result.archive_path, next_result.archive_path, unrelated}
+
+
+def test_custom_sources_merge_and_delete_preserves_history(tmp_path):
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    path = tmp_path / "sources.yaml"
+    path.write_text("sources:\n  - {id: built-in, name: YAML, type: rss}\n", encoding="utf-8")
+    db.upsert_custom_source(SourceConfig(id="built-in", name="Collision", type="rss"))
+    source = SourceConfig(
+        id="extra", name="Releases", type="github_releases", params={"repos": ["org/project"]},
+    )
+    db.upsert_custom_source(source)
+    renamed = source.model_copy(update={"name": "Updated"})
+    db.upsert_custom_source(renamed)
+    assert db.list_custom_sources()[1] == renamed
+    assert [(row.id, row.name) for row in load_effective_sources(path, db)] == [
+        ("built-in", "YAML"), ("extra", "Updated"),
+    ]
+    raw_id, inserted = db.insert_raw_item(
+        RawItem(
+            source_id=source.id, source_type=source.type, external_id="v1",
+            url="https://github.com/org/project/releases/tag/v1", title="v1",
+        )
+    )
+    assert inserted
+    assert db.delete_custom_source(source.id)
+    assert not db.delete_custom_source(source.id)
+    assert [row.id for row in load_effective_sources(path, db)] == ["built-in"]
+    assert db.get_source_enabled_overrides()[source.id] is False
+    assert db.list_raw_items()[0]["id"] == raw_id
+    db.upsert_custom_source(source)
+    assert db.upsert_source(source) is True
+    assert db.list_raw_items()[0]["id"] == raw_id
+
+
+def test_user_memories_crud_isolated_and_persistent(tmp_path):
+    path = tmp_path / "xclaw.db"
+    db = Database(path)
+    db.init_schema()
+    first = db.add_user_memory("sender", "  Prefers Python.  ")
+    assert first == db.add_user_memory("sender", "Prefers Python.")
+    latest = db.add_user_memory("sender", "Works with SQLite.")
+    peer = db.add_user_memory("peer", "Prefers Python.")
+    assert peer["id"] != first["id"]
+    assert set(first) == {"id", "scope_key", "content", "created_at"}
+    assert first["content"] == "Prefers Python."
+    reopened = Database(path)
+    reopened.init_schema()
+    assert reopened.list_user_memories("sender") == [latest, first]
+    assert reopened.list_user_memories("sender", limit=1) == [latest]
+    assert not reopened.delete_user_memory(first["id"], scope_key="peer")
+    assert reopened.delete_user_memory(first["id"], scope_key="sender")
+    assert not reopened.delete_user_memory(first["id"], scope_key="sender")
+    assert reopened.list_user_memories("peer") == [peer]

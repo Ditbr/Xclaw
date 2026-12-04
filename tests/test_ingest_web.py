@@ -4,13 +4,16 @@ import asyncio
 import json
 import socket
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from io import BytesIO
 
 import httpx
 import pytest
 from test_pipeline import ExampleEmbedding
 from test_synthesis import _index_history, _note_payload
 
-from xclaw.config import Settings
+from xclaw.collectors.registry import create_default_registry, run_collection
+from xclaw.config import Settings, load_effective_sources
 from xclaw.models import RawItem, SourceConfig, SourceType
 from xclaw.pipeline import ingest
 from xclaw.pipeline.ingest import IngestError, fetch_url_content, ingest_url, validate_public_url
@@ -143,6 +146,45 @@ async def test_owned_client_pins_public_address_and_preserves_tls_hostname(setti
         "https://example.test:8443/page", settings=settings, resolver=public_dns
     )
     assert page.url == "https://example.test:8443/page"
+
+
+@pytest.mark.parametrize("private_redirect", [False, True])
+async def test_custom_rss_collection_checks_each_target(settings, monkeypatch, private_redirect):
+    db = Database(settings.db_path)
+    db.init_schema()
+    path = settings.data_dir / "sources.yaml"
+    path.write_text("sources: []\n", encoding="utf-8")
+    db.upsert_custom_source(SourceConfig(
+        id="custom", name="Custom feed", type="rss", params={"url": "https://example.test/feed"},
+    ))
+    requests = []
+    original_client = httpx.AsyncClient
+
+    def respond(request):
+        requests.append(request)
+        if private_redirect:
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/feed"})
+        feed = ATOM.replace("</entry>", '<link href="https://example.test/paper"/></entry>')
+        return httpx.Response(200, text=feed)
+
+    def mock_client(**kwargs):
+        return original_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(ingest.socket, "getaddrinfo", public_dns)
+    monkeypatch.setattr(ingest.httpx, "AsyncClient", mock_client)
+    [stats] = await run_collection(
+        load_effective_sources(path, db), db, MarkdownVault(settings.vault_dir),
+        create_default_registry(settings), write_vault=False,
+    )
+    [request] = requests
+    assert request.url.host == "93.184.216.34"
+    assert request.headers["host"] == "example.test"
+    if private_redirect:
+        assert "public IP" in stats.error
+        assert not db.list_raw_items()
+    else:
+        assert stats.inserted == 1 and stats.error is None
+        assert db.list_raw_items()[0]["source_id"] == "custom"
 
 
 @pytest.mark.parametrize("path", ["abs/2612.00001v2", "pdf/2612.00001v2.pdf"])
@@ -867,3 +909,88 @@ async def test_github_repo_updates_returns_metadata_when_releases_unavailable(
         "description": "",
         "releases": [],
     }
+
+
+def make_pdf(*pages, title="PDF metadata title", encrypted=False):
+    pdf = pytest.importorskip("pypdf")
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = pdf.PdfWriter()
+    if title is not None:
+        writer.add_metadata({"/Title": title})
+    font = writer._add_object(DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    }))
+    for text in pages:
+        page = writer.add_blank_page(width=200, height=200)
+        if text:
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+            })
+            stream = DecodedStreamObject()
+            stream.set_data(f"BT /F1 12 Tf 10 100 Td ({text}) Tj ET".encode("ascii"))
+            page[NameObject("/Contents")] = writer._add_object(stream)
+    if encrypted:
+        writer.encrypt("password")
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def test_extract_pdf_metadata_and_bounds():
+    data = make_pdf("First page", "Second page")
+    assert ingest.extract_pdf_text(data) == ("PDF metadata title", "First page\n\nSecond page")
+    assert ingest.extract_pdf_text(data, max_pages=1)[1] == "First page"
+    assert ingest.extract_pdf_text(data, max_chars=16)[1] == "First page\n\nSeco"
+    assert ingest.extract_pdf_text(make_pdf("No title", title=None)) == ("", "No title")
+
+
+@pytest.mark.parametrize("bad_input", ["empty", "corrupt", "oversize", "blank", "encrypted"])
+async def test_pdf_validation_errors(settings, bad_input):
+    if bad_input == "blank":
+        data, error = make_pdf(""), "no extractable text"
+    elif bad_input == "encrypted":
+        data, error = make_pdf("Secret", encrypted=True), "Encrypted"
+    elif bad_input == "oversize":
+        data, error = b"x" * (ingest._MAX_PDF_BYTES + 1), "10 MiB"
+    elif bad_input == "corrupt":
+        data, error = b"not a PDF", "Could not read"
+    else:
+        data, error = b"", "empty"
+    pytest.importorskip("pypdf")
+    db = Database(settings.db_path)
+    db.init_schema()
+    router = SynthesisRouter()
+    with pytest.raises(IngestError, match=error):
+        ingest.extract_pdf_text(data)
+    with pytest.raises(IngestError, match=error):
+        await ingest.ingest_pdf_bytes(
+            data, "attachment.pdf", db=db, settings=settings, router=router
+        )
+    assert not db.list_raw_items() and not router.requests
+
+
+async def test_ingest_pdf_publishes_indexes_and_deduplicates_by_content(settings):
+    data = make_pdf("Cursor replay and durable checkpoints.")
+    db = Database(settings.db_path)
+    db.init_schema()
+    router, provider = SynthesisRouter(), ExampleEmbedding()
+    kwargs = dict(db=db, settings=settings, router=router, embed_provider=provider)
+    first = await ingest.ingest_pdf_bytes(data, r"C:\folder\a report.pdf", **kwargs)
+    second = await ingest.ingest_pdf_bytes(data, "renamed.pdf", **kwargs)
+    digest = sha256(data).hexdigest()
+    assert first.doc.source_url == f"feishu://file/{digest[:16]}/a%20report.pdf"
+    assert second.doc == first.doc == db.get_document_record(first.doc.doc_id)
+    assert not first.already_exists and first.indexed_vectors > 0
+    assert second.already_exists and second.indexed_vectors == 0
+    assert (settings.vault_dir / first.doc.vault_path).is_file()
+    [request] = router.requests
+    assert request["representative"]["title"] == "PDF metadata title"
+    assert request["representative"]["content"] == "Cursor replay and durable checkpoints."
+    [item] = db.list_raw_items()
+    assert item["source_id"] == "manual-ingest"
+    assert item["status"] == "synthesized"
+    hits = await HybridRetriever(db, settings).search("cursor", mode="vector", provider=provider)
+    assert first.doc.doc_id in {hit.doc_id for hit in hits}

@@ -5,6 +5,7 @@ import json
 import signal
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
 
@@ -380,6 +381,8 @@ async def test_assistant_tools_and_memory_survive_restart(workspace):
         "ask_knowledge_base", "read_tool_output",
         "web_search", "read_url", "github_repo_updates", "ingest_url",
         "create_watch_job", "list_watch_jobs", "manage_watch_job",
+        "add_custom_source", "remove_custom_source", "remember_fact", "list_memories",
+        "forget_fact",
     }
     assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
     assert not list((settings.data_dir / "tool_outputs").iterdir())
@@ -1136,9 +1139,21 @@ def test_websocket_dispatch_and_signal_shutdown(
                     },
                 )
                 client._do_without_validation(bind)
+            for kind in ("image", "audio", "media", "file"):
+                for replay in (1, 2):
+                    payload = event(
+                        "im.message.receive_v1", f"evt-{kind}-{replay}",
+                        {"message": {
+                            "message_type": kind, "message_id": f"om_{kind}", "chat_id": "chat",
+                            "content": json.dumps(
+                                {"file_key": "file_key", "file_name": "notes.txt"}
+                            ),
+                        }},
+                    )
+                    client._do_without_validation(payload)
             async with asyncio.timeout(2):
                 while (
-                    len(messenger.texts) < 3 or not scheduler_calls
+                    len(messenger.texts) < 7 or not scheduler_calls
                     or (with_heartbeat and "heartbeat" not in calls)
                 ):
                     await asyncio.sleep(0.001)
@@ -1163,6 +1178,11 @@ def test_websocket_dispatch_and_signal_shutdown(
     assert "Xclaw 状态" in replies["om_test"]
     assert "已将当前会话绑定" in replies["ou_admin"]
     assert replies["ou_guest"] == "该操作仅限管理员执行。"
+    unsupported = "当前已支持文本、链接和 PDF 文档附件；图片/语音解析暂未开启。"
+    for kind in ("image", "audio", "media"):
+        assert replies[f"om_{kind}"] == unsupported
+    assert replies["om_file"] == "目前仅支持 PDF 文档附件研读入库。"
+    assert len(messenger.texts) == len(replies) == 7
     assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == "ou_admin"
     assert {target for target, _ in messenger.cards} == (
         {"job-chat", "default-chat"} if with_heartbeat else {"job-chat"}
@@ -1491,8 +1511,7 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     question = "结合本地笔记和最新资料，总结游标回放的最佳实践。"
     assert await service._run_agent("chat", question) == answer
     (_, first_options), (second_messages, _), (third_messages, _) = router.requests
-    # Feishu exposes 16 application tools and the context output reader.
-    assert len(first_options["tools"]) == 17
+    assert len(first_options["tools"]) == 22
     assert all(options["tools"] == first_options["tools"] for _, options in router.requests)
     local_result = json.loads(second_messages[-1]["content"])
     assert local_result["result"][0]["snippet"] == local_snippet
@@ -1683,3 +1702,195 @@ async def test_agent_creates_natural_language_jobs_with_local_time(workspace):
         assert "当前北京时间：" in prompt and f"(周{'一二三四五六日'[now.weekday()]})" in prompt
         result = json.loads(router.requests[index + 1][0][-1]["content"])
         assert result["ok"] and result["result"]["next_run_local"].endswith("09:00")
+
+
+@pytest.mark.parametrize("outcome", ["new", "duplicate", "download_error"])
+async def test_feishu_file_message_acks_before_background_ingest(
+    workspace, monkeypatch, outcome,
+):
+    db, settings, [note, _] = workspace
+    messenger = Messenger()
+    router = ScriptedRouter([])
+    service = FeishuBotService(db, settings, messenger, router=router)
+    download_calls = []
+    archive_calls = []
+    acknowledgement = "正在下载并研读 PDF 文档，完成后自动推送知识卡片..."
+
+    def download(message_id, file_key):
+        assert (message_id, acknowledgement) in messenger.texts
+        download_calls.append((message_id, file_key))
+        if outcome == "download_error":
+            raise IngestError("附件过大")
+        return b"mock PDF"
+
+    async def archive(data, filename, **kwargs):
+        assert kwargs["db"] is db and kwargs["router"] is router
+        archive_calls.append((data, filename))
+        return IngestResult(note, outcome == "duplicate", 0)
+
+    monkeypatch.setattr(messenger, "download_message_resource", download, raising=False)
+    monkeypatch.setattr(feishu, "ingest_pdf_bytes", archive)
+    kwargs = dict(chat_id="chat", message_id="pdf", file_key="key", file_name="Guide.PDF")
+    assert await service.handle_file_message(**kwargs)
+    assert messenger.texts == [("pdf", acknowledgement)]
+    assert not await service.handle_file_message(**kwargs)
+    assert await service.handle_file_message(
+        **(kwargs | {"message_id": "other", "file_name": "Guide.docx"})
+    )
+    await asyncio.gather(*service._background_tasks)
+    assert download_calls == [("pdf", "key")]
+    assert messenger.texts[1:].count(("other", "目前仅支持 PDF 文档附件研读入库。")) == 1
+    if outcome == "download_error":
+        assert ("pdf", "PDF 归档失败：附件过大") in messenger.texts
+        assert not archive_calls and not messenger.cards
+    else:
+        assert archive_calls == [(b"mock PDF", "Guide.PDF")]
+        [(chat_id, card)] = messenger.cards
+        assert chat_id == "chat" and note.title in card["header"]["title"]["content"]
+        assert ("已归档" in card["elements"][0]["content"]) == (outcome == "duplicate")
+
+
+def test_lark_download_message_resource_limits_sdk_response(monkeypatch):
+    pytest.importorskip("lark_oapi")
+    successful = True
+
+    def get(request):
+        assert (request.message_id, request.file_key) == ("om_123", "file_key")
+        assert request.type == "file"
+        return SimpleNamespace(success=lambda: successful, file=BytesIO(b"12345"))
+
+    messenger = feishu.LarkAPIMessenger("mock", "mock")
+    monkeypatch.setattr(messenger._client.im.v1.message_resource, "get", get)
+    assert messenger.download_message_resource("om_123", "file_key", max_bytes=5) == b"12345"
+    with pytest.raises(IngestError, match="超过大小限制"):
+        messenger.download_message_resource("om_123", "file_key", max_bytes=4)
+    successful = False
+    with pytest.raises(IngestError, match="无法从飞书下载"):
+        messenger.download_message_resource("om_123", "file_key")
+
+
+async def test_feishu_custom_source_commands(workspace, monkeypatch):
+    from test_ingest_web import public_dns
+
+    db, settings, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    monkeypatch.setattr("xclaw.pipeline.ingest.socket.getaddrinfo", public_dns)
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+
+    async def send(text, sender="admin"):
+        assert await service.handle_text_message(
+            chat_id="chat", message_id=str(len(messenger.texts)), text=text, sender_open_id=sender,
+        )
+        return messenger.texts[-1][1]
+
+    assert "仅限管理员" in await send("/sources add github g owner/repo", "guest")
+    assert "已保存信源 rss-feed" in await send(
+        "/sources add rss rss-feed https://example.test/rss 技术 博客"
+    )
+    assert "已保存信源 g" in await send("/sources add github g owner/repo GitHub Releases")
+    assert "仅限管理员" in await send("/sources remove g", "guest")
+    assert "公网" in await send("/sources add rss local http://127.0.0.1/feed")
+    assert "owner/repo" in await send("/sources add github bad example.org/repo")
+    assert "owner/repo" in await send("/sources add github bad owner/..")
+    assert "YAML" in await send("/sources add github demo owner/repo")
+    github, rss = db.list_custom_sources()
+    assert (github.name, github.params) == ("GitHub Releases", {"repos": ["owner/repo"]})
+    assert (rss.name, rss.params) == ("技术 博客", {"url": "https://example.test/rss"})
+    assert "技术 博客" in await send("/sources", "guest")
+    assert "已禁用" in await send("/sources disable rss-feed")
+    assert "已启用" in await send("/sources reset rss-feed")
+    assert "已移除信源 g" in await send("/sources remove g")
+    assert "未找到" in await send("/sources remove g")
+    assert [source.id for source in db.list_custom_sources()] == ["rss-feed"]
+
+
+@pytest.mark.parametrize("sender", ["admin", "guest"])
+async def test_feishu_custom_source_tools_are_admin_gated(workspace, sender):
+    db, settings, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    router = ScriptedRouter([
+        call_chunks(
+            "add_custom_source",
+            '{"source_id":"extra","source_type":"github","target":"owner/repo"}',
+            "add",
+        ),
+        call_chunks("remove_custom_source", '{"source_id":"extra"}', "remove"),
+        [choice({"content": "已处理。"}, "stop")],
+    ])
+    service = FeishuBotService(db, settings, Messenger(), router=router)
+    await service._run_agent("chat", "添加并移除该源", sender_open_id=sender)
+    declared = {tool["function"]["name"] for tool in router.requests[0][1]["tools"]}
+    results = [json.loads(messages[-1]["content"]) for messages, _ in router.requests[1:]]
+    assert not db.list_custom_sources()
+    if sender == "admin":
+        assert {"add_custom_source", "remove_custom_source"} <= declared
+        assert results[0]["result"]["params"] == {"repos": ["owner/repo"]}
+        assert results[1]["result"]["removed"] is True
+        assert db.get_source_enabled_overrides() == {"extra": False}
+    else:
+        assert {"add_custom_source", "remove_custom_source"}.isdisjoint(declared)
+        assert [result["error"] for result in results] == [
+            "Unknown tool: add_custom_source", "Unknown tool: remove_custom_source",
+        ]
+        assert not db.get_source_enabled_overrides()
+
+
+async def test_feishu_memory_commands_persist_across_clear_and_restart(workspace):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+
+    async def send(text, sender=" user ", chat="chat"):
+        await service.handle_text_message(
+            chat_id=chat, message_id=str(len(messenger.texts)), text=text, sender_open_id=sender,
+        )
+        return messenger.texts[-1][1]
+
+    assert "已保存长期记忆" in await send("/memory add 我用 Python")
+    assert "300" in await send("/memory add " + "长" * 301)
+    db.append_chat_turn("chat", "旧问题", "旧回答")
+    [memory] = db.list_user_memories("user")
+    assert f"#{memory['id']} 我用 Python" in await send("/memory", chat="another-chat")
+    assert "暂无" in await send("/memory", sender="peer")
+    assert "已清空" in await send("/clear")
+    assert not db.list_recent_chat_messages("chat")
+
+    router = ScriptedRouter([
+        [choice({"content": "已了解。"}, "stop")],
+        [choice({"content": "知道了。"}, "stop")],
+    ])
+    service = FeishuBotService(Database(db.db_path), settings, messenger, router=router)
+    await service._run_agent("another-chat", "我的偏好是什么？", sender_open_id="user")
+    await service._run_agent("chat", "我的偏好是什么？", sender_open_id="peer")
+    (owner, _), (peer, _) = router.requests
+    assert "用户长期记忆（跨会话持久，/clear 不会清除）：" in owner[0]["content"]
+    assert f"- #{memory['id']} 我用 Python" in owner[0]["content"]
+    assert "我用 Python" not in peer[0]["content"]
+    assert "未找到" in await send(f"/memory del {memory['id']}", sender="peer")
+    assert "已删除" in await send(f"/memory del #{memory['id']}", chat="another-chat")
+    assert not db.list_user_memories("user")
+    assert "已保存" in await send("/memory add 会话专属", sender="")
+    assert "会话专属" in await send("/memory", sender="")
+    assert "暂无" in await send("/memory", sender="", chat="another-chat")
+
+
+async def test_feishu_agent_memory_tools_are_scoped(workspace):
+    db, settings, _ = workspace
+    other = db.add_user_memory("peer", "peer-only fact")
+    owned = db.add_user_memory("user", "old fact")
+    router = ScriptedRouter([
+        call_chunks("remember_fact", '{"content":"  prefers Python  "}', "remember"),
+        call_chunks("list_memories", "{}", "list"),
+        call_chunks("forget_fact", json.dumps({"memory_id": other["id"]}), "foreign"),
+        call_chunks("forget_fact", json.dumps({"memory_id": owned["id"]}), "forget"),
+        [choice({"content": "已更新。"}, "stop")],
+    ])
+    service = FeishuBotService(db, settings, Messenger(), router=router)
+    await service._run_agent("chat", "记住我的偏好并忘记旧记忆。", sender_open_id="user")
+    results = [json.loads(messages[-1]["content"])["result"] for messages, _ in router.requests[1:]]
+    assert results[0]["scope_key"] == "user"
+    assert [row["content"] for row in results[1]] == ["prefers Python", "old fact"]
+    assert results[2:] == [{"deleted": False}, {"deleted": True}]
+    assert db.list_user_memories("peer") == [other]
+    assert db.list_user_memories("user") == [results[0]]

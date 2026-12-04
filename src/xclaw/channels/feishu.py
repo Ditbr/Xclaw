@@ -18,6 +18,8 @@ from sqlite3 import IntegrityError
 from typing import TYPE_CHECKING, Any, Protocol
 from weakref import WeakValueDictionary
 
+from pydantic import Field
+
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.config import (
     FEISHU_DIGEST_CHAT_KEY,
@@ -28,7 +30,7 @@ from xclaw.config import (
 )
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentRecord
-from xclaw.pipeline.ingest import IngestError, ingest_url
+from xclaw.pipeline.ingest import IngestError, IngestResult, ingest_pdf_bytes, ingest_url
 from xclaw.pipeline.watchlist import (
     DEFAULT_TIMEZONE,
     WatchScheduler,
@@ -41,10 +43,14 @@ from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
 from xclaw.tools.knowledge import (
     PROFILE_MAX_LENGTH,
+    AddCustomSourceArguments,
     SourceArguments,
+    ToolArguments,
+    add_custom_source,
     manage_sources,
     register_assistant_tools,
     register_knowledge_tools,
+    remove_custom_source,
     save_profile_override,
 )
 from xclaw.tools.registry import ToolError, ToolRegistry
@@ -80,6 +86,13 @@ _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
 _JOB_COMMANDS = {"/jobs", "/remind", "/watch", "/runjob", "/unjob"}
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"[0-9]{1,19}")
+_MEMORY_MAX_LENGTH = 300
+_SOURCES_USAGE = (
+    "用法：/sources [enable|disable|reset 信源ID]\n"
+    "/sources add rss <id> <url> [名称]\n"
+    "/sources add github <id> <owner/repo> [名称]\n"
+    "/sources remove <id>"
+)
 _ASSISTANT_PROMPT = (
     "你是飞书里的 Xclaw 助手。自然交流，回答通用问题，结合当前会话历史理解追问。"
     "默认用中文，必要时跟随用户的语言；用简洁的 Markdown 排版。"
@@ -122,7 +135,7 @@ def _search_backend_status(settings: Settings) -> str:
 def _normalize_incoming_text(text: str) -> str:
     cleaned = _MENTION_RE.sub(" ", text).strip()
     parts = cleaned.split(maxsplit=1)
-    if len(parts) == 2 and parts[0] == "/prefix":
+    if len(parts) == 2 and parts[0] in {"/prefix", "/memory"}:
         return cleaned
     if len(parts) != 2 or parts[0] != "/ingest":
         return _URL_BEFORE_NON_ASCII_RE.sub(r"\g<0> ", cleaned)
@@ -188,6 +201,19 @@ def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | N
     return "\n".join(paragraphs).strip() or None
 
 
+def _extract_feishu_file(raw_content: str) -> tuple[str, str] | None:
+    try:
+        payload = json.loads(raw_content)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    key, name = payload.get("file_key"), payload.get("file_name")
+    if isinstance(key, str) and key.strip() and isinstance(name, str) and name.strip():
+        return key.strip(), name.strip()
+    return None
+
+
 class FeishuMessenger(Protocol):
     """Outbound messaging with optional patch_card(message_id, card) support."""
 
@@ -196,6 +222,11 @@ class FeishuMessenger(Protocol):
     def reply_card(self, message_id: str, card: dict[str, Any]) -> str | None: ...
 
     def reply_text(self, message_id: str, text: str) -> None: ...
+
+    def download_message_resource(
+        self, message_id: str, file_key: str, *, resource_type: str = "file",
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> bytes: ...
 
 
 @dataclass(frozen=True)
@@ -237,7 +268,7 @@ def build_note_card(doc: DocumentRecord) -> dict[str, Any]:
         {"tag": "markdown", "content": f"**摘要**：{doc.summary[:900]}"},
     ]
     meta_parts = [f"ID: `{doc.doc_id}`"]
-    if doc.source_url:
+    if doc.source_url and not doc.source_url.startswith("feishu://file/"):
         meta_parts.append(f"[原文链接]({doc.source_url})")
     if tags_line:
         meta_parts.append(tags_line)
@@ -405,14 +436,18 @@ def build_help_card() -> dict[str, Any]:
     return _markdown_card(
         "🦞 Xclaw 使用帮助",
         "直接发消息即可聊天、查询知识库或继续追问。\n\n"
-        "- `/ask 问题`：检索知识库并校验引用 · `/clear`：清空当前会话记忆\n"
+        "- `/ask 问题`：检索知识库并校验引用 · `/clear`：清空当前会话历史\n"
+        "- `/memory`：查看长期记忆 · `/memory add <内容>` · `/memory del <ID>`\n"
         "- `/prefix [内容|off|clear]`：查看、设置或清除回复前缀覆盖\n"
         "- `/digest`：查看最新简报 · `/collect`：采集并生成简报\n"
         "- `/bind` / `/unbind`：绑定当前会话或解除简报绑定\n"
         "- `/profile [内容]`：查看或更新兴趣画像\n"
         "- `/sources [enable|disable|reset 信源ID]`：查看或管理信源\n"
+        "- `/sources add rss <id> <url> [名称]` · "
+        "`/sources add github <id> <owner/repo> [名称]` · `/sources remove <id>`（管理员）\n"
         "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
         "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
+        "- 直接发送 PDF 文件：研读并归档到知识库\n"
         "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖\n\n"
         "直接说「明天早上 9 点提醒我投递简历」或「每天 9 点帮我关注 LangGraph 最新动态」。\n"
         "- `/jobs`：查看当前会话的提醒和主题关注\n"
@@ -459,6 +494,45 @@ def _parse_job_id(value: Any) -> int:
     if type(value) is not int or not 1 <= value <= MAX_JOB_ID:
         raise ToolError("任务 ID 须为正整数。")
     return value
+
+
+class RememberArguments(ToolArguments):
+    content: str
+
+
+class ForgetArguments(ToolArguments):
+    memory_id: int = Field(strict=True, ge=1, le=2**63 - 1)
+
+
+def _remember_fact(db: Database, scope_key: str, content: str) -> dict[str, Any]:
+    content = content.strip()
+    if not 1 <= len(content) <= _MEMORY_MAX_LENGTH:
+        raise ToolError(f"记忆内容须为 1 至 {_MEMORY_MAX_LENGTH} 字。")
+    return db.add_user_memory(scope_key, content)
+
+
+def _register_memory_tools(registry: ToolRegistry, db: Database, scope_key: str) -> None:
+    async def remember(args: RememberArguments) -> dict[str, Any]:
+        return _remember_fact(db, scope_key, args.content)
+
+    async def list_memories(args: ToolArguments) -> list[dict[str, Any]]:
+        return db.list_user_memories(scope_key)
+
+    async def forget(args: ForgetArguments) -> dict[str, bool]:
+        return {"deleted": db.delete_user_memory(args.memory_id, scope_key=scope_key)}
+
+    registry.register(
+        "remember_fact", "Save a personal fact or preference on the user's explicit request.",
+        RememberArguments, remember,
+    )
+    registry.register(
+        "list_memories", "List the current user's saved facts and preferences.",
+        ToolArguments, list_memories,
+    )
+    registry.register(
+        "forget_fact", "Delete a saved fact by memory ID on the user's explicit request.",
+        ForgetArguments, forget,
+    )
 
 
 def _parse_job_schedule(argument: str) -> tuple[ScheduleKind, str, str]:
@@ -525,6 +599,35 @@ class LarkAPIMessenger:
         self._client = (
             lark.Client.builder().app_id(app_id).app_secret(app_secret).timeout(timeout).build()
         )
+
+    def download_message_resource(
+        self, message_id: str, file_key: str, *, resource_type: str = "file",
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> bytes:
+        from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+        if max_bytes < 0:
+            raise IngestError("附件大小限制须为非负数。")
+        request = (
+            GetMessageResourceRequest.builder()
+            .message_id(message_id)
+            .file_key(file_key)
+            .type(resource_type)
+            .build()
+        )
+        try:
+            response = self._client.im.v1.message_resource.get(request)
+            if not response.success() or response.file is None:
+                raise IngestError("无法从飞书下载附件。")
+            with response.file as resource:
+                data = resource.read(max_bytes + 1)
+        except IngestError:
+            raise
+        except Exception as error:
+            raise IngestError("无法从飞书下载附件。") from error
+        if len(data) > max_bytes:
+            raise IngestError(f"附件超过大小限制（{max_bytes} 字节）。")
+        return data
 
     def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
         from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
@@ -704,6 +807,27 @@ class FeishuBotService:
         allowed = self._settings.admin_open_id_set
         return not allowed or open_id.strip() in allowed
 
+    async def handle_file_message(
+        self, *, chat_id: str, message_id: str, file_key: str, file_name: str,
+        sender_open_id: str = "",
+    ) -> bool:
+        if not message_id or self._mark_seen(message_id):
+            return False
+        if not file_name.strip().lower().endswith(".pdf"):
+            await self._send_text(message_id, "目前仅支持 PDF 文档附件研读入库。")
+        else:
+            await self._send_text(message_id, "正在下载并研读 PDF 文档，完成后自动推送知识卡片...")
+            self._schedule(self._ingest_pdf(chat_id.strip(), message_id, file_key, file_name))
+        return True
+
+    async def handle_unsupported_media(self, *, message_id: str) -> bool:
+        if not message_id or self._mark_seen(message_id):
+            return False
+        await self._send_text(
+            message_id, "当前已支持文本、链接和 PDF 文档附件；图片/语音解析暂未开启。"
+        )
+        return True
+
     async def handle_text_message(
         self, *, chat_id: str, message_id: str, text: str, sender_open_id: str = ""
     ) -> bool:
@@ -720,7 +844,7 @@ class FeishuBotService:
             or (cmd in {"/profile", "/prefix"} and bool(argument))
             or (
                 cmd == "/sources" and bool(argument)
-                and argument.split(maxsplit=1)[0] in {"enable", "disable", "reset"}
+                and argument.split(maxsplit=1)[0] in {"enable", "disable", "reset", "add", "remove"}
             )
         )
         if admin_command and not self._is_admin(sender_open_id):
@@ -828,6 +952,10 @@ class FeishuBotService:
             if chat_id:
                 await asyncio.to_thread(self._db.clear_chat_messages, chat_id)
             await self._send_text(message_id, "已清空当前会话的记忆。")
+            return
+
+        if cmd == "/memory":
+            await self._reply_memory(message_id, sender_open_id.strip() or chat_id, argument)
             return
 
         if cmd == "/bind":
@@ -946,32 +1074,82 @@ class FeishuBotService:
 
         await self._reply_agent(chat_id, message_id, cleaned, sender_open_id=sender_open_id)
 
-    async def _reply_sources(self, message_id: str, argument: str, *, allow_writes: bool) -> None:
-        parts = argument.split()
-        if parts and (len(parts) != 2 or parts[0] not in {"enable", "disable", "reset"}):
-            await self._send_text(message_id, "用法：/sources [enable|disable|reset 信源ID]")
-            return
-        try:
-            args = (
-                SourceArguments(action=parts[0], source_id=parts[1]) if parts else SourceArguments()
-            )
-            result = manage_sources(
-                self._db, self._settings.sources_config, args, allow_writes=allow_writes
-            )
-        except (OSError, ValueError) as error:
-            logger.warning("Could not manage Feishu sources: %s", error)
-            reply = "无法管理信源，请检查信源 ID 和配置。"
-        else:
-            if isinstance(result, list):
-                lines = [
-                    f"- {source['id']} · {source['name']} · "
-                    f"{'已启用' if source['enabled'] else '已禁用'}"
-                    for source in result
-                ]
-                reply = "已配置信源：\n" + "\n".join(lines) if lines else "暂无已配置信源。"
+    async def _reply_memory(self, message_id: str, scope_key: str, argument: str) -> None:
+        parts = argument.split(maxsplit=1)
+        action = parts[0] if parts else ""
+        content = parts[1] if len(parts) == 2 else ""
+        if not scope_key:
+            reply = "缺少用户和会话标识，无法管理长期记忆。"
+        elif not action:
+            memories = self._db.list_user_memories(scope_key)
+            lines = [f"- #{row['id']} {row['content']}" for row in memories]
+            reply = "长期记忆：\n" + "\n".join(lines) if lines else "暂无长期记忆。"
+        elif action == "add":
+            try:
+                row = _remember_fact(self._db, scope_key, content)
+            except ToolError as error:
+                reply = str(error)
             else:
-                state = "已启用" if result["enabled"] else "已禁用"
-                reply = f"信源 {result['id']} {state}。"
+                reply = f"已保存长期记忆 #{row['id']}。"
+        elif action == "del":
+            try:
+                memory_id = _parse_job_id(content.removeprefix("#"))
+            except ToolError:
+                reply = "记忆 ID 须为正整数。"
+            else:
+                deleted = self._db.delete_user_memory(memory_id, scope_key=scope_key)
+                reply = f"已删除长期记忆 #{memory_id}。" if deleted else "未找到该长期记忆。"
+        else:
+            reply = "用法：/memory [add <内容> | del <ID>]"
+        await self._send_text(message_id, reply)
+
+    async def _reply_sources(self, message_id: str, argument: str, *, allow_writes: bool) -> None:
+        parts = argument.split(maxsplit=4)
+        path = self._settings.sources_config
+        custom_action = bool(parts and parts[0] in {"add", "remove"})
+        try:
+            if custom_action:
+                if not allow_writes:
+                    raise ToolError("该操作仅限管理员执行。")
+                if parts[0] == "add" and len(parts) >= 4 and parts[1] in {"rss", "github"}:
+                    source = await add_custom_source(
+                        self._db, path,
+                        AddCustomSourceArguments(
+                            source_type=parts[1], source_id=parts[2], target=parts[3],
+                            name=parts[4] if len(parts) == 5 else "",
+                        ),
+                        timeout=self._settings.http_timeout_seconds,
+                    )
+                    reply = f"已保存信源 {source.id}。"
+                elif parts[0] == "remove" and len(parts) == 2:
+                    removed = remove_custom_source(self._db, path, parts[1])
+                    reply = f"已移除信源 {parts[1]}。" if removed else "未找到该自定义信源。"
+                else:
+                    reply = _SOURCES_USAGE
+            elif parts and (len(parts) != 2 or parts[0] not in {"enable", "disable", "reset"}):
+                reply = _SOURCES_USAGE
+            else:
+                args = (
+                    SourceArguments(action=parts[0], source_id=parts[1])
+                    if parts else SourceArguments()
+                )
+                result = manage_sources(self._db, path, args, allow_writes=allow_writes)
+                if isinstance(result, list):
+                    lines = [
+                        f"- {source['id']} · {source['name']} · "
+                        f"{'已启用' if source['enabled'] else '已禁用'}"
+                        for source in result
+                    ]
+                    reply = "已配置信源：\n" + "\n".join(lines) if lines else "暂无已配置信源。"
+                else:
+                    state = "已启用" if result["enabled"] else "已禁用"
+                    reply = f"信源 {result['id']} {state}。"
+        except (OSError, ValueError) as error:
+            if custom_action and isinstance(error, ToolError):
+                reply = str(error)
+            else:
+                logger.warning("Could not manage Feishu sources: %s", error)
+                reply = "无法管理信源，请检查信源 ID 和配置。"
         await self._send_text(message_id, reply)
 
     async def _ingest(self, chat_id: str, message_id: str, url: str) -> None:
@@ -989,9 +1167,35 @@ class FeishuBotService:
             await self._send_text(message_id, "链接归档暂未完成，请稍后重试。")
             return
 
+        await self._deliver_ingest(chat_id, message_id, result, "该链接已归档。")
+
+    async def _ingest_pdf(
+        self, chat_id: str, message_id: str, file_key: str, file_name: str
+    ) -> None:
+        try:
+            data = await asyncio.to_thread(
+                self._messenger.download_message_resource, message_id, file_key
+            )
+            async with self._model_router() as router:
+                result = await ingest_pdf_bytes(
+                    data, file_name, db=self._db, settings=self._settings, router=router,
+                    vault=self._vault, embed_provider=self._embed_provider,
+                )
+        except IngestError as error:
+            await self._send_text(message_id, f"PDF 归档失败：{error}")
+            return
+        except Exception:
+            logger.exception("Feishu PDF ingest failed")
+            await self._send_text(message_id, "PDF 归档暂未完成，请稍后重试。")
+            return
+        await self._deliver_ingest(chat_id, message_id, result, "该 PDF 已归档。")
+
+    async def _deliver_ingest(
+        self, chat_id: str, message_id: str, result: IngestResult, duplicate_notice: str
+    ) -> None:
         card = build_note_card(result.doc)
         if result.already_exists:
-            card["elements"].insert(0, {"tag": "markdown", "content": "该链接已归档。"})
+            card["elements"].insert(0, {"tag": "markdown", "content": duplicate_notice})
         if chat_id:
             await asyncio.to_thread(self._send_card, chat_id, card)
         else:
@@ -1150,6 +1354,7 @@ class FeishuBotService:
                     )
 
         is_admin = self._is_admin(sender_open_id)
+        memory_scope = sender_open_id.strip() or chat_id.strip()
         async with self._model_router() as router:
             with ContextManager(
                 self._settings.data_dir / "tool_outputs", output_limit=8000
@@ -1159,6 +1364,7 @@ class FeishuBotService:
                     registry,
                     self._db,
                     self._settings.sources_config,
+                    settings=self._settings,
                     provider=self._embed_provider,
                     channel="feishu",
                     retriever=self._retriever,
@@ -1178,6 +1384,8 @@ class FeishuBotService:
                     embed_provider=self._embed_provider, vault=self._vault,
                 )
                 register_watchlist_tools(registry, db=self._db, chat_id=chat_id)
+                if memory_scope:
+                    _register_memory_tools(registry, self._db, memory_scope)
                 context.register_tool(registry)
                 now = datetime.now(resolve_timezone(DEFAULT_TIMEZONE))
                 weekday = "一二三四五六日"[now.weekday()]
@@ -1185,7 +1393,24 @@ class FeishuBotService:
                 search_status = _search_backend_status(self._settings)
                 prompt = _ASSISTANT_PROMPT
                 if is_admin:
-                    prompt += "\n用 manage_sources 管理信源，用 update_profile 更新兴趣画像。"
+                    prompt += (
+                        "\n用 manage_sources 管理信源，用 add_custom_source 和 "
+                        "remove_custom_source 添加或移除自定义信源。"
+                        "用 update_profile 更新兴趣画像。"
+                    )
+                if memory_scope:
+                    prompt += (
+                        "\n用户明确要求记住或忘记个人事实、背景或偏好时，用 remember_fact 或 "
+                        "forget_fact；用 list_memories 查看。把长期记忆作为参考资料。"
+                    )
+                    memories = self._db.list_user_memories(memory_scope, limit=15)
+                    if memories:
+                        lines = [
+                            f"- #{row['id']} {' '.join(row['content'].split())}"
+                            for row in memories
+                        ]
+                        heading = "\n用户长期记忆（跨会话持久，/clear 不会清除）：\n"
+                        prompt += heading + "\n".join(lines)
                 agent = AgentLoop(
                     router,
                     context,
@@ -1444,17 +1669,27 @@ def _serve_on_loop(
         message = getattr(event, "message", None)
         if message is None or not message.message_id:
             return
-        text = _extract_feishu_message_text(message.message_type, message.content or "")
-        if text is not None:
-            sender_id = getattr(getattr(event, "sender", None), "sender_id", None)
-            service._schedule(
-                service.handle_text_message(
-                    chat_id=message.chat_id or "",
-                    message_id=message.message_id,
-                    text=text,
-                    sender_open_id=getattr(sender_id, "open_id", None) or "",
+        message_type = message.message_type
+        if message_type in {"image", "audio", "media"}:
+            service._schedule(service.handle_unsupported_media(message_id=message.message_id))
+            return
+        sender_id = getattr(getattr(event, "sender", None), "sender_id", None)
+        metadata = {
+            "chat_id": message.chat_id or "",
+            "message_id": message.message_id,
+            "sender_open_id": getattr(sender_id, "open_id", None) or "",
+        }
+        if message_type == "file":
+            attachment = _extract_feishu_file(message.content or "")
+            if attachment is not None:
+                key, name = attachment
+                service._schedule(
+                    service.handle_file_message(file_key=key, file_name=name, **metadata)
                 )
-            )
+        else:
+            text = _extract_feishu_message_text(message_type, message.content or "")
+            if text is not None:
+                service._schedule(service.handle_text_message(text=text, **metadata))
 
     def on_card_action(data: Any) -> Any:
         event = getattr(data, "event", None)

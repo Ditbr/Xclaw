@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -13,9 +15,12 @@ from xclaw.config import (
     PROFILE_OVERRIDE_KEY,
     Settings,
     load_effective_profile,
+    load_effective_sources,
     load_sources,
 )
 from xclaw.llm.embeddings import EmbeddingProvider
+from xclaw.models import MANUAL_SOURCE_ID, SourceConfig, SourceType
+from xclaw.pipeline.ingest import IngestError, validate_public_url
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, RetrievalMode
 from xclaw.tools.registry import ToolError, ToolRegistry
@@ -24,6 +29,8 @@ if TYPE_CHECKING:
     from xclaw.llm.router import ModelRouter
 
 PROFILE_MAX_LENGTH = 4000
+_SOURCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_GITHUB_REPO = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9_.-]{1,100}")
 
 
 class ToolArguments(BaseModel):
@@ -55,6 +62,16 @@ class ListSourceArguments(SourceArguments):
     action: Literal["list"] = "list"
 
 
+class CustomSourceID(ToolArguments):
+    source_id: str
+
+
+class AddCustomSourceArguments(CustomSourceID):
+    source_type: Literal["rss", "github", "github_releases"]
+    target: str
+    name: str = ""
+
+
 class FeedbackArguments(ToolArguments):
     doc_id: Annotated[str, Field(min_length=1, max_length=128)]
     action: Literal["like", "dislike", "bookmark"]
@@ -74,7 +91,7 @@ def manage_sources(
 ) -> list[dict] | dict:
     if not allow_writes and args.action != "list":
         raise ToolError("该操作仅限管理员执行。")
-    sources = {source.id: source for source in load_sources(sources_path)}
+    sources = {source.id: source for source in load_effective_sources(sources_path, db)}
     if args.action == "list":
         overrides = db.get_source_enabled_overrides() if not allow_writes else {}
         return [
@@ -97,6 +114,46 @@ def manage_sources(
     override = {"enable": True, "disable": False, "reset": None}[args.action]
     db.set_source_enabled(source, override)
     return {"id": source.id, "enabled": source.enabled if override is None else override}
+
+
+def _validate_custom_source_id(source_id: str, sources_path: Path) -> None:
+    if not _SOURCE_ID.fullmatch(source_id):
+        raise ToolError("信源 ID 须以字母或数字开头，最多 128 字符，可包含点、下划线和连字符。")
+    if source_id == MANUAL_SOURCE_ID or any(
+        source.id == source_id for source in load_sources(sources_path)
+    ):
+        raise ToolError(f"信源 ID {source_id} 已由系统或 YAML 配置使用。")
+
+
+async def add_custom_source(
+    db: Database, sources_path: Path, args: AddCustomSourceArguments, *, timeout: float = 20.0
+) -> SourceConfig:
+    source_id = args.source_id.strip()
+    _validate_custom_source_id(source_id, sources_path)
+    target = args.target.strip()
+    if args.source_type == "rss":
+        try:
+            async with asyncio.timeout(timeout):
+                url = await asyncio.to_thread(validate_public_url, target)
+        except (IngestError, TimeoutError) as error:
+            raise ToolError("RSS 地址须为可解析到公网的 HTTP 或 HTTPS URL。") from error
+        source_type, params = SourceType.RSS, {"url": url}
+    else:
+        owner, _, repo = target.partition("/")
+        if not _GITHUB_REPO.fullmatch(target) or len(owner) > 39 or repo in {".", ".."}:
+            raise ToolError("GitHub 仓库须使用 owner/repo 格式。")
+        source_type, params = SourceType.GITHUB_RELEASES, {"repos": [target]}
+    source = SourceConfig(
+        id=source_id, name=args.name.strip() or source_id, type=source_type, params=params,
+    )
+    db.upsert_custom_source(source)
+    return source
+
+
+def remove_custom_source(db: Database, sources_path: Path, source_id: str) -> bool:
+    source_id = source_id.strip()
+    _validate_custom_source_id(source_id, sources_path)
+    return db.delete_custom_source(source_id)
 
 
 def save_profile_override(db: Database, content: str) -> None:
@@ -181,13 +238,34 @@ def register_knowledge_tools(
         "manage_sources",
         (
             "List configured sources. Only on explicit user request, enable or disable a source "
-            "locally or reset it to the YAML default."
+            "locally or reset it to its configured default."
             if allow_source_writes
             else "List configured sources."
         ),
         SourceArguments if allow_source_writes else ListSourceArguments,
         manage,
     )
+    if allow_source_writes:
+        async def add_source(args: AddCustomSourceArguments) -> dict:
+            timeout = settings.http_timeout_seconds if settings else 20.0
+            source = await add_custom_source(db, sources_path, args, timeout=timeout)
+            return source.model_dump(mode="json")
+
+        async def remove_source(args: CustomSourceID) -> dict:
+            return {"removed": remove_custom_source(db, sources_path, args.source_id)}
+
+        registry.register(
+            "add_custom_source",
+            "Add or update an RSS URL or GitHub owner/repo in custom sources on explicit request.",
+            AddCustomSourceArguments,
+            add_source,
+        )
+        registry.register(
+            "remove_custom_source",
+            "Remove a custom source by source_id on explicit request. Keep historical items.",
+            CustomSourceID,
+            remove_source,
+        )
     registry.register(
         "record_feedback",
         "Record user feedback (like, dislike, or bookmark) on a document ID.",

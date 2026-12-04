@@ -1,15 +1,17 @@
-"""Fetch a public URL and immediately publish an L2 knowledge note."""
+"""Archive public URLs and PDF documents as L2 knowledge notes."""
 
 from __future__ import annotations
 
 import asyncio
+import io
 import ipaddress
 import re
 import socket
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urljoin, urlsplit
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
 Resolver = Callable[..., list]
 _MAX_BODY = 2 * 1024 * 1024
 _MAX_TEXT = 12_000
+_MAX_PDF_BYTES = 10 * 1024 * 1024
 _MAX_REDIRECTS = 3
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _GITHUB_API = "https://api.github.com"
@@ -74,7 +77,7 @@ _INGEST_LOCKS: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDic
 
 
 class IngestError(ValueError):
-    """A URL validation or source fetch error safe to report to the user."""
+    """An ingest validation or fetch error safe to report to the user."""
 
 
 @dataclass(frozen=True)
@@ -166,14 +169,14 @@ async def _fetch(
     url: str,
     *,
     client: httpx.AsyncClient,
-    settings: Settings,
+    timeout_seconds: float,
     resolver: Resolver | None,
     pin_dns: bool,
     headers: dict[str, str] | None = None,
 ) -> tuple[str, httpx.Response]:
     request_headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **(headers or {})}
     try:
-        async with asyncio.timeout(settings.http_timeout_seconds):
+        async with asyncio.timeout(timeout_seconds):
             for hop in range(_MAX_REDIRECTS + 1):
                 target, address = await asyncio.to_thread(_resolve_public_url, url, resolver)
                 request_url = target
@@ -189,7 +192,7 @@ async def _fetch(
                     request_url,
                     headers=hop_headers,
                     extensions=extensions,
-                    timeout=settings.http_timeout_seconds,
+                    timeout=timeout_seconds,
                     follow_redirects=False,
                     auth=None,
                 ) as response:
@@ -290,6 +293,17 @@ def _string(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+async def fetch_public_rss(url: str, *, timeout_seconds: float) -> bytes:
+    """Fetch a runtime RSS feed, validating and pinning each redirect target."""
+    async with httpx.AsyncClient(
+        trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)
+    ) as client:
+        _, response = await _fetch(
+            url, client=client, timeout_seconds=timeout_seconds, resolver=None, pin_dns=True
+        )
+        return response.content
+
+
 async def fetch_url_content(
     url: str,
     *,
@@ -319,7 +333,7 @@ async def _extract(
         return await _fetch(
             target,
             client=client,
-            settings=settings,
+            timeout_seconds=settings.http_timeout_seconds,
             resolver=resolver,
             pin_dns=pin_dns,
             headers=headers,
@@ -471,39 +485,144 @@ async def ingest_url(
     """Archive a URL and resume unfinished publication or indexing on a retry."""
     requested_url = str(_parse_url(url.strip()))
     normalized_url = normalize_url(requested_url)
+    async def make_item(url: str) -> RawItem:
+        page = await fetch_url_content(
+            requested_url, settings=settings, client=client, resolver=resolver
+        )
+        return RawItem(
+            source_id=MANUAL_SOURCE_ID,
+            source_type=page.source_type,
+            external_id=compute_url_hash(url),
+            url=url,
+            title=page.title,
+            summary=page.summary,
+            content=page.content,
+            authors=page.authors,
+            published_at=page.published_at,
+            extra={"fetched_url": page.url} if page.url != requested_url else {},
+        )
+
+    return await _publish_ingest(
+        normalized_url, make_item, db=db, settings=settings, router=router,
+        vault=vault, embed_provider=embed_provider,
+    )
+
+
+def _validate_pdf_size(data: bytes) -> None:
+    if not data:
+        raise IngestError("PDF file is empty")
+    if len(data) > _MAX_PDF_BYTES:
+        raise IngestError("PDF exceeds the 10 MiB size limit")
+
+
+def extract_pdf_text(
+    data: bytes, *, max_chars: int = _MAX_TEXT, max_pages: int = 40
+) -> tuple[str, str]:
+    """Return the PDF metadata title and bounded text from its first pages."""
+    _validate_pdf_size(data)
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            raise IngestError("Encrypted PDFs cannot be read")
+        metadata = reader.metadata
+        title = _clean(_string(metadata.title)) if metadata else ""
+        parts = []
+        remaining = max_chars
+        for index in range(min(max_pages, len(reader.pages))):
+            available = remaining - (2 if parts else 0)
+            if available <= 0:
+                break
+            text = (reader.pages[index].extract_text() or "").strip()
+            if text:
+                parts.append(text[:available])
+                remaining = available - len(parts[-1])
+    except IngestError:
+        raise
+    except Exception as error:
+        raise IngestError("Could not read the PDF") from error
+    content = "\n\n".join(parts).strip()
+    if not content:
+        raise IngestError("PDF contains no extractable text")
+    return title, content
+
+
+async def ingest_pdf_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    db: Database,
+    settings: Settings,
+    router: ModelRouter,
+    vault: MarkdownVault | None = None,
+    embed_provider: EmbeddingProvider | None = None,
+) -> IngestResult:
+    """Archive a Feishu PDF once per file content, even if it is uploaded under another name."""
+    _validate_pdf_size(data)
+    digest = sha256(data).hexdigest()
+    external_id = f"pdf:{digest}"
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    basename = "".join(char for char in basename if char.isprintable())[:160] or "document.pdf"
+    safe_name = quote(basename, safe="") if basename not in {".", ".."} else "document.pdf"
+
+    async def make_item(url: str) -> RawItem:
+        title, content = await asyncio.to_thread(extract_pdf_text, data)
+        return RawItem(
+            source_id=MANUAL_SOURCE_ID,
+            source_type=SourceType.RSS,
+            external_id=external_id,
+            url=url,
+            title=title or basename,
+            summary=_clean(content)[:500],
+            content=content,
+        )
+
+    return await _publish_ingest(
+        f"feishu://file/{digest[:16]}/{safe_name}", make_item, db=db, settings=settings,
+        router=router, vault=vault, embed_provider=embed_provider, pdf_external_id=external_id,
+    )
+
+
+async def _publish_ingest(
+    url: str,
+    make_item: Callable[[str], Awaitable[RawItem]],
+    *,
+    db: Database,
+    settings: Settings,
+    router: ModelRouter,
+    vault: MarkdownVault | None,
+    embed_provider: EmbeddingProvider | None,
+    pdf_external_id: str | None = None,
+) -> IngestResult:
     vault = vault if vault is not None else MarkdownVault(settings.vault_dir)
-    lock_key = (str(db.db_path.resolve()), normalized_url)
+    lock_key = (str(db.db_path.resolve()), pdf_external_id or url)
     async with _INGEST_LOCKS.setdefault(lock_key, asyncio.Lock()):
+        if pdf_external_id:
+            url = db.find_raw_item_url(MANUAL_SOURCE_ID, pdf_external_id) or url
         run_id = f"ingest-{uuid4().hex[:12]}"
-        doc = db.find_note_by_url(normalized_url)
+        doc = db.find_note_by_url(url)
         already_exists = doc is not None
         if doc is None:
-            page = await fetch_url_content(
-                requested_url, settings=settings, client=client, resolver=resolver
-            )
+            item = await make_item(url)
             db.upsert_source(
                 SourceConfig(
-                    id=MANUAL_SOURCE_ID,
-                    name="Manual URL ingest",
-                    type=SourceType.RSS,
+                    id=MANUAL_SOURCE_ID, name="Manual URL ingest", type=SourceType.RSS,
                     enabled=False,
                 )
             )
-            item = RawItem(
-                source_id=MANUAL_SOURCE_ID,
-                source_type=page.source_type,
-                external_id=compute_url_hash(normalized_url),
-                url=normalized_url,
-                title=page.title,
-                summary=page.summary,
-                content=page.content,
-                authors=page.authors,
-                published_at=page.published_at,
-                extra={"fetched_url": page.url} if page.url != requested_url else {},
-            )
-            raw_id, inserted = db.insert_raw_item(item)
+            if pdf_external_id:
+                raw_id, inserted = db.insert_raw_item(item, dedup_external_id=True)
+                if not inserted:
+                    existing_url = db.find_raw_item_url(MANUAL_SOURCE_ID, pdf_external_id)
+                    if existing_url:
+                        doc = db.find_note_by_url(existing_url)
+                        already_exists = doc is not None
+            else:
+                raw_id, inserted = db.insert_raw_item(item)
             if raw_id is None:
                 raise RuntimeError("Could not store the ingested source")
+        if doc is None:
             cluster_id = db.prepare_ingest_cluster(raw_id, fetched=None if inserted else item)
             (doc,) = await run_synthesis(
                 db,

@@ -61,6 +61,7 @@ class SourceConfig(BaseModel):
     type: SourceType
     enabled: bool = True
     params: dict[str, Any] = Field(default_factory=dict)
+    public_url_only: bool = Field(default=False, exclude=True)
 
 
 class SourcesFile(BaseModel):

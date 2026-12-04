@@ -25,6 +25,9 @@ def _child_text(elem: ET.Element, *names: str) -> str:
 class RSSCollector(BaseCollector):
     """Fetch and parse RSS 2.0 and Atom 1.0 feeds."""
 
+    def __init__(self, *, timeout_seconds: float = 20.0) -> None:
+        self._timeout_seconds = timeout_seconds
+
     async def fetch(
         self, source: SourceConfig, client: httpx.AsyncClient
     ) -> list[RawItem]:
@@ -32,6 +35,12 @@ class RSSCollector(BaseCollector):
         if not feed_url:
             raise ValueError(f"RSS source '{source.id}' is missing params.url")
         max_items = int(source.params.get("max_items", 10))
+
+        if source.public_url_only:
+            from xclaw.pipeline.ingest import fetch_public_rss
+
+            body = await fetch_public_rss(feed_url, timeout_seconds=self._timeout_seconds)
+            return self._parse_feed(source.id, body, max_items=max_items)
 
         response = await client.get(
             feed_url,
@@ -42,7 +51,7 @@ class RSSCollector(BaseCollector):
         return self._parse_feed(source.id, response.text, max_items=max_items)
 
     @staticmethod
-    def _parse_feed(source_id: str, xml_text: str, max_items: int = 10) -> list[RawItem]:
+    def _parse_feed(source_id: str, xml_text: str | bytes, max_items: int = 10) -> list[RawItem]:
         root = ET.fromstring(xml_text)
         root_name = _local_name(root.tag)
         if root_name == "feed":

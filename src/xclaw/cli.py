@@ -18,7 +18,7 @@ from rich.table import Table
 from yaml import YAMLError
 
 from xclaw.collectors.registry import create_default_registry, run_collection
-from xclaw.config import Settings, has_api_key, load_sources
+from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.evals.cli import app as eval_app
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.storage.backup import create_workspace_backup
@@ -91,14 +91,14 @@ def init(
 ) -> None:
     """Initialize SQLite schema, vault folders, and sync configured intelligence sources."""
     settings, db, _ = _load_runtime(sources_path)
-    sources = load_sources(settings.sources_config)
+    sources = load_effective_sources(settings.sources_config, db)
     for src in sources:
         db.upsert_source(src)
 
     console.print("[bold green]Initialized Xclaw[/bold green]")
     console.print(f"  Database : [cyan]{settings.db_path.resolve()}[/cyan]")
     console.print(f"  Vault    : [cyan]{settings.vault_dir.resolve()}[/cyan]")
-    console.print(f"  Sources  : [bold]{len(sources)}[/bold] synced from {settings.sources_config}")
+    console.print(f"  Sources  : [bold]{len(sources)}[/bold] synced from YAML and SQLite")
 
 
 @app.command()
@@ -146,7 +146,7 @@ def collect(
     if no_vault and index_inbox:
         raise typer.BadParameter("--index-inbox requires vault writes", param_hint="--index-inbox")
     settings, db, vault = _load_runtime(sources_path)
-    sources = load_sources(settings.sources_config)
+    sources = load_effective_sources(settings.sources_config, db)
 
     if source_id:
         sources = [s for s in sources if s.id == source_id]

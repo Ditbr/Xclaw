@@ -122,3 +122,16 @@ def load_sources(path: Path) -> list[SourceConfig]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     parsed = SourcesFile.model_validate(raw)
     return parsed.sources
+
+
+def load_effective_sources(path: Path, db: Database | None = None) -> list[SourceConfig]:
+    """Merge runtime sources with the YAML configuration, which takes precedence."""
+    sources = load_sources(path)
+    if db is None:
+        return sources
+    yaml_ids = {source.id for source in sources}
+    return sources + [
+        source.model_copy(update={"public_url_only": True})
+        for source in db.list_custom_sources()
+        if source.id not in yaml_ids
+    ]

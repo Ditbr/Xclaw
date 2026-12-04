@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS sources (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS custom_sources (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('rss', 'github_releases')),
+    params_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS clusters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     representative_item_id INTEGER,
@@ -144,6 +154,7 @@ CREATE TABLE IF NOT EXISTS raw_items (
 CREATE INDEX IF NOT EXISTS idx_raw_items_status ON raw_items(status);
 CREATE INDEX IF NOT EXISTS idx_raw_items_source_published
     ON raw_items(source_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_raw_items_source_external ON raw_items(source_id, external_id);
 CREATE INDEX IF NOT EXISTS idx_raw_items_unscored
     ON raw_items(id) WHERE status = 'new' AND l1_score IS NULL;
 CREATE INDEX IF NOT EXISTS idx_raw_items_l2_queue
@@ -216,6 +227,14 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON chat_messages(chat_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS user_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope_key, id DESC);
 
 CREATE TABLE IF NOT EXISTS watch_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -435,30 +454,85 @@ class Database:
         conn.execute(_INSERT_FTS_CHUNK.format(row="chunks") + " FROM chunks")
 
     def upsert_source(self, source: SourceConfig) -> bool:
-        now = _iso(datetime.now(UTC))
         with self.connect() as conn:
-            row = conn.execute(
+            return self._upsert_source(conn, source)
+
+    @staticmethod
+    def _upsert_source(conn: sqlite3.Connection, source: SourceConfig) -> bool:
+        row = conn.execute(
+            """
+            INSERT INTO sources (id, name, type, enabled, params_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                type = excluded.type,
+                enabled = COALESCE(sources.enabled_override, excluded.enabled),
+                params_json = excluded.params_json,
+                updated_at = excluded.updated_at
+            RETURNING enabled
+            """,
+            (
+                source.id,
+                source.name,
+                source.type.value,
+                1 if source.enabled else 0,
+                json.dumps(source.params, ensure_ascii=False),
+                _iso(datetime.now(UTC)),
+            ),
+        ).fetchone()
+        return bool(row["enabled"])
+
+    def upsert_custom_source(self, source: SourceConfig) -> None:
+        now = _iso(datetime.now(UTC))
+        params = json.dumps(source.params, ensure_ascii=False)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT 1 FROM custom_sources WHERE id = ?", (source.id,)
+            ).fetchone()
+            conn.execute(
                 """
-                INSERT INTO sources (id, name, type, enabled, params_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO custom_sources (id, name, type, params_json, enabled, created_at,
+                                            updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     type = excluded.type,
-                    enabled = COALESCE(sources.enabled_override, excluded.enabled),
                     params_json = excluded.params_json,
+                    enabled = excluded.enabled,
                     updated_at = excluded.updated_at
-                RETURNING enabled
                 """,
-                (
-                    source.id,
-                    source.name,
-                    source.type.value,
-                    1 if source.enabled else 0,
-                    json.dumps(source.params, ensure_ascii=False),
-                    now,
-                ),
-            ).fetchone()
-            return bool(row["enabled"])
+                (source.id, source.name, source.type.value, params, source.enabled, now, now),
+            )
+            if existing is None:
+                # Discard the disabling override left behind by deletion.
+                conn.execute(
+                    "UPDATE sources SET enabled_override = NULL WHERE id = ?", (source.id,)
+                )
+            self._upsert_source(conn, source)
+
+    def list_custom_sources(self) -> list[SourceConfig]:
+        with self.connect() as conn:
+            return [
+                SourceConfig(
+                    id=row["id"], name=row["name"], type=row["type"],
+                    params=json.loads(row["params_json"]), enabled=bool(row["enabled"]),
+                )
+                for row in conn.execute("SELECT * FROM custom_sources ORDER BY id")
+            ]
+
+    def delete_custom_source(self, source_id: str) -> bool:
+        with self.connect() as conn:
+            deleted = conn.execute(
+                "DELETE FROM custom_sources WHERE id = ?", (source_id,)
+            ).rowcount
+            if deleted:
+                conn.execute(
+                    "UPDATE sources SET enabled = 0, enabled_override = 0, updated_at = ? "
+                    "WHERE id = ?",
+                    (_iso(datetime.now(UTC)), source_id),
+                )
+            return bool(deleted)
 
     def get_source_enabled_overrides(self) -> dict[str, bool]:
         with self.connect() as conn:
@@ -518,14 +592,27 @@ class Database:
                 (now, etag, now, source_id),
             )
 
-    def insert_raw_item(self, item: RawItem) -> tuple[int | None, bool]:
+    def insert_raw_item(
+        self, item: RawItem, *, dedup_external_id: bool = False
+    ) -> tuple[int | None, bool]:
         """Insert a RawItem idempotently using url_hash.
+
+        When requested, also treat the source and external ID as a deduplication key.
 
         Returns:
             (row_id, inserted): row_id is the DB primary key (existing or new);
             inserted is True only if a new row was created.
         """
         with self.connect() as conn:
+            if dedup_external_id:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT id FROM raw_items WHERE source_id = ? AND external_id = ? "
+                    "ORDER BY id LIMIT 1",
+                    (item.source_id, item.external_id),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["id"]), False
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO raw_items (
@@ -560,6 +647,15 @@ class Database:
                 (item.url_hash,),
             ).fetchone()
             return (int(existing["id"]) if existing else None), False
+
+    def find_raw_item_url(self, source_id: str, external_id: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT normalized_url FROM raw_items WHERE source_id = ? AND external_id = ? "
+                "ORDER BY id LIMIT 1",
+                (source_id, external_id),
+            ).fetchone()
+            return row["normalized_url"] if row else None
 
     def list_raw_items(
         self,
@@ -1412,6 +1508,41 @@ class Database:
     def clear_chat_messages(self, chat_id: str) -> int:
         with self.connect() as conn:
             return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
+
+    def add_user_memory(self, scope_key: str, content: str) -> dict[str, Any]:
+        content = content.strip()
+        if not scope_key.strip() or not content:
+            raise ValueError("Memory requires a scope and non-empty content")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, scope_key, content, created_at FROM user_memories "
+                "WHERE scope_key = ? AND content = ? ORDER BY id LIMIT 1",
+                (scope_key, content),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "INSERT INTO user_memories (scope_key, content, created_at) VALUES (?, ?, ?) "
+                    "RETURNING id, scope_key, content, created_at",
+                    (scope_key, content, _iso(datetime.now(UTC))),
+                ).fetchone()
+            return dict(row)
+
+    def list_user_memories(self, scope_key: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, scope_key, content, created_at FROM user_memories "
+                "WHERE scope_key = ? ORDER BY id DESC LIMIT ?",
+                (scope_key, max(0, limit)),
+            )
+            return [dict(row) for row in rows]
+
+    def delete_user_memory(self, memory_id: int, *, scope_key: str) -> bool:
+        with self.connect() as conn:
+            return bool(conn.execute(
+                "DELETE FROM user_memories WHERE id = ? AND scope_key = ?",
+                (memory_id, scope_key),
+            ).rowcount)
 
     def create_watch_job(
         self,
