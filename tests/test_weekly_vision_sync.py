@@ -3,21 +3,32 @@
 import asyncio
 import json
 import subprocess
+import sys
 from base64 import b64encode
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
+import openai
 import pytest
 import yaml
+from PIL import Image
 from test_feishu import PatchingMessenger
 from typer.testing import CliRunner
 
 from xclaw.channels import feishu
 from xclaw.cli import app
 from xclaw.config import FEISHU_DIGEST_CHAT_KEY, Settings
-from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image, detect_image_mime
+from xclaw.llm.vision import (
+    _MAX_IMAGE_BYTES,
+    analyze_image,
+    detect_image_mime,
+    prepare_image_for_vision,
+)
 from xclaw.models import DocumentRecord, DocumentTier
 from xclaw.observability.queries import overview
 from xclaw.pipeline import weekly
@@ -245,6 +256,52 @@ def test_detect_image_mime_rejects_invalid_signatures(data):
         detect_image_mime(data)
 
 
+def _image_bytes(format, size, *, mode="RGB", color="red", **options):
+    with Image.new(mode, size, color) as image:
+        output = BytesIO()
+        image.save(output, format, **options)
+        return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("format", "size", "expected_size"),
+    [("PNG", (2400, 1200), (1600, 800)), ("WEBP", (32, 32), (32, 32))],
+)
+def test_prepare_image_for_vision_converts_to_jpeg_on_white(format, size, expected_size):
+    data = _image_bytes(format, size, mode="RGBA", color=(255, 0, 0, 0))
+    encoded, mime, resized = prepare_image_for_vision(data)
+    assert (mime, resized) == ("image/jpeg", True)
+    with Image.open(BytesIO(encoded)) as image:
+        assert image.size == expected_size
+        assert image.mode == "RGB"
+        assert image.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_prepare_image_for_vision_preserves_small_png_and_falls_back_if_pillow_fails():
+    data = _image_bytes("PNG", (32, 32))
+    assert prepare_image_for_vision(data) == (data, "image/png", False)
+    assert prepare_image_for_vision(PNG) == (PNG, "image/png", False)
+
+
+def test_prepare_image_for_vision_falls_back_without_pillow(monkeypatch):
+    data = _image_bytes("WEBP", (32, 32))
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    assert prepare_image_for_vision(data) == (data, "image/webp", False)
+
+
+def test_prepare_image_for_vision_preserves_small_animations_and_downscales_large_ones():
+    with Image.new("RGB", (32, 16), "blue") as next_frame:
+        data = _image_bytes("GIF", (32, 16), save_all=True, append_images=[next_frame])
+    with Image.open(BytesIO(data)) as image:
+        assert image.n_frames == 2
+    assert prepare_image_for_vision(data) == (data, "image/gif", False)
+    encoded, mime, resized = prepare_image_for_vision(data, max_edge=16)
+    assert (mime, resized) == ("image/jpeg", True)
+    with Image.open(BytesIO(encoded)) as image:
+        assert image.size == (16, 8)
+        assert image.getpixel((0, 0))[0] > 250
+
+
 async def test_analyze_image_rejects_missing_key_oversized_and_invalid(runtime):
     _, _, settings = runtime
     create = AsyncMock()
@@ -264,12 +321,20 @@ async def test_analyze_image_rejects_missing_key_oversized_and_invalid(runtime):
     create.assert_not_awaited()
 
 
-async def test_analyze_image_multimodal_payload_usage_and_error_traces(runtime, monkeypatch):
-    import openai
-
+@pytest.mark.parametrize(
+    ("timeout_seconds", "expected_timeout"),
+    [
+        (60.0, httpx.Timeout(connect=10.0, read=25.0, write=20.0, pool=10.0)),
+        (12.0, httpx.Timeout(connect=10.0, read=12.0, write=20.0, pool=10.0)),
+        (5.0, httpx.Timeout(5.0)),
+    ],
+)
+async def test_analyze_image_multimodal_payload_usage_and_error_traces(
+    runtime, monkeypatch, timeout_seconds, expected_timeout,
+):
     db, _, settings = runtime
     settings.vision_api_key = " offline "
-    settings.vision_timeout_seconds = 12.0
+    settings.vision_timeout_seconds = timeout_seconds
     response = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="  这是一个流程图。\n"))],
         usage=SimpleNamespace(prompt_tokens=17, completion_tokens=9),
@@ -294,13 +359,16 @@ async def test_analyze_image_multimodal_payload_usage_and_error_traces(runtime, 
         {
             "api_key": "offline",
             "base_url": settings.vision_base_url,
-            "timeout": 12.0,
+            "timeout": expected_timeout,
+            "max_retries": 0,
         },
         "closed",
     ]
     create.assert_awaited_once_with(
         model=settings.vision_model,
-        max_tokens=1500,
+        max_tokens=1000,
+        stream=True,
+        stream_options={"include_usage": True},
         messages=[
             {
                 "role": "user",
@@ -329,10 +397,174 @@ async def test_analyze_image_multimodal_payload_usage_and_error_traces(runtime, 
     ]
     assert json.loads(rows[0]["meta_json"]) == {
         "mime": "image/png",
+        "original_bytes": len(PNG),
         "bytes": len(PNG),
+        "resized": False,
+        "streamed": False,
+        "ttft_ms": None,
         "usage_reported": True,
     }
+    assert json.loads(rows[1]["meta_json"])["usage_reported"] is False
+    assert create.await_count == 2
     assert calls[-1] == "closed"
+
+
+def _vision_client(create):
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+def _vision_chunk(content=None, *, usage=None):
+    choices = [SimpleNamespace(delta=SimpleNamespace(content=content))] if not usage else []
+    return SimpleNamespace(choices=choices, usage=usage)
+
+
+class VisionStream:
+    def __init__(self, *chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_error):
+        self.closed = True
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
+
+
+@pytest.mark.parametrize(
+    "error_type", [openai.APITimeoutError, openai.APIConnectionError, TimeoutError],
+)
+async def test_analyze_image_retries_before_text_and_reports_stream_usage(runtime, error_type):
+    db, _, settings = runtime
+    settings.vision_api_key = "offline"
+    error = (
+        error_type()
+        if error_type is TimeoutError
+        else error_type(request=httpx.Request("POST", settings.vision_base_url))
+    )
+    first = VisionStream(_vision_chunk(), error)
+    usage = SimpleNamespace(prompt_tokens=41, completion_tokens=12)
+    second = VisionStream(_vision_chunk(" 图中"), _vision_chunk("有两个服务。 "), _vision_chunk(
+        usage=usage,
+    ))
+    create = AsyncMock(side_effect=[first, second])
+    previews = []
+
+    def on_partial(partial):
+        previews.append(partial)
+        raise RuntimeError("preview unavailable")
+
+    data = _image_bytes("WEBP", (32, 32))
+    assert await analyze_image(
+        data, prompt="describe", settings=settings, db=db, client=_vision_client(create),
+        on_partial=on_partial, max_tokens=300,
+    ) == "图中有两个服务。"
+    assert previews == [" 图中", " 图中有两个服务。 "]
+    assert first.closed and second.closed
+    assert create.await_count == 2
+    assert create.await_args_list[0] == create.await_args_list[1]
+    assert create.await_args.kwargs["max_tokens"] == 300
+    image_url = create.await_args.kwargs["messages"][0]["content"][1]["image_url"]["url"]
+    assert image_url.startswith("data:image/jpeg;base64,")
+    with db.connect() as conn:
+        row, = conn.execute(
+            "SELECT status, prompt_tokens, completion_tokens, meta_json FROM traces"
+        ).fetchall()
+    assert tuple(row)[:3] == ("ok", 41, 12)
+    metadata = json.loads(row["meta_json"])
+    assert metadata == {
+        "mime": "image/jpeg",
+        "original_bytes": len(data),
+        "bytes": len(prepare_image_for_vision(data)[0]),
+        "resized": True,
+        "streamed": True,
+        "ttft_ms": metadata["ttft_ms"],
+        "usage_reported": True,
+    }
+    assert isinstance(metadata["ttft_ms"], (float, int)) and metadata["ttft_ms"] >= 0
+
+
+async def test_analyze_image_never_retries_after_text(runtime):
+    db, _, settings = runtime
+    settings.vision_api_key = "offline"
+    response = VisionStream(_vision_chunk("partial"), TimeoutError("stream stalled"))
+    create = AsyncMock(return_value=response)
+    previews = []
+    with pytest.raises(TimeoutError, match="stream stalled"):
+        await analyze_image(
+            PNG, prompt="describe", settings=settings, db=db, client=_vision_client(create),
+            on_partial=previews.append,
+        )
+    assert response.closed
+    assert previews == ["partial"]
+    create.assert_awaited_once()
+    with db.connect() as conn:
+        row = conn.execute("SELECT status, meta_json FROM traces").fetchone()
+    assert row["status"] == "error"
+    assert json.loads(row["meta_json"])["ttft_ms"] is not None
+
+
+async def test_analyze_image_does_not_retry_sdk_stream_read_timeout_after_text(runtime):
+    _, _, settings = runtime
+    settings.vision_api_key = "offline"
+
+    class StalledSSE(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            chunk = {"choices": [{"delta": {"content": "partial"}, "index": 0}]}
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+            raise httpx.ReadTimeout("stream stalled")
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = StalledSSE()
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+    transport = httpx.MockTransport(respond)
+    previews = []
+    async with openai.AsyncOpenAI(
+        api_key=settings.vision_api_key, base_url=settings.vision_base_url, max_retries=0,
+        http_client=httpx.AsyncClient(transport=transport),
+    ) as client:
+        with pytest.raises((openai.APITimeoutError, TimeoutError)) as error:
+            await analyze_image(
+                PNG, prompt="describe", settings=settings, client=client,
+                on_partial=previews.append,
+            )
+    assert len(requests) == 1
+    assert isinstance(error.value.__cause__, httpx.ReadTimeout)
+    assert requests[0]["stream"] is True
+    assert previews == ["partial"]
+    assert stream.closed
+
+
+async def test_analyze_image_bounds_attempts_even_when_provider_never_returns(runtime):
+    _, _, settings = runtime
+    settings.vision_api_key = "offline"
+    settings.vision_timeout_seconds = 0.01
+
+    async def stall(**_kwargs):
+        await asyncio.Event().wait()
+
+    create = AsyncMock(side_effect=stall)
+    analysis = analyze_image(
+        PNG, prompt="describe", settings=settings, client=_vision_client(create),
+    )
+    async with asyncio.timeout(1):
+        with pytest.raises(TimeoutError):
+            await analysis
+    assert create.await_count == 2
 
 
 class ImageMessenger(PatchingMessenger):
@@ -353,15 +585,33 @@ class ImageMessenger(PatchingMessenger):
         super().patch_card(message_id, card)
 
 
+@pytest.mark.parametrize(
+    ("error_type", "expected_text"),
+    [
+        (ValueError, "暂时无法分析这张图片，请确认格式和大小后重试。"),
+        (TimeoutError, "图片解析超时，视觉模型服务当前响应较慢，请稍后重试或发送更小的截图。"),
+        (
+            openai.APITimeoutError,
+            "图片解析超时，视觉模型服务当前响应较慢，请稍后重试或发送更小的截图。",
+        ),
+    ],
+)
 async def test_feishu_failed_image_analysis_replaces_placeholder_without_saving(
     runtime,
     monkeypatch,
+    error_type,
+    expected_text,
 ):
     db, vault, settings = runtime
     settings.vision_api_key = "offline"
     messenger = ImageMessenger()
     service = feishu.FeishuBotService(db, settings, messenger, vault=vault)
-    monkeypatch.setattr(feishu, "analyze_image", AsyncMock(side_effect=ValueError("Invalid image")))
+    error = (
+        error_type(request=httpx.Request("POST", settings.vision_base_url))
+        if error_type is openai.APITimeoutError
+        else error_type()
+    )
+    monkeypatch.setattr(feishu, "analyze_image", AsyncMock(side_effect=error))
 
     assert await service.handle_image_message(
         chat_id="chat",
@@ -370,8 +620,69 @@ async def test_feishu_failed_image_analysis_replaces_placeholder_without_saving(
     )
     [(message_id, card)] = messenger.patches
     assert message_id == "om_placeholder"
-    assert "暂时无法分析这张图片" in card["elements"][0]["content"]
+    assert card["elements"][0]["content"] == expected_text
     assert not db.list_recent_chat_messages("chat")
+
+
+@pytest.mark.parametrize("fail_preview", [False, True])
+async def test_feishu_stream_preview_is_drained_before_final_card(
+    runtime, monkeypatch, caplog, fail_preview,
+):
+    db, vault, settings = runtime
+    settings.vision_api_key = "offline"
+    messenger = ImageMessenger()
+    service = feishu.FeishuBotService(db, settings, messenger, vault=vault)
+    loop = asyncio.get_running_loop()
+    preview_started = asyncio.Event()
+    release_preview = Event()
+    model_finished = asyncio.Event()
+    patch_attempts = []
+    patch_card = messenger.patch_card
+    preview = "图" * 40
+    answer = "完整分析结果。"
+
+    def patch(message_id, card):
+        content = card["elements"][0]["content"]
+        patch_attempts.append(content)
+        if content.endswith(" ▌"):
+            loop.call_soon_threadsafe(preview_started.set)
+            assert release_preview.wait(timeout=5)
+            if fail_preview:
+                raise RuntimeError("preview unavailable")
+        patch_card(message_id, card)
+
+    async def analyze(*_args, on_partial, **_kwargs):
+        on_partial(preview[:-1])
+        on_partial(preview)
+        await preview_started.wait()
+        on_partial(preview * 3)
+        model_finished.set()
+        return answer
+
+    monkeypatch.setattr(messenger, "patch_card", patch)
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    with caplog.at_level("DEBUG", logger=feishu.__name__):
+        handler = asyncio.create_task(service.handle_image_message(
+            chat_id="chat", message_id="om_stream", image_key="img",
+        ))
+        try:
+            await asyncio.wait_for(model_finished.wait(), timeout=5)
+            assert patch_attempts == [preview + " ▌"]
+            assert not handler.done()
+        finally:
+            release_preview.set()
+            assert await asyncio.wait_for(handler, timeout=5)
+
+    assert patch_attempts == [preview + " ▌", answer]
+    assert len(messenger.replies) == 1
+    assert all(message_id == "om_placeholder" for message_id, _ in messenger.patches)
+    assert all(card["config"]["update_multi"] for _, card in messenger.patches)
+    if fail_preview:
+        assert "Could not update Feishu image preview" in caplog.text
+    else:
+        assert messenger.patches[0][1] == feishu.build_thinking_card(preview + " ▌")
+    assert messenger.patches[-1][1]["elements"][0]["content"] == answer
+    assert db.list_recent_chat_messages("chat")[-1]["content"] == answer
 
 
 async def test_feishu_image_disabled_and_deduplicated(runtime):

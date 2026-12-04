@@ -67,6 +67,11 @@ from xclaw.tools.watchlist import (
 )
 from xclaw.tools.web import WebSearchResponse, register_web_tools, web_search
 
+try:
+    from openai import APITimeoutError
+except ImportError:
+    APITimeoutError = TimeoutError
+
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
 
@@ -85,13 +90,16 @@ _REPLY_PREFIX_MAX_LENGTH = 200
 _FEISHU_AGENT_TOKEN_BUDGET = 80_000
 _FEISHU_AGENT_MAX_STEPS = 8
 _THINKING_PATCH_INTERVAL = 1.5
+_IMAGE_PATCH_INTERVAL = 1.0
+_IMAGE_PATCH_MIN_GROWTH = 40
 _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
 _JOB_COMMANDS = {"/jobs", "/remind", "/watch", "/runjob", "/unjob"}
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"[0-9]{1,19}")
 _MEMORY_MAX_LENGTH = 300
 _IMAGE_PROMPT = (
-    "请用中文分析这张图片。架构图请解释组件、关系和数据流；"
+    "请用中文分析这张图片。先用一到两句话给出核心结论，再用简短的项目符号说明要点，"
+    "全文约 300–500 字。架构图请解释组件、关系和数据流；"
     "报错截图请提取关键信息并给出排查建议；文章或数据截图请总结要点和可见数据。"
     "区分可见事实和推测，说明看不清的部分。"
 )
@@ -900,6 +908,35 @@ class FeishuBotService:
             except Exception:
                 logger.warning("Could not send Feishu image thinking card", exc_info=True)
 
+            patch_card = getattr(self._messenger, "patch_card", None)
+            preview_task: asyncio.Task[None] | None = None
+            last_preview_at = float("-inf")
+            last_preview_size = 0
+            loop = asyncio.get_running_loop()
+
+            async def patch_preview(partial: str) -> None:
+                try:
+                    await asyncio.to_thread(
+                        patch_card, placeholder, build_thinking_card(partial + " ▌")
+                    )
+                except Exception:
+                    logger.debug("Could not update Feishu image preview", exc_info=True)
+
+            def on_partial(partial: str) -> None:
+                nonlocal preview_task, last_preview_at, last_preview_size
+                now = loop.time()
+                if (
+                    not placeholder
+                    or not callable(patch_card)
+                    or (preview_task is not None and not preview_task.done())
+                    or now - last_preview_at < _IMAGE_PATCH_INTERVAL
+                    or len(partial) - last_preview_size < _IMAGE_PATCH_MIN_GROWTH
+                ):
+                    return
+                last_preview_at = now
+                last_preview_size = len(partial)
+                preview_task = asyncio.create_task(patch_preview(partial))
+
             analysis = None
             try:
                 data = await asyncio.to_thread(
@@ -908,19 +945,24 @@ class FeishuBotService:
                 )
                 analysis = await analyze_image(
                     data, prompt=prompt or _IMAGE_PROMPT, settings=self._settings, db=self._db,
-                    run_id=f"vision-{uuid4().hex[:12]}",
+                    run_id=f"vision-{uuid4().hex[:12]}", on_partial=on_partial,
                 )
             except IngestError as error:
                 text = f"图片下载失败：{error}"
+            except (TimeoutError, APITimeoutError):
+                logger.warning("Feishu image analysis timed out")
+                text = "图片解析超时，视觉模型服务当前响应较慢，请稍后重试或发送更小的截图。"
             except Exception as error:
                 logger.warning("Feishu image analysis failed (%s)", type(error).__name__)
                 text = "暂时无法分析这张图片，请确认格式和大小后重试。"
             else:
                 text = analysis
+            finally:
+                if preview_task is not None:
+                    await asyncio.shield(preview_task)
 
             await self._finish_thinking_card(
-                message_id, placeholder, getattr(self._messenger, "patch_card", None),
-                build_agent_reply_card(text), text,
+                message_id, placeholder, patch_card, build_agent_reply_card(text), text,
             )
             if analysis is not None and chat_id:
                 question = f"[图片] {prompt or '分析这张图片'}"
