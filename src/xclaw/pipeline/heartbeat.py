@@ -8,7 +8,7 @@ import inspect
 import signal
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from sqlite3 import Connection
 from threading import current_thread, main_thread
@@ -37,6 +37,7 @@ class DigestResult:
     digest: DocumentRecord | None
     notes: list[DocumentRecord]
     stats: DigestStats
+    source_errors: list[dict[str, str]] = field(default_factory=list)
 
 
 class HeartbeatBusy(RuntimeError):
@@ -187,6 +188,15 @@ class Heartbeat:
             if "raw_item_ids" not in collect:
                 collect = await self._collect(run_id, collect["limit"], pipeline_type)
             raw_item_ids = collect["raw_item_ids"]
+            source_errors = [
+                {
+                    "source_id": source["source_id"],
+                    "name": source["source_name"],
+                    "error": str(error)[:240],
+                }
+                for source in collect.get("sources", [])
+                if (error := source.get("error"))
+            ]
 
             dedup = checkpoints.get("dedup")
             if dedup is None:
@@ -215,17 +225,6 @@ class Heartbeat:
                     raise ValueError(f"Checkpointed note {doc_id} is missing.")
                 notes.append(note)
 
-            if notes:
-                async with intake_embeddings(self.settings, self.db, has_items=True) as embed:
-                    if embed is not None:
-                        await index_document_chunks(
-                            self.db,
-                            embed,
-                            self.settings.embed_model,
-                            run_id=run_id,
-                            doc_ids=[note.doc_id for note in notes],
-                        )
-
             stats = DigestStats(
                 fetched=collect["fetched"],
                 input_items=len(raw_item_ids),
@@ -251,6 +250,22 @@ class Heartbeat:
                 digest = self.db.get_document_record(doc_id) if doc_id else None
                 if doc_id and digest is None:
                     raise ValueError(f"Checkpointed digest {doc_id} is missing.")
+
+            doc_ids = [note.doc_id for note in notes]
+            if digest is not None:
+                doc_ids.append(digest.doc_id)
+            if doc_ids:
+                async with intake_embeddings(self.settings, self.db, has_items=True) as embed:
+                    if embed is not None:
+                        await index_document_chunks(
+                            self.db,
+                            embed,
+                            self.settings.embed_model,
+                            run_id=run_id,
+                            doc_ids=list(dict.fromkeys(doc_ids)),
+                        )
+                        stats = stats.model_copy(update=self.db.get_run_usage(run_id))
+
             self.db.record_pipeline_run(
                 run_id, pipeline_type, "completed", stats={**stats.model_dump(), **digest_state}
             )
@@ -264,7 +279,7 @@ class Heartbeat:
             )
             error.add_note(f"Continue this run with xclaw resume {run_id}.")
             raise
-        return DigestResult(run_id, digest, notes, stats)
+        return DigestResult(run_id, digest, notes, stats, source_errors=source_errors)
 
     async def _collect(self, run_id: str, limit: int | None, pipeline_type: str) -> dict[str, Any]:
         collection = []

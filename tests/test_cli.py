@@ -37,6 +37,34 @@ def test_cli_init_and_status(tmp_path: Path, monkeypatch) -> None:
     assert "rss-demo" in status_res.output
 
 
+def test_cli_backup(tmp_path: Path, monkeypatch) -> None:
+    from xclaw.storage.db import Database
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    Database(data_dir / "xclaw.db").init_schema()
+
+    result = runner.invoke(app, ["backup"])
+    assert result.exit_code == 0, result.output
+    [archive] = (data_dir / "backups").glob("xclaw-backup-*.tar.gz")
+    assert str(archive) in result.output
+    assert "Database size:" in result.output
+    assert "Vault files: 0" in result.output
+    assert "Pruned archives: 0" in result.output
+
+    output = tmp_path / "custom"
+    for _ in range(2):
+        result = runner.invoke(app, ["backup", "--output-dir", str(output), "--keep", "1"])
+        assert result.exit_code == 0, result.output
+    assert len(list(output.glob("xclaw-backup-*.tar.gz"))) == 1
+    assert "Pruned archives: 1" in result.output
+
+    invalid = runner.invoke(app, ["backup", "--keep", "0"])
+    assert invalid.exit_code == 2
+    assert "Invalid value for '--keep'" in invalid.output
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [

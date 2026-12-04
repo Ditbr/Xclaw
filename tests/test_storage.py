@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
+import tarfile
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from sqlite3 import IntegrityError
@@ -17,6 +20,7 @@ from xclaw.models import (
     compute_url_hash,
     normalize_url,
 )
+from xclaw.storage.backup import create_workspace_backup
 from xclaw.storage.db import SCHEMA_SQL, Database
 from xclaw.storage.vault import MarkdownVault, chunk_text
 
@@ -229,3 +233,69 @@ def test_chunk_text_splits_long_content_with_overlap() -> None:
     chunks = chunk_text(para, max_chars=200, overlap=40)
     assert len(chunks) > 3
     assert all(len(c) <= 200 for c in chunks)
+
+
+def test_workspace_backup_includes_committed_wal_and_vault(tmp_path: Path) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    vault = tmp_path / "vault"
+    (vault / "notes").mkdir(parents=True)
+    (vault / "notes" / "example.md").write_text("# Example", encoding="utf-8")
+    (vault / ".obsidian").mkdir()
+    (vault / ".obsidian" / "config.json").write_text("{}", encoding="utf-8")
+
+    with db.connect() as writer:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        writer.execute("CREATE TABLE backup_test (value TEXT)")
+        writer.execute("INSERT INTO backup_test VALUES ('committed')")
+        writer.commit()
+        writer.execute("INSERT INTO backup_test VALUES ('uncommitted')")
+        assert writer.in_transaction
+        assert db.db_path.with_suffix(".db-wal").stat().st_size > 0
+
+        result = create_workspace_backup(db.db_path, vault, tmp_path / "backups")
+
+        assert writer.in_transaction
+        writer.rollback()
+
+    assert result.vault_files == 2
+    assert result.pruned == []
+    assert result.archive_path.stat().st_mode & 0o777 == 0o600
+    restored = tmp_path / "restored.db"
+    with tarfile.open(result.archive_path) as archive:
+        assert "vault" in archive.getnames()
+        assert archive.extractfile("vault/notes/example.md").read() == b"# Example"
+        assert archive.extractfile("vault/.obsidian/config.json").read() == b"{}"
+        restored.write_bytes(archive.extractfile("data/xclaw.db").read())
+    assert result.db_size_bytes == restored.stat().st_size > 0
+    with closing(sqlite3.connect(restored)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert conn.execute("SELECT value FROM backup_test").fetchall() == [("committed",)]
+
+
+def test_workspace_backup_rotation_keeps_newest_and_ignores_unrelated_files(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    output = tmp_path / "backups"
+    output.mkdir()
+    newest_old, oldest = (
+        output / f"xclaw-backup-2000010{day}-010000.tar.gz" for day in (2, 1)
+    )
+    for file in (newest_old, oldest):
+        file.touch()
+    unrelated = output / "another-backup.tar.gz"
+    unrelated.touch()
+
+    result = create_workspace_backup(db.db_path, tmp_path / "absent-vault", output, keep=2)
+    assert result.vault_files == 0
+    assert result.pruned == [oldest]
+    assert set(output.iterdir()) == {result.archive_path, newest_old, unrelated}
+    with tarfile.open(result.archive_path) as archive:
+        assert archive.getnames() == ["data/xclaw.db"]
+
+    next_result = create_workspace_backup(db.db_path, tmp_path / "absent-vault", output, keep=2)
+    assert next_result.archive_path != result.archive_path
+    assert next_result.pruned == [newest_old]
+    assert set(output.iterdir()) == {result.archive_path, next_result.archive_path, unrelated}

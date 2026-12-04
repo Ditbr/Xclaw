@@ -21,6 +21,7 @@ from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_sources
 from xclaw.evals.cli import app as eval_app
 from xclaw.llm.embeddings import configured_embeddings
+from xclaw.storage.backup import create_workspace_backup
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, index_document_chunks
 from xclaw.storage.vault import MarkdownVault
@@ -98,6 +99,28 @@ def init(
     console.print(f"  Database : [cyan]{settings.db_path.resolve()}[/cyan]")
     console.print(f"  Vault    : [cyan]{settings.vault_dir.resolve()}[/cyan]")
     console.print(f"  Sources  : [bold]{len(sources)}[/bold] synced from {settings.sources_config}")
+
+
+@app.command()
+def backup(
+    output_dir: Annotated[
+        Path | None, typer.Option(help="Archive directory (default: data directory / backups).")
+    ] = None,
+    keep: Annotated[int, typer.Option(min=1, help="Number of backups to retain.")] = 7,
+) -> None:
+    """Back up the live SQLite database and Markdown vault."""
+    with _pipeline_errors():
+        settings = Settings()
+        result = create_workspace_backup(
+            settings.db_path,
+            settings.vault_dir,
+            output_dir if output_dir is not None else settings.data_dir / "backups",
+            keep=keep,
+        )
+    console.print(f"Archive: {result.archive_path.resolve()}", markup=False, soft_wrap=True)
+    console.print(f"Database size: {result.db_size_bytes:,} bytes")
+    console.print(f"Vault files: {result.vault_files}")
+    console.print(f"Pruned archives: {len(result.pruned)}")
 
 
 @app.command()

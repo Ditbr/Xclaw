@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import signal
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import yaml
 
 from xclaw.config import Settings
 from xclaw.models import CollectionStats, RawItem, RawItemStatus, SourceConfig, SourceType
+from xclaw.observability.queries import overview
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
 
@@ -185,6 +187,94 @@ async def test_resume_repairs_digest_publication_without_recollecting(
     assert model_calls == ["fast", "strong"]
     assert heartbeat.db.get_stats()["documents_count"] == 2
     assert heartbeat.db.get_stats()["pipeline_runs_count"] == 1
+
+
+@pytest.mark.parametrize("needs_resume", [False, True])
+async def test_heartbeat_embeds_note_and_digest_chunks(heartbeat, monkeypatch, needs_resume):
+    from xclaw.llm.router import ModelRouter
+    from xclaw.pipeline import heartbeat as pipeline
+
+    db = heartbeat.db
+    model = heartbeat.settings.embed_model
+    note_id = _insert(db, 1)
+    index = pipeline.index_document_chunks
+    embedding_batches = []
+
+    class Embedder:
+        async def embed(self, texts, *, run_id):
+            embedding_batches.append(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+    @asynccontextmanager
+    async def embeddings(settings, db, *, has_items):
+        yield Embedder() if has_items else None
+
+    async def complete(self, messages, schema, *, tier, **kwargs):
+        if tier == "fast":
+            return schema(relevance=9, novelty=9, reason="Relevant", tags=[])
+        return _note(schema, "Agent runtime")
+
+    async def index_note_then_fail(db, embed, model, *, run_id, doc_ids):
+        assert db.load_checkpoints(run_id)["digest"]["digest_doc_id"] == doc_ids[-1]
+        assert doc_ids == [note_id, f"digest-{run_id}"]
+        await index(db, embed, model, run_id=run_id, doc_ids=[note_id])
+        raise RuntimeError("interrupted chunk indexing")
+
+    monkeypatch.setattr(ModelRouter, "complete_structured", complete)
+    monkeypatch.setattr(pipeline, "intake_embeddings", embeddings)
+    if needs_resume:
+        monkeypatch.setattr(pipeline, "index_document_chunks", index_note_then_fail)
+        with pytest.raises(RuntimeError, match="interrupted chunk indexing"):
+            await heartbeat.run_once()
+        run_id = db.get_latest_resumable_run()["run_id"]
+        missing = db.list_unembedded_chunks(model)
+        assert {chunk["doc_id"] for chunk in missing} == {f"digest-{run_id}"}
+        embedding_batches.clear()
+        monkeypatch.setattr(pipeline, "index_document_chunks", index)
+        result = await heartbeat.resume()
+        assert sum(map(len, embedding_batches)) == len(missing)
+    else:
+        result = await heartbeat.run_once()
+
+    assert [note.doc_id for note in result.notes] == [note_id]
+    assert result.digest is not None
+    stats = overview(db, model)
+    assert stats["embedded_chunks"] == stats["searchable_chunks"] >= 2
+    assert stats["vector_coverage"] == 1.0
+
+
+@pytest.mark.parametrize("needs_resume", [False, True])
+async def test_heartbeat_surfaces_checkpointed_source_errors(heartbeat, monkeypatch, needs_resume):
+    from xclaw.pipeline import heartbeat as pipeline
+
+    reason = "HTTP 429 " + "x" * 250
+    collect_calls = []
+
+    async def collect(*args, **kwargs):
+        collect_calls.append(True)
+        return [
+            CollectionStats(source_id="rss", source_name="Local RSS", error=reason),
+            CollectionStats(source_id="other", source_name="Other RSS", error=""),
+        ]
+
+    async def fail_dedup(*args, **kwargs):
+        raise RuntimeError("interrupted after collection")
+
+    monkeypatch.setattr(pipeline, "run_collection", collect)
+    if needs_resume:
+        with monkeypatch.context() as patch:
+            patch.setattr(heartbeat, "_dedup", fail_dedup)
+            with pytest.raises(RuntimeError, match="interrupted after collection"):
+                await heartbeat.run_once()
+        result = await heartbeat.resume()
+    else:
+        result = await heartbeat.run_once()
+
+    assert len(collect_calls) == 1
+    assert result.notes == []
+    assert result.source_errors == [
+        {"source_id": "rss", "name": "Local RSS", "error": reason[:240]}
+    ]
 
 
 async def test_heartbeat_lock_contention(heartbeat) -> None:

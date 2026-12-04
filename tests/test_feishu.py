@@ -13,7 +13,7 @@ from test_rag import ScriptedRouter as RAGRouter
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.channels import feishu
 from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_digest_card
-from xclaw.config import FEISHU_REPLY_PREFIX_KEY, Settings
+from xclaw.config import FEISHU_DIGEST_CHAT_KEY, FEISHU_REPLY_PREFIX_KEY, Settings
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig, SourceType
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.pipeline.ingest import FetchedPage, IngestError, IngestResult
@@ -110,6 +110,14 @@ def digest(notes):
     )
 
 
+@pytest.fixture
+def source_errors():
+    return [
+        {"source_id": "demo", "name": "Demo RSS", "error": "HTTP 429 " + "x" * 250},
+        {"source_id": "other", "name": "Other RSS", "error": "Connection timed out"},
+    ]
+
+
 def test_card_structure_and_action_values(workspace):
     _, _, notes = workspace
     note = notes[0]
@@ -136,6 +144,17 @@ def test_card_structure_and_action_values(workspace):
     footer = cards[2]["elements"][-1]["elements"][0]["content"]
     assert "50%" in footer and "doc-fake" in footer
     assert "本轮没有新增" in build_digest_card(digest([]))["elements"][-1]["content"]
+
+
+def test_digest_card_warns_about_failed_sources(workspace, source_errors):
+    _, _, notes = workspace
+    card = build_digest_card(replace(digest(notes), source_errors=source_errors))
+    warning = card["elements"][-1]
+    assert warning["tag"] == "markdown"
+    assert "⚠️ 部分信源采集失败" in warning["content"]
+    for source in source_errors:
+        assert f'`{source["source_id"]}`：{source["error"][:240]}' in warning["content"]
+    assert source_errors[0]["error"] not in warning["content"]
 
 
 async def test_text_commands_mentions_dedup_and_rag_reply(workspace, monkeypatch):
@@ -507,8 +526,10 @@ async def test_operational_commands(workspace):
     assert not db.list_recent_chat_messages("chat")
 
 
-@pytest.mark.parametrize("outcome", ["notes", "empty", "busy"])
-async def test_collect_acknowledges_before_bounded_background_run(workspace, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["notes", "empty", "busy", "source-error"])
+async def test_collect_acknowledges_before_bounded_background_run(
+    workspace, monkeypatch, outcome, source_errors
+):
     db, settings, notes = workspace
     messenger = Messenger()
     service = FeishuBotService(db, settings, messenger)
@@ -527,6 +548,8 @@ async def test_collect_acknowledges_before_bounded_background_run(workspace, mon
         await release.wait()
         if outcome == "busy":
             raise HeartbeatBusy("offline busy")
+        if outcome == "source-error":
+            return replace(digest([]), source_errors=source_errors)
         return digest(notes if outcome == "notes" else [])
 
     monkeypatch.setattr(Heartbeat, "run_once", run_once)
@@ -546,6 +569,9 @@ async def test_collect_acknowledges_before_bounded_background_run(workspace, mon
     if outcome == "notes":
         [(target, card)] = messenger.cards
         assert target == "chat" and "2 篇新笔记" in card["header"]["title"]["content"]
+    elif outcome == "source-error":
+        [(target, card)] = messenger.cards
+        assert target == "chat" and "信源采集异常告警" in card["header"]["title"]["content"]
     else:
         assert not messenger.cards
         assert ("没有新增" if outcome == "empty" else "正在运行") in messenger.texts[-1][1]
@@ -658,6 +684,33 @@ def test_push_digest_requires_notes_and_a_target(workspace):
     assert [chat for chat, _ in messenger.cards] == ["default-chat", "override", "bound-chat"]
 
 
+def test_push_source_alerts_sends_empty_run_to_digest_target(workspace, source_errors):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    result = replace(digest([]), source_errors=source_errors)
+    db.set_app_setting(FEISHU_DIGEST_CHAT_KEY, " bound-chat ")
+    assert not service.push_source_alerts(digest([]))
+    assert service.push_source_alerts(result)
+    assert service.push_source_alerts(result, chat_id=" override ")
+    settings.feishu_default_chat_id = ""
+    assert service.push_source_alerts(result, chat_id=" ")
+    db.delete_app_setting(FEISHU_DIGEST_CHAT_KEY)
+    assert not service.push_source_alerts(result)
+    assert [target for target, _ in messenger.cards] == [
+        "default-chat", "override", "bound-chat",
+    ]
+    card = messenger.cards[-1][1]
+    assert card["header"]["template"] == "orange"
+    assert card["header"]["title"]["content"] == "⚠️ 信源采集异常告警"
+    content = "\n".join(element["content"] for element in card["elements"])
+    assert result.run_id in content
+    for source in source_errors:
+        assert source["source_id"] in content and source["name"] in content
+        assert source["error"][:240] in content
+    assert source_errors[0]["error"] not in content
+
+
 async def test_openapi_messenger_builds_send_and_reply_requests(monkeypatch):
     pytest.importorskip("lark_oapi")
     requests = []
@@ -683,7 +736,9 @@ async def test_openapi_messenger_builds_send_and_reply_requests(monkeypatch):
 
 
 @pytest.mark.parametrize("with_heartbeat", [False, True])
-def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch, with_heartbeat):
+def test_websocket_dispatch_and_signal_shutdown(
+    workspace, monkeypatch, with_heartbeat, source_errors
+):
     db, settings, [note, _] = workspace
     settings.feishu_app_id = "cli_offline"
     settings.feishu_app_secret = "offline"
@@ -710,7 +765,8 @@ def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch, with_hea
         assert interval_minutes == 5 and handle_signals is False
         assert lock_between_runs is False
         try:
-            await on_result(digest([note]))
+            await on_result(replace(digest([note]), source_errors=source_errors))
+            await on_result(replace(digest([]), source_errors=source_errors))
             calls.append("heartbeat")
             await asyncio.Future()
         finally:
@@ -794,6 +850,12 @@ def test_websocket_dispatch_and_signal_shutdown(workspace, monkeypatch, with_hea
     assert {target for target, _ in messenger.cards} == (
         {"job-chat", "default-chat"} if with_heartbeat else {"job-chat"}
     )
+    if with_heartbeat:
+        digest_card, alert_card = [
+            card for target, card in messenger.cards if target == "default-chat"
+        ]
+        assert "部分信源采集失败" in digest_card["elements"][-1]["content"]
+        assert "信源采集异常告警" in alert_card["header"]["title"]["content"]
 
 
 def test_websocket_startup_error_closes_provider_and_owned_loop(workspace, monkeypatch):

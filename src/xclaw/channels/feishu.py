@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from html import escape
 from sqlite3 import Error as SQLiteError
 from sqlite3 import IntegrityError
 from typing import TYPE_CHECKING, Any, Protocol
@@ -251,6 +252,13 @@ def build_note_card(doc: DocumentRecord) -> dict[str, Any]:
     }
 
 
+def _source_error_line(source: dict[str, str], *, include_name: bool = False) -> str:
+    source_id = escape(source["source_id"])
+    name = f' · {escape(source["name"])}' if include_name else ""
+    reason = escape(" ".join(source["error"][:240].split()))
+    return f"- `{source_id}`{name}：{reason}"
+
+
 def build_digest_card(result: DigestResult) -> dict[str, Any]:
     """Build a Feishu interactive digest card with funnel stats and per-note actions."""
     stats = result.stats
@@ -276,6 +284,15 @@ def build_digest_card(result: DigestResult) -> dict[str, Any]:
         elements.append(_action_row(note.doc_id))
     if not result.notes:
         elements.append({"tag": "markdown", "content": "本轮没有新增高价值研读笔记。"})
+    if result.source_errors:
+        warning = ["**⚠️ 部分信源采集失败**"]
+        for source in result.source_errors:
+            line = _source_error_line(source)
+            if sum(map(len, warning)) + len(warning) + len(line) > _CARD_MARKDOWN_LIMIT:
+                elements.append({"tag": "markdown", "content": "\n".join(warning)})
+                warning = []
+            warning.append(line)
+        elements.append({"tag": "markdown", "content": "\n".join(warning)})
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -287,6 +304,16 @@ def build_digest_card(result: DigestResult) -> dict[str, Any]:
         },
         "elements": elements,
     }
+
+
+def build_source_alert_card(run_id: str, source_errors: list[dict[str, str]]) -> dict[str, Any]:
+    """Build a Feishu alert for a run with failed collectors."""
+    card = _markdown_card("⚠️ 信源采集异常告警", f"**运行 ID**：`{run_id}`", template="orange")
+    card["elements"].extend(
+        {"tag": "markdown", "content": _source_error_line(source, include_name=True)}
+        for source in source_errors
+    )
+    return card
 
 
 def build_answer_card(grounded: GroundedAnswer) -> dict[str, Any]:
@@ -589,15 +616,27 @@ class FeishuBotService:
     def push_digest(self, result: DigestResult, *, chat_id: str | None = None) -> bool:
         if not result.notes:
             return False
-        target = (
-            (chat_id or "").strip()
-            or self._settings.feishu_default_chat_id.strip()
-            or (self._db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) or "").strip()
-        )
+        target = self._digest_target(chat_id)
         if not target:
             return False
         self._send_card(target, build_digest_card(result))
         return True
+
+    def push_source_alerts(self, result: DigestResult, *, chat_id: str | None = None) -> bool:
+        if not result.source_errors:
+            return False
+        target = self._digest_target(chat_id)
+        if not target:
+            return False
+        self._send_card(target, build_source_alert_card(result.run_id, result.source_errors))
+        return True
+
+    def _digest_target(self, chat_id: str | None) -> str:
+        return (
+            (chat_id or "").strip()
+            or self._settings.feishu_default_chat_id.strip()
+            or (self._db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) or "").strip()
+        )
 
     def _effective_reply_prefix(self) -> str:
         override = self._db.get_app_setting(FEISHU_REPLY_PREFIX_KEY)
@@ -929,6 +968,12 @@ class FeishuBotService:
                     await asyncio.to_thread(self.push_digest, result, chat_id=chat_id)
                 else:
                     await self._send_reply_card(message_id, build_digest_card(result))
+            elif result.source_errors:
+                if chat_id:
+                    await asyncio.to_thread(self.push_source_alerts, result, chat_id=chat_id)
+                else:
+                    card = build_source_alert_card(result.run_id, result.source_errors)
+                    await self._send_reply_card(message_id, card)
             else:
                 await self._send_text(
                     message_id,
@@ -1242,7 +1287,10 @@ def _serve_on_loop(
 ) -> None:
     async def deliver_digest(result: DigestResult) -> None:
         try:
-            await asyncio.to_thread(service.push_digest, result)
+            if result.notes:
+                await asyncio.to_thread(service.push_digest, result)
+            elif result.source_errors:
+                await asyncio.to_thread(service.push_source_alerts, result)
         except Exception:
             logger.exception("Feishu digest delivery failed for run %s", result.run_id)
 
