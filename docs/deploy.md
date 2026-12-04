@@ -33,6 +33,14 @@ Create `.env` from `.env.example`, fill in the Feishu app credentials and model 
 | --- | --- |
 | `XCLAW_TAVILY_API_KEY`, `XCLAW_BOCHA_API_KEY` | Enable general web search. Xclaw tries Tavily first, then Bocha, then the zero-key arXiv, GitHub, and Hacker News fallback. |
 | `XCLAW_FEISHU_REPLY_PREFIX` | Sets the default prefix for bot text and cards. Use `/prefix <text>` to set a stored override, and `/prefix clear` to restore the environment default. |
+| `XCLAW_FEISHU_ADMIN_OPEN_IDS` | Comma-separated Feishu sender IDs, for example `ou_example1,ou_example2`. A populated list restricts binding, collection, weekly synthesis, profile and prefix updates, and source mutations to those senders. An empty list leaves these actions open to bot users. |
+| `XCLAW_VISION_BASE_URL` | OpenAI-compatible Vision API base URL. Defaults to `https://api.siliconflow.cn/v1`. |
+| `XCLAW_VISION_API_KEY` | Enables Feishu image QA. The bot sends the image and optional prompt to the configured Vision API. |
+| `XCLAW_VISION_MODEL` | Vision model ID. Defaults to `Qwen/Qwen3-VL-30B-A3B-Instruct`. |
+| `XCLAW_VAULT_GIT_REMOTE` | Optional remote URL for the independent Vault repository. With a blank remote, sync creates local commits only. |
+| `XCLAW_VAULT_GIT_BRANCH` | Vault branch for `xclaw sync-vault`. Defaults to `main`. |
+
+For `deepseek-flash`, the DeepSeek V4.1-Flash peak reference is **$0.30 per million cache-miss input tokens** and **$1.20 per million output tokens**. For each tier that uses that model, set the corresponding `XCLAW_L1_INPUT_USD_PER_MILLION` and `XCLAW_L1_OUTPUT_USD_PER_MILLION` variables, or their `XCLAW_L2_*` counterparts. Xclaw applies flat rates to reported usage. The dashboard sums estimated costs for priced traces and counts unpriced calls separately. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
 
 ```bash
 docker compose --profile feishu up -d
@@ -57,6 +65,12 @@ Both services use the same image and host workspace. The bot runs Heartbeat, so 
    | `./config` | `/app/config` | Read-only |
 
 Python and dependencies live inside the image, leaving Baota's system Python alone. SQLite and the Markdown Vault provide storage with zero MySQL or Milvus services. Use a host-local filesystem for the SQLite workspace. [SQLite WAL documentation](https://sqlite.org/wal.html)
+
+### Verify the deployment
+
+From the project root, run `docker compose --profile feishu ps` and `docker compose --profile feishu logs --tail 100 bot` to check dashboard health and the Feishu WebSocket connection. With a dashboard token configured, check Overview for vector coverage and priced traces and open Jobs to verify schedule metadata. `/api/jobs` requires the token and masks chat IDs, redacts matching private titles, and omits reminder bodies and watch queries.
+
+On December 4, 2026, live ECS checks confirmed the dashboard healthy and the bot connected after a Compose rollout. Pipeline records cover more than 24 hours. The workspace had 36 synthesized notes, 8 digests including a 7-day weekly synthesis, and 646/646 embedded searchable chunks (100% coverage). A successful Qwen3-VL trace and a live Tavily query confirmed both integrations. The dashboard's priced trace subtotal was about $0.084 USD.
 
 ### Private access by SSH
 
@@ -106,21 +120,32 @@ Include the actual hosts in your configured L1, L2 and embedding base URLs and t
 
 ## Back up and restore SQLite and the Vault
 
-The workspace database is `data/xclaw.db`. SQLite may keep committed changes in `data/xclaw.db-wal` while running. For a database-only snapshot, use the host's SQLite CLI `.backup` command. Use a new destination outside `data/` and run backup commands as an account with access to the bind mounts. On a rootful Linux host with the permissions above, run `sqlite3` and `tar` with `sudo` if needed.
+Run the online backup from the Compose project directory while the services are up.
 
 ```bash
-mkdir -p backups
-sqlite3 data/xclaw.db '.backup backups/xclaw.db'
-sqlite3 backups/xclaw.db 'PRAGMA quick_check;'
+docker compose exec -T dashboard xclaw backup --keep 7
 ```
 
-For a matched database and Vault snapshot, stop all services and any standalone Xclaw processes that use the workspace, then archive both directories. Restart using the same profile you normally run.
+On a local install, run `uv run --no-sync xclaw backup --keep 7`. The CLI takes a WAL-safe snapshot with SQLite's Backup API, runs `PRAGMA quick_check`, and archives that snapshot with the Vault. The default destination is `data/backups/`, with the latest seven archives retained. Use `--output-dir` to choose another writable location. Quiesce workspace writers first if you need SQLite and Vault contents from the same point in time.
+
+To restore, stop all workspace processes and move the existing `data/` and `vault/` aside as a rollback copy. Extract the archive at the project root so the snapshot lands at `data/xclaw.db` with no stale WAL sidecars. Restore directory ownership and permissions, run `sqlite3 data/xclaw.db 'PRAGMA quick_check;'`, and restart with the usual Compose profiles. Confirm notes and a known run are visible. Keep a separate protected copy of configuration and credentials. [SQLite Backup API](https://www.sqlite.org/backup.html)
+
+## Schedule a weekly Feishu report
+
+Configure the L2 provider and Feishu app credentials. Set the destination with `/bind` or `XCLAW_FEISHU_DEFAULT_CHAT_ID`. This crontab entry runs every Monday at 09:00 in the scheduler's local time. Use Asia/Shanghai as the scheduler timezone for 09:00 Beijing time. Run it under a host account with Docker access and adjust the project path if needed.
+
+```cron
+0 9 * * 1 cd /opt/xclaw && docker compose exec -T dashboard xclaw weekly --days 7 --push-feishu
+```
+
+## Sync the Obsidian Vault with Git
+
+Run on the host or a local workstation with Git, uv, and write access to the Vault. The slim Compose image intentionally omits `git`. Set `XCLAW_VAULT_DIR` if the Vault is outside the checkout's default `vault/`. Configure `XCLAW_VAULT_GIT_REMOTE` and make the remote accessible to the account running the command.
 
 ```bash
-mkdir -p backups
-docker compose --profile feishu stop
-tar -czf "backups/xclaw-workspace-$(date +%Y%m%d-%H%M%S).tgz" data vault
-docker compose up -d
+uv sync --frozen
+uv run --no-sync xclaw sync-vault --dry-run
+uv run --no-sync xclaw sync-vault
 ```
 
-To restore, stop all workspace processes and move the existing `data/` and `vault/` aside as a rollback copy. Extract a matched archive in the project root. For a database-only restore, install the backup as `data/xclaw.db` in a clean data directory so stale sidecars stay with the old copy, and pair it with the Vault from the corresponding point in time. Restore ownership and permissions, run `sqlite3 data/xclaw.db 'PRAGMA quick_check;'` and start the normal services. Confirm notes and a known run are visible. Keep a separate protected copy of your configuration and credentials if needed. [SQLite CLI backup](https://www.sqlite.org/cli.html) · [SQLite WAL lifecycle](https://sqlite.org/wal.html#the_wal_file)
+The command initializes the Vault's own Git repository on first use, including on a dry run. Use `--dry-run` to count changes before committing or pushing. A regular sync commits Vault changes and pushes when a remote is configured. Its scope is the Vault directory.

@@ -2,12 +2,11 @@
 
 Xclaw is a local-first Python agent that turns recurring technical feeds into a searchable knowledge base and answers questions with source citations.
 
-- **Proactive intelligence.** Heartbeat runs an L0/L1/L2 funnel to deduplicate, score against a user profile, and synthesize selected items with historical notes. The five default sources are arXiv AI & Agents, a GitHub Releases feed covering seven agent ecosystem repos, Lil'Log, Simon Willison's Weblog, and OpenAI News.
-- **Local knowledge base and multi-hop RAG.** An Obsidian-compatible Markdown Vault and SQLite share document IDs. FTS5 and vector retrieval feed bounded follow-up searches and citation checks.
-- **Multi-turn Feishu assistant.** The async `AgentLoop` keeps per-chat memory in SQLite (`chat_messages`) and stores runtime settings in `app_settings`. The WebSocket bot delivers digests and uses card votes to inform triage and ranking. CLI chat supports streaming, tool-result folding, and MCP discovery.
-- **Live research and instant ingest.** `web_search` accepts `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` provide read-only research. SSRF-hardened ingest turns arXiv papers, GitHub repos, and HTML pages into L2 notes in the Vault and SQLite, with vector indexing when embeddings are configured.
-- **Topic watches and reminders.** Create scheduled jobs in natural language using Beijing time. Jobs persist in `watch_jobs` and deliver Feishu cards with controls to run a watch, pause a recurring job, or delete a job.
-- **Inspectable runs.** SQLite checkpoints support resume. A read-only dashboard exposes the funnel, per-run trace timeline and token usage, alongside reproducible offline evaluations.
+- **Proactive intelligence.** Heartbeat deduplicates, scores, and synthesizes RSS, arXiv, and GitHub feeds through an L0/L1/L2 funnel. SQLite-backed custom feeds, topic watches, reminders, collector alerts, and weekly cross-note reports support ongoing research.
+- **Local knowledge base.** An Obsidian-compatible Markdown Vault and SQLite share document IDs. FTS5 and vector retrieval feed bounded multi-hop RAG with citation checks.
+- **Multi-turn Feishu assistant.** The WebSocket bot's async `AgentLoop` persists chat history in `chat_messages` and cross-session preferences in `user_memories`. It patches a single thinking card with tool progress and the final answer via `im.v1.message.patch`. An `open_id` allowlist gates admin actions when configured. CLI chat supports streaming, tool-result folding, and MCP discovery.
+- **Multimodal intake and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive Feishu PDFs (10 MiB, SHA-256 dedup). Feishu image QA uses Qwen3-VL through an OpenAI-compatible Vision API. `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
+- **Operations.** Resume from SQLite checkpoints, back up the live WAL database and Vault, and sync the Vault via Git. The read-only dashboard shows pipeline traces, costs, assistant activity, and a masked `/api/jobs` view protected when a dashboard token is configured.
 
 ## System architecture
 
@@ -19,7 +18,7 @@ flowchart LR
     L1 --> L2["L2 · Synthesis and digest"]
     L2 --> Vault["Markdown Vault"]
     L2 --> DB["SQLite · WAL, FTS5, vectors"]
-    CLI["CLI"] --> Ingest["URL ingest · arXiv, GitHub, HTML"]
+    CLI["CLI"] --> Ingest["Ingest · public URLs and Feishu PDFs"]
     Feishu["Feishu WebSocket"] --> Ingest
     Ingest --> L2
     DB -->|Historical evidence| L2
@@ -33,7 +32,7 @@ flowchart LR
     CLI --> RAG
     Feishu --> Chat
     Feishu -->|/ask| RAG
-    Feishu <-->|Chat memory and runtime settings| DB
+    Feishu <-->|Chat history, long-term memory and settings| DB
     DB <-->|Watch jobs and reminders| Scheduler["Job scheduler"]
     Scheduler -->|Job cards| Feishu
     L2 --> Feishu
@@ -56,25 +55,19 @@ flowchart LR
 
 ## Benchmark results
 
-**Offline deterministic benchmark** on fictional fixtures and local providers. Track A uses 120 reports. Track B uses 20 notes and 45 questions. [Full report and metric definitions](docs/benchmark.md)
+All three tracks use reproducible offline fixtures and local or mocked providers. [Full report and metric definitions](docs/benchmark.md)
 
-| Track | Metric | Verified result |
+| Track | Sample | Verified results |
 | --- | --- | --- |
-| A · Triage | Reports selected for L2 | 120 → 35 |
-| A · Triage | Estimated total tokens | 128,637 → 74,697 (**41.9319% reduction**) |
-| A · Triage | High-value event recall / noise rejection | **94.3% / 96.7%** |
-| B · RAG | Overall Recall@5, Hybrid / Agentic | **98.9% / 99.3%** |
-| B · RAG | Multi-hop full-evidence recall, Naive Vector / Agentic | **93.3% / 100.0%** with each strategy's evidence budget, **93.3% / 93.3%** at five results |
-| B · RAG | Agentic citation precision / key-fact coverage | 100.0% / 71.1% |
+| A · Triage funnel | 120 reports | **41.93%** projected token reduction (120 → 35 reports sent to L2), **94.3%** high-value event recall, **96.7%** noise interception |
+| B · Knowledge-base RAG | 45 questions | Hybrid Recall@5 **98.9%** (MRR **0.876**). Agentic Multi-hop Recall@5 **99.3%**, full-evidence recall **100.0%** with its synthesis evidence budget, citation validity **100.0%** |
+| C · Agent tool use and guardrails | 34 cases across 5 categories | **34/34 (100.0%)**. SSRF guardrails 7/7, URL and Feishu post parsing 5/5, admin `open_id` isolation 10/10, scheduling 7/7, AgentLoop multi-tool trajectories 5/5 |
 
-Track A projects L2 usage. Track B's citation metric checks whether cited IDs were present in the supplied evidence. The naive vector baseline also reached 99.3% overall Recall@5 and had a higher overall MRR than Agentic (0.926 vs. 0.876). [Benchmark methodology](docs/benchmark.md)
+Track A projects L2 token usage. Track B checks cited IDs against supplied evidence. Agentic full-evidence recall was 96.7% at a fixed five-result budget. [Benchmark methodology](docs/benchmark.md)
 
-**FIX-022** bounded the recency penalty and added a literal OR fallback when strict BM25 results were sparse. On the same offline evaluation, both Hybrid and Agentic single-hop Recall@5 climbed from **80.0% to 100.0%**. Overall Recall@5 moved from **87.8% to 98.9%** for Hybrid and **92.6% to 99.3%** for Agentic. [Before/after results and ranking diagnosis](docs/fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+## Production snapshot
 
-**Live DeepSeek calibration** was performed separately on 35 real records:
-
-- **L1 dry run.** At score threshold 6.5, 24 records were filtered (68.6%), 8 selected and 3 deferred. DeepSeek reported 24,545 input and 3,328 output tokens. Embeddings were disabled. [FIX-015](docs/fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑---dry-run-校准)
-- **L1/L2 digest.** The primary database produced 8 notes across two runs and one digest covering the 6 notes from the follow-up run. The follow-up came after an L2 API timeout. Search found the notes and digest, and Chat returned note IDs and source links. The two runs reported a combined 44,368 input and 24,194 output tokens. [FIX-021](docs/fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)
+On December 4, 2026, the Aliyun Shanghai ECS dashboard was healthy and the Feishu bot connected over WebSocket after a Compose rollout. Recorded pipeline activity spans 24+ hours. The live workspace held **36 notes**, **8 digests** including a 7-day trend report, and **646/646 searchable chunks embedded (100% coverage)** for the configured model. A successful Qwen3-VL trace and a live Tavily search were verified. The dashboard recorded approximately **$0.084 USD** in estimated API costs for priced traces. [Deployment and verification](docs/deploy.md)
 
 ## Quick start
 
@@ -121,14 +114,17 @@ uv run --no-sync xclaw serve --with-heartbeat
 
 Ask a question in a direct message or @mention the bot in a group. Follow-up questions use the same chat's history. Use `/help` for the command list, or use a digest card to vote or request a deep dive.
 
-| Task | Commands |
-| --- | --- |
-| Chat and settings | `/clear` clears chat memory. `/bind` and `/unbind` manage the runtime digest target. `/profile` and `/prefix` show or update settings. `/sources` lists sources and toggles them. |
-| Collect and query | `/collect` runs collection and synthesis. `/digest` shows the latest saved digest. `/ask <question>` runs local multi-hop RAG. `/search <query>`, `/recent`, and `/status` inspect the workspace. |
-| Research and save links | `/web <query>` searches live sources. `/ingest <url>` or a standalone link, including a Feishu rich-text `post` link, archives a note. Use `xclaw ingest <url>` from the CLI. |
-| Schedule | `/watch` and `/remind` create jobs. `/jobs` lists them, `/runjob <id>` runs a job now, and `/unjob <id>` deletes a job. |
+Set `XCLAW_FEISHU_ADMIN_OPEN_IDS` to restrict administrative commands to specific senders. [Optional Feishu settings](docs/deploy.md#feishu-bot)
 
-Use `xclaw run-heartbeat --loop` for standalone Heartbeat scheduling and `xclaw resume --latest` to recover an interrupted checkpointed run.
+| Task | Feishu | CLI |
+| --- | --- | --- |
+| Collect and synthesize | `/collect`, `/digest`, `/weekly [days]` (default 7) | `xclaw run-heartbeat --loop`, `xclaw weekly --push-feishu` |
+| Ask and search | Chat naturally, use `/ask <question>` for local multi-hop RAG, or use `/search`, `/recent`, `/status`, and `/web <query>` | `xclaw chat`, `xclaw ask`, `xclaw search`, `xclaw status` |
+| Ingest and analyze | `/ingest <url>` or drop a standalone URL, including a Feishu rich-text post link. Attach a PDF for ingest (`pypdf`, 10 MiB, SHA-256 dedup), or send an image with an optional question for Qwen3-VL image QA. | `xclaw ingest <url>` |
+| Manage chat and memory | `/clear` clears current chat history. `/memory`, `/memory add <text>`, and `/memory del <id>` manage long-term memory. | |
+| Manage settings and sources | `/bind`, `/unbind`, `/profile`, `/prefix [text]`, `/prefix clear`. Use `/sources` to list feeds, `/sources add rss <id> <url>` or `/sources add github <id> <owner/repo>` to add custom feeds, and `/sources remove <id>` to remove one. | |
+| Schedule | `/watch`, `/remind`, `/jobs`, `/runjob <id>`, `/unjob <id>` | |
+| Operate and evaluate | | `xclaw resume --latest`, `xclaw backup --keep 7`, `xclaw sync-vault` (host with Git), `xclaw eval trajectory` |
 
 ## Reproduce the evaluation
 
@@ -136,7 +132,7 @@ Use `xclaw run-heartbeat --loop` for standalone Heartbeat scheduling and `xclaw 
 uv run --no-sync xclaw eval all --mode offline --output /tmp/xclaw-benchmark.md
 ```
 
-Run `eval triage` or `eval rag` to isolate a track. Both accept `--sample N`. Live mode calls configured providers. The checked-in report uses offline fixtures.
+Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each accepts `--sample N`. Tracks A and B also support live mode with configured providers. Track C runs offline.
 
 ## Project docs
 
@@ -150,7 +146,7 @@ Run `eval triage` or `eval rag` to isolate a track. Both accept `--sample N`. Li
 
 ## Development
 
-The offline test suite passed all **290 tests**.
+The offline suite reports **366 passed**. Ruff is clean.
 
 ```bash
 .venv/bin/pytest -q

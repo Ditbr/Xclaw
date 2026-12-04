@@ -12,6 +12,7 @@
 - [Stage 4：混合检索 Agentic RAG、强溯源与飞书长连接闭环](#stage-4混合检索-agentic-rag强溯源与飞书长连接闭环)
 - [Stage 5：可观测 Trace 看板与双轨自动化 Eval 评测体系](#stage-5可观测-trace-看板与双轨自动化-eval-评测体系)（✅ 已完成）
 - [Stage 6：工程化打包与简历 STAR 面试话术库](#stage-6工程化打包与简历-star-面试话术库)（✅ 已完成）
+- [Stage 7：飞书多模态助手、三轨评测与 ECS 验收](#stage-7飞书多模态助手三轨评测与-ecs-验收)
 
 ---
 
@@ -474,36 +475,44 @@ Recall@5 为前五项的金标文档命中比例。MRR 取首次命中排名的�
 
 **三条版｜一页简历**
 
-- 为持续跟踪技术信源，自研 Python 异步采集与 L0/L1/L2 情报漏斗。120 条合成报道的离线确定性评测中，L2 入选量由 120 降至 35，总 Token **估算**减少 41.9319%，高价值事件召回 94.3%，噪音拦截 96.7%。[离线报告](benchmark.md#track-a--triage-funnel)
-- 实现 SQLite FTS5/向量混合检索、Agentic 多跳与引用校验。定位 RRF 名次差与时间衰减失衡后，在 45 题离线评测中将 Hybrid 和 Agentic 的单跳 Recall@5 均从 80.0% 提升至 100.0%。[FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
-- 用 SQLite Checkpoint 和确定性文档 ID 支持断点恢复，提供只读 Trace 看板和 Feishu 长连接。在 35 条真实记录的独立 DeepSeek 正式验收中，两次 Digest 共生成 8 篇笔记，补跑发布一份收录 6 篇的日报，并通过 Search 和 Chat 验证来源可追溯。[FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)
+- 为降低技术情报筛选成本，自研 Python 异步采集和 L0/L1/L2 漏斗。Track A 的 120 条离线报道中，L2 入选量从 120 降到 35，预计总 Token 减少 **41.93%**，高价值事件召回 **94.3%**，噪音拦截 **96.7%**。[Track A](benchmark.md#track-a--triage-funnel)
+- 为跨笔记问答实现 SQLite FTS5/向量 RRF、证据缺口追查和引用校验。Track B 的 45 道离线题中，Hybrid Recall@5 达 **98.9%**（MRR **0.876**），Agentic 达 **99.3%**，按生成阶段证据预算计算的完整证据召回与引用合法性均为 **100.0%**。[Track B](benchmark.md#track-b--knowledge-base-rag)
+- 将多轮飞书助手与只读看板部署到阿里云上海 ECS。实现单卡片进度更新、跨会话记忆和 WAL 在线备份。Track C 工具轨迹与防护 **34/34**，离线测试 **366 passed**。线上验收记录 36 篇笔记、8 份简报、646/646 个可检索 Chunk 向量化，已计价 Trace 约 **$0.084 USD**。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails) · [ECS 验收](deploy.md#verify-the-deployment)
 
 **四条版｜AI Agent 岗**
 
-1. **情报筛选**　多源报道重复且质量不一，需要控制强模型研读量。实现 URL 哈希、L0 语义聚类、画像驱动的 L1 打分和限额 L2 合成。在 120 条合成报道的离线确定性评测中，L2 入选 35 条，事件级召回 94.3%、噪音拦截 96.7%，总 Token 由 128,637 估算降至 74,697。独立的 DeepSeek L1 真实数据预览以 6.5 为门槛，35 条中 24 条过滤、8 条入选、3 条递延，实报 24,545 输入和 3,328 输出 Token，Embedding 未启用。[离线口径](benchmark.md#track-a--triage-funnel) · [FIX-015](fix.md#fix-015-补充-profilemd-缺失兜底并用真实模型对本地-35-条数据跑---dry-run-校准)
-2. **检索与溯源**　为跨笔记问答实现 BM25/向量 RRF、证据缺口追查、内联文档 ID 校验及一次修复。用 20 篇笔记、45 道离线题做四路消融。修复后 Hybrid 整体 Recall@5 从 87.8% 升至 98.9%，Agentic 从 92.6% 升至 99.3%。多跳题完整证据召回从纯向量的 93.3% 到 Agentic 的 100.0%，统一前五项预算时两者均为 93.3%。[消融报告](benchmark.md#track-b--knowledge-base-rag) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
-3. **运行时与恢复**　面向长时间运行的采集和问答，自研流式异步 Tool Calling、超长结果落盘分页和 SQLite 五步 Checkpoint。离线注入第 2 个 L2 簇失败，恢复时已完成的第 1 簇发起 0 次 L2 调用，最终产出 3 篇笔记、1 份无重复日报。真实 DeepSeek Digest 在 35 条记录上累计落盘 8 篇笔记，两次运行实报 44,368 输入和 24,194 输出 Token。[恢复验收](plan.md#34-durable-executioncheckpoint-断点续跑与-heartbeat-编排) · [FIX-021](fix.md#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收)
-4. **交互与可观测性**　为定时采集和问答提供同一份运行证据。用只读看板关联漏斗、Checkpoint 和模型 Trace，以 Feishu 出站长连接分发交互卡片，并让投票影响后续检索和 L1 画像。离线覆盖事件重投去重和反馈落盘，提供非 root Compose 部署以及可选的 Feishu profile。[交互实现](#44-飞书-websocket-与交互反馈) · [部署说明](deploy.md)
+1. **情报筛选**　面对多源重复报道和强模型预算约束，以 URL 哈希和 L0 语义聚类去重，用画像驱动 L1 筛选并限制 L2 入选量。120 条离线报道中，预计总 Token 减少 **41.93%**，高价值事件召回 **94.3%**，噪音拦截 **96.7%**。[Track A](benchmark.md#track-a--triage-funnel)
+2. **检索与溯源**　跨笔记问答需要补齐证据并保留来源。实现 BM25/向量 RRF、多跳补查与引用校验，按固定时间复跑 45 道离线题。修复排序后 Hybrid 和 Agentic 单跳 Recall@5 均由 80.0% 提升至 100.0%，整体分别为 **98.9%** 和 **99.3%**。Agentic 完整证据召回与引用合法性均为 **100.0%**，统一前五项预算时完整证据召回为 96.7%。[Track B](benchmark.md#track-b--knowledge-base-rag) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+3. **飞书运行时与安全**　为长耗时工具调用提供及时反馈和明确权限。实现多轮 `AgentLoop`、可限频更新的思考卡、跨会话记忆、`open_id` 管理员隔离和逐跳 SSRF 防护。Track C 覆盖五类行为，结果 **34/34（100.0%）**。全量离线测试 **366 passed**，Ruff 检查通过。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails)
+4. **生产部署与恢复**　将飞书 WebSocket、Heartbeat 和只读 Trace 看板部署到阿里云上海 ECS。用 Checkpoint 续跑、WAL 在线热备及采集告警支持运维。现场确认看板健康、飞书已连接、Qwen3-VL 与 Tavily 可用，产出 **36 篇笔记、8 份简报**（含 7 天趋势周报），**646/646（100%）** 向量覆盖，已计价 Trace 约 **$0.084 USD**。[部署验收](deploy.md#verify-the-deployment) · [热备验证](fix.md#fix-027-线上-sqlite-缺少每日自动热备份轮转与域名-https-访问)
 
 ## 6.2 三分钟现场演示 Demo 脚本
 
-提前在隔离的演示工作区准备一轮已有 Trace 的 Digest，以及两篇可以互相补充的笔记。其中一篇正文要长到触发工具折叠。预演一次 `ask`，记下命中的文档 ID、来源和关联的 Trace，选定确实触发第二跳的题目。预演 `chat` 时确认模型会调用文档工具和分页工具。预开 README、看板、Benchmark 和两个终端。准备标明时间与环境的预跑输出，应对临场 API 延迟或断网。
+提前打开架构图、飞书演示会话、已鉴权的看板和 Benchmark。预演一次能命中两篇笔记的 `/ask`，准备一张可公开分享的图片，以及带采集时间的 ECS 快照。模型响应超过演示时段时，切换到带时间戳的预演录屏。
 
 | 时间 | 现场操作 | 要点 |
 | --- | --- | --- |
-| 0:00–0:30 | 展示 README 架构图，运行 `uv run --no-sync xclaw status`。 | 沿采集 → L0/L1/L2 → SQLite 与 Vault 讲一遍。指给面试官看信源、原始条目与文档数。 |
-| 0:30–1:15 | 切到由 `uv run --no-sync xclaw dashboard` 启动的看板。从 Overview 的 **Raw items by state** 切到 **Runs**，进入选定的 `run_id`。 | 对照漏斗状态与该轮的 Checkpoints。沿 **Trace timeline** 指出一次 L1 和一次 L2 调用的状态、耗时、输入/输出 Token。 |
-| 1:15–2:00 | 在两个终端分别运行 `uv run --no-sync xclaw ask "How does cursor recovery compare with snapshots?" --max-hops 2` 和 `uv run --no-sync xclaw chat`，用提前验过的题目与长笔记替换示例。 | 展示 `Verified citations` 和 `Sources`，核对一个 ID 与原文。Chat 中请模型用 `get_document` 读取长笔记，再用 `read_tool_output` 查阅具体段落。在退出聊天前展示 `data/tool_outputs/` 的会话文件。若请求超过演示时段，切换到已标注的预跑输出。 |
-| 2:00–2:45 | 打开 [Benchmark](benchmark.md) 和 [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)。 | 指出单跳 80.0% → 100.0%。用 `rag-07` 解释 `k=60` 时第 1 名到第 6 名只差 7.58%，而旧权重给 90 天笔记扣 21.875%。降权后扣 4.375%，严格 AND 不足时用字面 OR 补召。补一句离线数据和真实 DeepSeek 校准用的是不同样本与指标。 |
-| 2:45–3:00 | 指出一次失败运行的 Checkpoint，展示 `uv run --no-sync xclaw resume RUN_ID`，有预置可恢复轮次时运行。最后指回架构图上的 Feishu。 | 已落盘簇跳过模型调用，复用同一次运行的入选集合。Feishu 用出站 WebSocket 收事件，慢任务入队，投票回写 SQLite。 |
+| 0:00–0:30 | 从架构图走到 Overview 的 **Raw items by state**，再打开一条 Runs 记录。 | 讲清采集 → L0/L1/L2 → SQLite 与 Vault。用 Checkpoints 和 Trace timeline 指出一笔 L2 调用的状态、耗时和 Token。 |
+| 0:30–1:15 | 在飞书用自然语言查近期技术动态并追问，随后发送一张图片。 | 指出思考卡从工具进度更新成答案，解释 `chat_messages` 与 `/memory` 的作用。展示 Tavily 来源和 Qwen3-VL 图片解读。 |
+| 1:15–1:55 | 运行预演过的 `/ask`，展开一个引用对应的 Vault 原文，再打开 Benchmark。 | Track A 报 41.93% 预计 Token 降幅及 94.3% 事件召回、96.7% 噪音拦截。Track B 报 Hybrid 和 Agentic 的 Recall@5 为 98.9% 和 99.3%，指出完整证据召回的预算。 |
+| 1:55–2:35 | 展示 `xclaw eval trajectory --mode offline` 的输出和看板 Jobs 页。 | Track C 五类 34/34。用逐跳公网校验解释 SSRF 防护，用 `open_id` 解释管理员隔离，用 Jobs 页说明脱敏。全量离线测试 366 passed。 |
+| 2:35–3:00 | 展示 ECS 上 `docker compose --profile feishu ps` 和带日期的 Overview 快照，点开已保存的周报。 | 报出 36 篇笔记、8 份简报、646/646 向量覆盖和约 $0.084 USD 已计价 Trace。以采集告警和 `xclaw backup --keep 7` 收尾。 |
 
-### 八个资深面试官常问问题
+### 面试 Q&A
 
-1. **为什么手写工具循环，怎么让它停下来？** 先交代需要控制流式增量、工具参数聚合与 Token 预算。每轮设模型步数与 Token 上限，工具有并发上限和超时，重复调用按参数指纹识别。超长结果给模型首尾预览，让它按需分页。
-2. **41.9319% 可以说成线上账单节省吗？** 先说分母是 120 条全部送 L2 的离线基线。比较包含离线 L0/L1 的用量和估算的 L2 开销，L2 正文与历史上下文开销未实跑。真实 DeepSeek Trace 的 Token 是另一组历史验收，估算费用还依赖单独配置的费率。
-3. **为什么同时看事件召回和条目召回？** 事件召回允许同一个事件保留任意一条报道。条目召回则按每篇报道计数。离线两者是 94.3% 和 55.0%，结合漏掉的事件排查是聚类误并还是 L1 筛错。
-4. **FIX-022 怎样定位是融合的问题？** 对同一批题比较向量、BM25 和混合结果，检查旧高相关笔记的名次及严格词法分支是否为空。把 RRF 名次梯度与时间权重换算到同一相对量级，再用固定时间的同批离线题复跑；时效和反馈仍可能改变接近候选的排序。
-5. **Agentic 多跳和引用校验值在哪里？** 证据不足时补查或读全文。解释多跳完整证据召回和固定前五项口径的差异，再展示合法引用 ID 与对应文本。离线 Agentic 引用精度 100.0%、关键短语覆盖 71.1%，主张与证据是否对应仍需内容层核对。
-6. **崩在模型返回和数据库提交之间会重复付费吗？** 可能。SQLite 持久化后可补写 Vault，已完成簇可跳过。API 响应尚未持久化时没有可复用结果。POSIX 排他锁防止并行轮次抢做同一簇，故障注入验证了已完成簇零重复调用。
-7. **为什么用 SQLite 和 Markdown，规模瓶颈在哪里？** 同主机 WAL 让看板读取与流水线写入并行，写入仍串行。FTS5 与向量留在同一库，Markdown 供人阅读。当前向量检索做精确扫描，按语料增长观察延迟，再决定是否需要更换召回后端。
-8. **Feishu 回调重投、模型慢和看板暴露分别怎么处理？** 消息按消息 ID 去重，投票按事件键幂等落库，深挖先确认后排队。Feishu 走出站长连接。看板宿主端口只绑定回环地址，通过 SSH 访问，或由 HTTPS 反代保护页面并用 Bearer token 保护 API。[部署说明](deploy.md)
+1. **为什么手写工具循环，怎么让它停下来？** 运行时需要聚合流式调用参数并管理上下文预算。每轮限制模型调用次数和累计 Token，工具有超时和并发上限。参数指纹用于识别重复调用，超长结果落盘并按需分页。
+2. **41.93% 和约 $0.084 USD 分别怎么得出？** Track A 以 120 条全部进 L2 为基线，将离线 L0/L1 用量与估算的 L2 用量相加。94.3% 是高价值事件召回，同一事件保留任意一条报道即可命中。ECS 的 $0.084 USD 是已计价 API Trace 按配置费率的估算小计，未计价调用单独计数。
+3. **如何定位排序回归并验证修复？** 对照纯向量、BM25、Hybrid 和 Agentic，检查旧高相关笔记的名次和严格词法分支。RRF 在 `k=60` 时第 1 名到第 6 名只差 7.58%，原时间权重给 90 天笔记扣 21.875%。降低时间权重并补回 OR 召回后，在固定时钟的同批离线题上复跑。[FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+4. **完整证据与引用合法性各自衡量什么？** 完整证据要求所需笔记全部进入生成阶段，Agentic 用自身证据预算是 100.0%，固定前五项时是 96.7%。引用合法性检查引用 ID 是否在证据集中。离线关键事实短语覆盖为 71.1%，逐条主张仍需与原文核对。[Track B](benchmark.md#track-b--knowledge-base-rag)
+5. **为什么允许用户提交链接？谁能改全局配置？** URL 读取只接收 HTTP(S)，检查每一跳的 DNS 结果并连接到验证过的公网地址。设置 `XCLAW_FEISHU_ADMIN_OPEN_IDS` 后，绑定、采集、周报及配置变更按发送者 `open_id` 鉴权，AgentLoop 的信源写工具也受同一授权约束。
+6. **慢模型、飞书重投和跨会话记忆怎么处理？** 消息按 ID 去重。先发思考卡，经 `im.v1.message.patch` 限频更新工具进度。发送最终答案前等待在途更新，补丁失败则发送新回复。短期历史按聊天写入 `chat_messages`，长期偏好通常按发送者 `open_id` 保存到 `user_memories`，`/clear` 只清当前聊天历史。
+7. **为什么 WAL 热备要用 Backup API？中断后又怎么恢复？** 提交后的页可能还在 WAL，Backup API 能得到一致的 SQLite 快照。CLI 校验快照、归档 Vault 并轮转保留七份。故障续跑依靠 Checkpoint 跳过已落盘的簇，若 API 响应早于 SQLite 提交，中断后可能再次调用模型。[备份与恢复](deploy.md#back-up-and-restore-sqlite-and-the-vault)
+8. **怎样验证权限和工具轨迹？线上又看什么？** Track C 跑生产路由和工具代码，用离线 fixture 固定模型、DNS 和 HTTP，覆盖 7 项 SSRF、5 项 URL 与飞书富文本解析、10 项管理员隔离、7 项调度和 5 项工具轨迹。线上以 Compose 健康状态、飞书连接、成功的 Vision Trace 和 Tavily 实查验证部署。看板查看助手活动、向量覆盖和估算费用。有 token 时验证 `/api/jobs` 拒绝未鉴权请求并只返回脱敏的任务元数据。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails) · [ECS 验收](deploy.md#verify-the-deployment)
+
+---
+
+# Stage 7：飞书多模态助手、三轨评测与 ECS 验收
+
+- **助手与研究工具**　用 `/prefix` 配置回复前缀，用 `/memory` 管理跨会话偏好。`/ingest` 或直接发送链接可归档网页、arXiv 和 GitHub。PDF 附件用 `pypdf` 提取文本，大小上限 10 MiB，按 SHA-256 去重。图片交给 OpenAI 兼容 Vision API 上的 Qwen3-VL。带 `time_range` 的 `web_search` 依次尝试 Tavily、Bocha 和免密钥的 arXiv、GitHub、Hacker News。`read_url` 与 `github_repo_updates` 只读。
+- **持续运行**　通过 `/sources add` 和 `/sources remove` 管理 SQLite 自定义 RSS/GitHub 源。把关注主题和提醒落在 `watch_jobs`，在飞书接收调度卡片与采集失败告警。`xclaw weekly` 和 `/weekly` 汇总跨笔记趋势。只读看板展示任务、会话、自定义信源、记忆和手工入库计数，Vault 可在有 Git 的主机用 `xclaw sync-vault` 同步。[部署与运维](deploy.md)
+- **验收证据**　用 `xclaw eval all --mode offline` 复现三轨离线报告，`xclaw eval trajectory --mode offline` 可单独复现 **34/34**。2026 年 12 月 4 日 ECS 的流水线记录覆盖 24 小时以上，Compose 发布后确认看板健康、飞书已连接。现场检查与离线评测分别对应部署和回归证据。[三轨 Benchmark](benchmark.md) · [ECS 验收](deploy.md#verify-the-deployment)
