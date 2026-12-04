@@ -40,6 +40,7 @@
 | [FIX-020](#fix-020-无新条目且无新笔记时-run_digest-仍写入空-digest-并入库) | P2 | `VERIFIED` | Pipeline / Digest | `notes == []` 且无新输入时仍生成空日报文件并建立 FTS5 索引，后续 Heartbeat 定时空转会不断污染 `vault/digests/` 与检索库 | `src/xclaw/pipeline/digest.py`, `src/xclaw/cli.py` |
 | [FIX-021](#fix-021-提交并同步-stage-33-改动并补跑真实数据端到端-digest-验收) | P2 | `VERIFIED` | Engineering / Git | Stage 3.3 新增与修改文件尚未提交，且本地 `data/xclaw.db` 35 条真实数据尚未跑通端到端 `xclaw digest` 落盘 | `git`, `data/xclaw.db` |
 | [FIX-022](#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5) | P1 | `VERIFIED` | Retrieval / Eval | Track B 消融中 `Hybrid (RRF+TimeDecay)` 单跳 Recall@5（80.0%）低于 `Naive Vector`（100.0%），因 `rrf_k=60` 排名梯度仅 7.6% 而 `time_decay_weight=0.25` 振幅达 25%，叠加 BM25 全词 AND 零命中 | `src/xclaw/storage/retrieval.py`, `src/xclaw/storage/db.py`, `src/xclaw/config.py`, `docs/benchmark.md` |
+| [FIX-034](#fix-034-飞书图片解析非流式超时与高分-webp-未缩放导致-181s-卡死) | P1 | `VERIFIED` | Vision / Feishu | SiliconFlow `Qwen/Qwen3-VL-30B-A3B-Instruct` 非流式接口易卡死超时，叠加 OpenAI SDK 默认 `max_retries=2`（3×60s）导致飞书图片解析卡死 `181.3s` 后报错，且高分/WebP 原图未做预处理缩放 | `src/xclaw/llm/vision.py`, `src/xclaw/channels/feishu.py`, `pyproject.toml` |
 
 ---
 
@@ -596,6 +597,25 @@
 * **验证计划**：
   * `xclaw eval trajectory --mode offline` 稳定产出可复现指标表并纳入单元测试。
 * **修复结果**：提交 `783f871` 新增 Track C 数据集（34 例，覆盖 `ssrf_guardrails` 7/7、`url_and_post_parsing` 5/5、`admin_isolation` 10/10、`schedule_engine` 7/7、`agent_trajectories` 5/5）并接入 `xclaw eval trajectory` / `xclaw eval all`，重跑生成三轨 `docs/benchmark.md`（Track C **34/34 = 100.0%**）。本地全量 **339 passed**，阿里云生产容器内实跑 `xclaw eval trajectory --mode offline` 同样 **34/34（100.0%）** 通过。
+
+---
+
+### FIX-034: 飞书图片解析非流式超时与高分 WebP 未缩放导致 181s 卡死
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-04
+* **影响位置**：`src/xclaw/llm/vision.py`、`src/xclaw/channels/feishu.py`、`pyproject.toml`、`uv.lock`
+* **现象与复现**：
+  * 用户在飞书发送 `134,878 B` `image/webp` 截图后，机器人停留在“正在下载并解析图片...”长达 **`181.3s`**，最终返回失败提示；ECS `traces` 记录 `latency_ms=181348.8, status='error'`，`bot` 日志报 `APITimeoutError`。
+  * ECS 容器内复现：对 SiliconFlow `Qwen/Qwen3-VL-30B-A3B-Instruct` 发送 WebP 图片，非流式（`stream=False`）3 次测试有 2 次在 `20–25s` 触发 `APITimeoutError`，而流式（`stream=True`）3 次全部成功且首字延迟（TTFT）仅 `0.34s–0.41s`。
+* **根因分析**：
+  * SiliconFlow 视觉模型在非流式长回复下易触发网关/节点卡顿超时，而 `AsyncOpenAI` 默认 `max_retries=2` 将单次 `60s` 超时放大为 `3×60s = 180s` 无反馈黑洞。
+  * 原实现未对高分 Retina/WebP 截图做预处理缩放与格式归一，也未通过流式 `patch_card` 给用户实时反馈。
+* **拟定修复方案**：
+  1. 引入 `pillow>=11.0.0`（`feishu` extra）并实现 `prepare_image_for_vision()`：修正 EXIF 方向，将长边 `> 1600px`、静态 WebP 或 `> 512 KiB` 大图缩放转码为 `image/jpeg`（`quality=85`），无 Pillow 时优雅降级。
+  2. `analyze_image()` 改用 `stream=True` + `stream_options={"include_usage": True}`、`max_retries=0` 与分层 `httpx.Timeout`（首字前 `<=25s`，收到首字后放宽至配置超时），仅在首字前失败时显式重试 1 次，并在 `traces` 记录 `ttft_ms`、`original_bytes`、`resized`、`streamed`。
+  3. 飞书 `handle_image_message()` 接入节流 `on_partial`（每 `>=1.0s` 且新增 `>=40` 字）就地 `patch_card` 流式刷新占位卡片并在最终卡片前 drain 完毕；收紧 `_IMAGE_PROMPT`（300–500 字精炼输出）与 `max_tokens=1000`，区分超时错误文案。
+* **验证计划**：
+  * 本地 `pytest`（覆盖缩放/转码、流式回调、首字前单次重试、卡片防竞态与超时文案）、Ruff 检查与阿里云 ECS 容器真机实测。
+* **修复结果**：提交 `7e547c0` 已落地并部署至阿里云 ECS（本地全量 **383 passed**，Ruff & `uv lock --check` 全绿）。ECS 生产容器实机基准验证：真实 WebP 自动转码 JPEG，**模型首字 `0.67s`**（端到端 `0.87s`）；`2560×1600` Retina 架构图自动缩放至 `1600×1000` JPEG，**模型首字 `0.84s`、全量 `806` 字仅 `6.91s`**，对比修复前 `181.3s` 超时失败实现量级提升，双容器健康运行。
 
 ---
 
