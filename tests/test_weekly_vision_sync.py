@@ -4,7 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -319,6 +319,26 @@ async def test_analyze_image_rejects_missing_key_oversized_and_invalid(runtime):
     with pytest.raises(ValueError, match="Unsupported or invalid image format"):
         await analyze_image(b"bad", prompt="describe", settings=settings, client=client)
     create.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("kwargs", "edge"), [({}, 1600), ({"max_edge": 2048}, 2048)])
+async def test_analyze_image_respects_max_edge(runtime, kwargs, edge):
+    _, _, settings = runtime
+    settings.vision_api_key = "offline"
+    output = BytesIO()
+    with Image.new("RGB", (2200, 1100), "white") as image:
+        image.save(output, format="PNG")
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="text"))])
+    create = AsyncMock(return_value=response)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    assert await analyze_image(
+        output.getvalue(), prompt="describe", settings=settings, client=client, **kwargs,
+    ) == "text"
+    _, image_content = create.call_args.kwargs["messages"][0]["content"]
+    encoded = image_content["image_url"]["url"].split(",", 1)[1]
+    with Image.open(BytesIO(b64decode(encoded))) as resized:
+        assert resized.size == (edge, edge // 2)
 
 
 @pytest.mark.parametrize(

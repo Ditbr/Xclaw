@@ -6,6 +6,8 @@ import socket
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
+from unittest.mock import AsyncMock
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -950,7 +952,7 @@ def test_extract_pdf_metadata_and_bounds():
 @pytest.mark.parametrize("bad_input", ["empty", "corrupt", "oversize", "blank", "encrypted"])
 async def test_pdf_validation_errors(settings, bad_input):
     if bad_input == "blank":
-        data, error = make_pdf(""), "no extractable text"
+        data, error = make_pdf(""), "未检测到可提取文字或内嵌图片"
     elif bad_input == "encrypted":
         data, error = make_pdf("Secret", encrypted=True), "Encrypted"
     elif bad_input == "oversize":
@@ -963,8 +965,13 @@ async def test_pdf_validation_errors(settings, bad_input):
     db = Database(settings.db_path)
     db.init_schema()
     router = SynthesisRouter()
-    with pytest.raises(IngestError, match=error):
+    with pytest.raises(IngestError, match="no extractable text" if bad_input == "blank" else error):
         ingest.extract_pdf_text(data)
+    if bad_input == "blank":
+        assert ingest.extract_pdf_images(data) == []
+    else:
+        with pytest.raises(IngestError, match=error):
+            ingest.extract_pdf_images(data)
     with pytest.raises(IngestError, match=error):
         await ingest.ingest_pdf_bytes(
             data, "attachment.pdf", db=db, settings=settings, router=router
@@ -994,3 +1001,182 @@ async def test_ingest_pdf_publishes_indexes_and_deduplicates_by_content(settings
     assert item["status"] == "synthesized"
     hits = await HybridRetriever(db, settings).search("cursor", mode="vector", provider=provider)
     assert first.doc.doc_id in {hit.doc_id for hit in hits}
+
+
+def scanned_page(size, *, title=None, mode="RGB"):
+    from PIL import Image, ImageDraw
+
+    output = BytesIO()
+    with Image.new(mode, size, "white") as image:
+        ImageDraw.Draw(image).text((4, 4), "Replay -> Checkpoint", fill="black")
+        image.save(output, format="PDF", title=title)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "P"])
+def test_pdf_image_encoding_flattens_transparency_and_accepts_raw_fallback(mode, monkeypatch):
+    from PIL import Image
+
+    with Image.new(mode, (64, 96)) as source:
+        if mode == "P":
+            source.info["transparency"] = 0
+        output = BytesIO()
+        source.save(output, format="PNG")
+        png = output.getvalue()
+        area = 64 * 96
+        assert ingest._encode_pdf_image(None, png, 64) == (area, png)
+        assert ingest._encode_pdf_image(None, png, 65) is None
+        assert ingest._encode_pdf_image(None, b"not an image", 64) is None
+        rank, encoded = ingest._encode_pdf_image(source, png, 64)
+        assert rank == area
+        with Image.open(BytesIO(encoded)) as image:
+            assert image.format == "JPEG" and image.getpixel((0, 0)) == (255, 255, 255)
+
+        def fail_conversion(mode):
+            raise OSError("conversion failed")
+
+        monkeypatch.setattr(source, "convert", fail_conversion)
+        assert ingest._encode_pdf_image(source, png, 64) == (area, png)
+
+
+async def test_scanned_pdf_ocr_publishes_indexes_and_deduplicates(settings, monkeypatch):
+    from PIL import Image
+
+    settings.vision_api_key = "offline-vision"
+    data = scanned_page((320, 640), title="Mind map metadata", mode="CMYK")
+    digest = sha256(data).hexdigest()
+    with pytest.raises(IngestError, match="no extractable text"):
+        ingest.extract_pdf_text(data)
+    db = Database(settings.db_path)
+    db.init_schema()
+    router = SynthesisRouter()
+    content = "# 游标回放\n\n- 检查点"
+    ocr = AsyncMock(return_value=content)
+    monkeypatch.setattr(ingest, "analyze_image", ocr)
+
+    kwargs = dict(db=db, settings=settings, router=router, embed_provider=ExampleEmbedding())
+    first = await ingest.ingest_pdf_bytes(data, "diagram.pdf", **kwargs)
+    second = await ingest.ingest_pdf_bytes(data, "renamed.pdf", **kwargs)
+
+    (image_bytes,) = ocr.call_args.args
+    with Image.open(BytesIO(image_bytes)) as image:
+        assert (image.size, image.mode, image.format) == ((320, 640), "RGB", "JPEG")
+    ocr.assert_awaited_once_with(
+        image_bytes, prompt=ingest._PDF_OCR_PROMPT, settings=settings, db=db,
+        run_id=f"pdf-ocr-{digest[:12]}-p1", max_tokens=1500, max_edge=2048,
+    )
+    assert first.doc == second.doc == db.get_document_record(first.doc.doc_id)
+    assert not first.already_exists and first.indexed_vectors > 0
+    assert second.already_exists and second.indexed_vectors == 0
+    assert (settings.vault_dir / first.doc.vault_path).is_file()
+    [request] = router.requests
+    assert request["representative"]["title"] == "Mind map metadata"
+    assert request["representative"]["content"] == content
+    [item] = db.list_raw_items()
+    assert item["external_id"] == f"pdf:{digest}"
+
+
+async def test_scanned_pdf_uses_largest_images_first_and_keeps_page_numbers(settings, monkeypatch):
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    page = writer.add_page(PdfReader(BytesIO(scanned_page((80, 80)))).pages[0])
+    page.merge_page(PdfReader(BytesIO(scanned_page((120, 240)))).pages[0])
+    page.merge_page(PdfReader(BytesIO(scanned_page((32, 128)))).pages[0])
+    writer.add_page(PdfReader(BytesIO(scanned_page((240, 240)))).pages[0])
+    output = BytesIO()
+    writer.write(output)
+    data = output.getvalue()
+
+    images = ingest.extract_pdf_images(data)
+    assert [page_no for page_no, _ in images] == [2, 2, 3]
+    sizes = []
+    for _, encoded in images:
+        with Image.open(BytesIO(encoded)) as image:
+            sizes.append(image.size)
+    assert sizes == [(120, 240), (80, 80), (240, 240)]
+    assert ingest.extract_pdf_images(data, max_pages=1) == []
+    assert ingest.extract_pdf_images(data, max_images=1) == images[:1]
+
+    settings.vision_api_key = "offline-vision"
+    db = Database(settings.db_path)
+    db.init_schema()
+    router = SynthesisRouter()
+    ocr = AsyncMock(side_effect=["Main image", "Small image", "Last page that is too long"])
+    expected = "## 第 2 页\nMain image\n\n## 第 2 页\nSmall image\n\n## 第 3 页\nLast page"
+    monkeypatch.setattr(ingest, "analyze_image", ocr)
+    monkeypatch.setattr(ingest, "_MAX_PDF_CHARS", len(expected))
+    await ingest.ingest_pdf_bytes(
+        data, r"C:\uploads\scanned.pdf", db=db, settings=settings, router=router,
+    )
+    [request] = router.requests
+    assert request["representative"]["title"] == "scanned.pdf"
+    assert request["representative"]["content"] == expected
+
+
+async def test_scanned_pdf_without_vision_key_explains_ocr_setup(settings, monkeypatch):
+    settings.vision_api_key = ""
+    db = Database(settings.db_path)
+    db.init_schema()
+    ocr = AsyncMock()
+    monkeypatch.setattr(ingest, "analyze_image", ocr)
+    router = SynthesisRouter()
+    with pytest.raises(IngestError, match="请配置 XCLAW_VISION_API_KEY 以启用视觉 OCR"):
+        await ingest.ingest_pdf_bytes(
+            scanned_page((120, 120)), "scan.pdf", db=db, settings=settings, router=router
+        )
+    ocr.assert_not_awaited()
+    assert not db.list_raw_items() and not router.requests
+
+
+@pytest.mark.parametrize(
+    ("filename", "encoding", "content"),
+    [
+        ("Guide.MD", "utf-8-sig", "# 检查点\n\n- 回放游标"),
+        ("suale (14).txt", "gb18030", "游标回放与检查点"),
+        ("Guide.markdown", "utf-8", "# Title\n\n" + "x" * ingest._MAX_PDF_CHARS),
+    ],
+)
+async def test_text_attachment_publishes_and_deduplicates(settings, filename, encoding, content):
+    db = Database(settings.db_path)
+    db.init_schema()
+    router = SynthesisRouter()
+    data = (" \n" + content + "\n ").encode(encoding)
+    digest = sha256(data).hexdigest()
+    kwargs = dict(db=db, settings=settings, router=router, embed_provider=ExampleEmbedding())
+    first = await ingest.ingest_text_bytes(data, f"uploads/{filename}", **kwargs)
+    second = await ingest.ingest_text_bytes(data, "renamed.md", **kwargs)
+
+    [item] = db.list_raw_items()
+    assert item["external_id"] == f"text:{digest}"
+    assert first.doc.source_url == f"feishu://file/{digest[:16]}/{quote(filename, safe='')}"
+    assert first.doc == second.doc == db.get_document_record(first.doc.doc_id)
+    assert not first.already_exists and first.indexed_vectors > 0
+    assert second.already_exists and second.indexed_vectors == 0
+    assert (settings.vault_dir / first.doc.vault_path).is_file()
+    [request] = router.requests
+    assert request["representative"]["title"] == filename
+    assert request["representative"]["content"] == content[:ingest._MAX_PDF_CHARS]
+
+
+@pytest.mark.parametrize(
+    ("payload", "filename", "error"),
+    [
+        (b"", "empty.txt", "为空"),
+        (b"\xef\xbb\xbf\t\r\n ", "blank.md", "为空"),
+        (b"valid\x00text", "binary.md", "二进制"),
+        (b"PK\x03\x04payload", "binary.txt", "二进制"),
+        (b"\xff", "binary.txt", "编码无法识别"),
+        (b"x" * (2 * 1024 * 1024 + 1), "large.txt", "超过 2 MiB"),
+        (b"text", "file.docx", "须为 TXT 或 Markdown"),
+    ],
+)
+async def test_text_attachment_validation(settings, payload, filename, error):
+    db = Database(settings.db_path)
+    db.init_schema()
+    router = SynthesisRouter()
+    with pytest.raises(IngestError, match=error):
+        await ingest.ingest_text_bytes(payload, filename, db=db, settings=settings, router=router)
+    assert not db.list_raw_items() and not router.requests

@@ -1148,7 +1148,7 @@ def test_websocket_dispatch_and_signal_shutdown(
                             "content": json.dumps({
                                 "image_key": "image_key",
                                 "file_key": "file_key",
-                                "file_name": "notes.txt",
+                                "file_name": "notes.docx",
                             }),
                         }},
                     )
@@ -1181,10 +1181,10 @@ def test_websocket_dispatch_and_signal_shutdown(
     assert "已将当前会话绑定" in replies["ou_admin"]
     assert replies["ou_guest"] == "该操作仅限管理员执行。"
     assert replies["om_image"] == "图片理解尚未启用，请配置 XCLAW_VISION_API_KEY 后使用。"
-    unsupported = "当前已支持文本、链接、PDF 文档和图片分析；语音/视频暂未开启。"
+    unsupported = "当前已支持文本、链接、PDF/TXT/Markdown 文档和图片分析；语音/视频暂未开启。"
     for kind in ("audio", "media"):
         assert replies[f"om_{kind}"] == unsupported
-    assert replies["om_file"] == "目前仅支持 PDF 文档附件研读入库。"
+    assert replies["om_file"] == "目前支持 PDF、TXT 和 Markdown（.md）文档附件研读入库。"
     assert len(messenger.texts) == len(replies) == 7
     assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == "ou_admin"
     assert {target for target, _ in messenger.cards} == (
@@ -1707,9 +1707,23 @@ async def test_agent_creates_natural_language_jobs_with_local_time(workspace):
         assert result["ok"] and result["result"]["next_run_local"].endswith("09:00")
 
 
-@pytest.mark.parametrize("outcome", ["new", "duplicate", "download_error"])
+@pytest.mark.parametrize(
+    ("filename", "outcome"),
+    [
+        ("Guide.PDF", "new"),
+        ("Guide.PDF", "duplicate"),
+        ("Guide.PDF", "download_error"),
+        ("Guide.PDF", "ingest_error"),
+        ("Guide.TXT", "new"),
+        ("Guide.Md", "new"),
+        ("Guide.MARKDOWN", "new"),
+        ("Guide.txt", "ingest_error"),
+        ("Guide.md", "no_chat"),
+        ("Guide.md", "delivery_error"),
+    ],
+)
 async def test_feishu_file_message_acks_before_background_ingest(
-    workspace, monkeypatch, outcome,
+    workspace, monkeypatch, caplog, filename, outcome,
 ):
     db, settings, [note, _] = workspace
     messenger = Messenger()
@@ -1717,50 +1731,102 @@ async def test_feishu_file_message_acks_before_background_ingest(
     service = FeishuBotService(db, settings, messenger, router=router)
     download_calls = []
     archive_calls = []
-    acknowledgement = "正在下载并研读 PDF 文档，完成后自动推送知识卡片..."
+    is_pdf = filename.endswith(".PDF")
+    label = "PDF" if is_pdf else "文本文档"
+    acknowledgement = (
+        "正在下载并研读 PDF 文档（若为扫描件或导图将自动启用视觉 OCR），"
+        "完成后自动推送知识卡片..."
+        if is_pdf else "正在下载并研读文本文档，完成后自动推送知识卡片..."
+    )
 
-    def download(message_id, file_key):
+    def download(message_id, file_key, *, max_bytes):
         assert (message_id, acknowledgement) in messenger.texts
+        assert max_bytes == (10 if is_pdf else 2) * 1024 * 1024
         download_calls.append((message_id, file_key))
         if outcome == "download_error":
             raise IngestError("附件过大")
-        return b"mock PDF"
+        return b"mock document"
 
     async def archive(data, filename, **kwargs):
         assert kwargs["db"] is db and kwargs["router"] is router
         archive_calls.append((data, filename))
+        if outcome == "ingest_error":
+            raise IngestError("无法解析文档")
         return IngestResult(note, outcome == "duplicate", 0)
 
+    def send_card(chat_id, card):
+        assert db.list_recent_chat_messages(chat_id) == []
+        if outcome == "delivery_error":
+            raise RuntimeError("card delivery failed")
+        messenger.cards.append((chat_id, card))
+
     monkeypatch.setattr(messenger, "download_message_resource", download, raising=False)
-    monkeypatch.setattr(feishu, "ingest_pdf_bytes", archive)
-    kwargs = dict(chat_id="chat", message_id="pdf", file_key="key", file_name="Guide.PDF")
+    monkeypatch.setattr(feishu, "ingest_pdf_bytes" if is_pdf else "ingest_text_bytes", archive)
+    monkeypatch.setattr(messenger, "send_card", send_card)
+    chat_id = "" if outcome == "no_chat" else "chat"
+    kwargs = dict(chat_id=chat_id, message_id="attachment", file_key="key", file_name=filename)
     assert await service.handle_file_message(**kwargs)
-    assert messenger.texts == [("pdf", acknowledgement)]
+    assert messenger.texts == [("attachment", acknowledgement)]
     assert not await service.handle_file_message(**kwargs)
-    assert await service.handle_file_message(
-        **(kwargs | {"message_id": "other", "file_name": "Guide.docx"})
-    )
-    await asyncio.gather(*service._background_tasks)
-    assert download_calls == [("pdf", "key")]
-    assert messenger.texts[1:].count(("other", "目前仅支持 PDF 文档附件研读入库。")) == 1
-    if outcome == "download_error":
-        assert ("pdf", "PDF 归档失败：附件过大") in messenger.texts
-        assert not archive_calls and not messenger.cards
+    tasks = tuple(service._background_tasks)
+    if outcome == "delivery_error":
+        with pytest.raises(RuntimeError, match="card delivery failed"):
+            await asyncio.gather(*tasks)
     else:
-        assert archive_calls == [(b"mock PDF", "Guide.PDF")]
+        await asyncio.gather(*tasks)
+    assert download_calls == [("attachment", "key")]
+    assert archive_calls == ([] if outcome == "download_error" else [(b"mock document", filename)])
+    if outcome in {"download_error", "ingest_error"}:
+        error = "附件过大" if outcome == "download_error" else "无法解析文档"
+        assert ("attachment", f"{label} 归档失败：{error}") in messenger.texts
+        assert ("xclaw.channels.feishu", 30, f"Feishu {label} ingest failed: {error}") in (
+            caplog.record_tuples
+        )
+        assert not messenger.cards
+    elif outcome == "no_chat":
+        [(target, card)] = messenger.replies
+        assert target == "attachment" and note.title in card["header"]["title"]["content"]
+    elif outcome != "delivery_error":
         [(chat_id, card)] = messenger.cards
         assert chat_id == "chat" and note.title in card["header"]["title"]["content"]
         assert ("已归档" in card["elements"][0]["content"]) == (outcome == "duplicate")
 
+    expected_turn = []
+    if outcome in {"new", "duplicate"}:
+        expected_turn = [
+            {"role": "user", "content": f"[文档] {filename}"},
+            {
+                "role": "assistant",
+                "content": f"已研读归档《{note.title}》（`{note.doc_id}`）。\n\n{note.summary}",
+            },
+        ]
+    assert db.list_recent_chat_messages(chat_id) == expected_turn
 
-def test_lark_download_message_resource_limits_sdk_response(monkeypatch):
+
+@pytest.mark.parametrize("filename", ["Guide.zip", "Guide.docx"])
+async def test_feishu_file_message_rejects_unsupported_extensions(workspace, filename):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    assert await service.handle_file_message(
+        chat_id="chat", message_id="attachment", file_key="key", file_name=filename,
+    )
+    assert messenger.texts == [
+        ("attachment", "目前支持 PDF、TXT 和 Markdown（.md）文档附件研读入库。")
+    ]
+    assert not service._background_tasks
+
+
+def test_lark_download_message_resource_limits_and_logs_sdk_response(monkeypatch, caplog):
     pytest.importorskip("lark_oapi")
     successful = True
 
     def get(request):
         assert (request.message_id, request.file_key) == ("om_123", "file_key")
         assert request.type == "file"
-        return SimpleNamespace(success=lambda: successful, file=BytesIO(b"12345"))
+        return SimpleNamespace(
+            success=lambda: successful, file=BytesIO(b"12345"), code=230001, msg="invalid request",
+        )
 
     messenger = feishu.LarkAPIMessenger("mock", "mock")
     monkeypatch.setattr(messenger._client.im.v1.message_resource, "get", get)
@@ -1770,6 +1836,7 @@ def test_lark_download_message_resource_limits_sdk_response(monkeypatch):
     successful = False
     with pytest.raises(IngestError, match="无法从飞书下载"):
         messenger.download_message_resource("om_123", "file_key")
+    assert "Feishu download_message_resource failed: code=230001 msg=invalid request" in caplog.text
 
 
 async def test_feishu_custom_source_commands(workspace, monkeypatch):

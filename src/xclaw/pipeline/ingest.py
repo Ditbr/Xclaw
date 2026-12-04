@@ -1,10 +1,11 @@
-"""Archive public URLs and PDF documents as L2 knowledge notes."""
+"""Archive public URLs and document attachments as L2 knowledge notes."""
 
 from __future__ import annotations
 
 import asyncio
 import io
 import ipaddress
+import logging
 import re
 import socket
 import xml.etree.ElementTree as ET
@@ -23,6 +24,7 @@ import httpx
 from xclaw.collectors.arxiv import ARXIV_API_URL, ArxivCollector
 from xclaw.collectors.base import USER_AGENT, clean_text, parse_datetime
 from xclaw.config import Settings, has_api_key
+from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image, detect_image_mime
 from xclaw.models import (
     MANUAL_SOURCE_ID,
     DocumentRecord,
@@ -39,13 +41,27 @@ from xclaw.storage.retrieval import index_document_chunks
 from xclaw.storage.vault import MarkdownVault
 
 if TYPE_CHECKING:
+    from PIL import Image
+    from pypdf import PdfReader
+
     from xclaw.llm.embeddings import EmbeddingProvider
     from xclaw.llm.router import ModelRouter
 
 Resolver = Callable[..., list]
+logger = logging.getLogger(__name__)
 _MAX_BODY = 2 * 1024 * 1024
 _MAX_TEXT = 12_000
 _MAX_PDF_BYTES = 10 * 1024 * 1024
+_MAX_PDF_CHARS = _MAX_TEXT
+_MAX_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024
+_TEXT_ATTACHMENT_SUFFIXES = (".txt", ".md", ".markdown")
+_BINARY_TEXT_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
+_PDF_OCR_MAX_EDGE = 2048
+_PDF_OCR_PROMPT = (
+    "请将这张 PDF 页面图片中的所有可辨认文字转录为结构化 Markdown。"
+    "保留标题、段落、列表和层级，按行列转录表格，并用嵌套列表保留思维导图的节点和分支关系。"
+    "只输出图片中能看清的内容，不要猜测、补写或编造看不清的文字。"
+)
 _MAX_REDIRECTS = 3
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _GITHUB_API = "https://api.github.com"
@@ -78,6 +94,12 @@ _INGEST_LOCKS: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDic
 
 class IngestError(ValueError):
     """An ingest validation or fetch error safe to report to the user."""
+
+
+class _NoPdfText(IngestError):
+    def __init__(self, title: str) -> None:
+        super().__init__("PDF contains no extractable text")
+        self.title = title
 
 
 @dataclass(frozen=True)
@@ -515,17 +537,22 @@ def _validate_pdf_size(data: bytes) -> None:
         raise IngestError("PDF exceeds the 10 MiB size limit")
 
 
-def extract_pdf_text(
-    data: bytes, *, max_chars: int = _MAX_TEXT, max_pages: int = 40
-) -> tuple[str, str]:
-    """Return the PDF metadata title and bounded text from its first pages."""
+def _open_pdf(data: bytes) -> PdfReader:
     _validate_pdf_size(data)
     from pypdf import PdfReader
 
+    reader = PdfReader(io.BytesIO(data))
+    if reader.is_encrypted:
+        raise IngestError("Encrypted PDFs cannot be read")
+    return reader
+
+
+def extract_pdf_text(
+    data: bytes, *, max_chars: int = _MAX_PDF_CHARS, max_pages: int = 40
+) -> tuple[str, str]:
+    """Return the PDF metadata title and bounded text from its first pages."""
     try:
-        reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
-            raise IngestError("Encrypted PDFs cannot be read")
+        reader = _open_pdf(data)
         metadata = reader.metadata
         title = _clean(_string(metadata.title)) if metadata else ""
         parts = []
@@ -544,8 +571,85 @@ def extract_pdf_text(
         raise IngestError("Could not read the PDF") from error
     content = "\n\n".join(parts).strip()
     if not content:
-        raise IngestError("PDF contains no extractable text")
+        raise _NoPdfText(title)
     return title, content
+
+
+def _encode_pdf_image(
+    image: Image.Image | None, raw: bytes, min_edge: int
+) -> tuple[int, bytes] | None:
+    from PIL import Image
+
+    if image is not None:
+        width, height = image.size
+        if min(width, height) < min_edge:
+            return None
+        try:
+            if image.has_transparency_data:
+                rgba = image.convert("RGBA")
+                rgb = Image.new("RGB", rgba.size, "white")
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                rgb = image.convert("RGB")
+            output = io.BytesIO()
+            rgb.save(output, format="JPEG", quality=90, optimize=True)
+            if output.tell() > _MAX_IMAGE_BYTES:
+                rgb.thumbnail((_PDF_OCR_MAX_EDGE, _PDF_OCR_MAX_EDGE), Image.Resampling.LANCZOS)
+                output = io.BytesIO()
+                rgb.save(output, format="JPEG", quality=90, optimize=True)
+            return width * height, output.getvalue()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            logger.debug("Could not convert embedded PDF image to JPEG", exc_info=True)
+
+    try:
+        detect_image_mime(raw)
+        with Image.open(io.BytesIO(raw)) as fallback:
+            width, height = fallback.size
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
+    if min(width, height) < min_edge:
+        return None
+    return width * height, raw
+
+
+def extract_pdf_images(
+    data: bytes, *, max_pages: int = 5, max_images: int = 5, min_edge: int = 64
+) -> list[tuple[int, bytes]]:
+    """Return embedded images in page order, largest first within each page."""
+    try:
+        reader = _open_pdf(data)
+        extracted = []
+        for index in range(min(max_pages, len(reader.pages))):
+            remaining = max_images - len(extracted)
+            if remaining <= 0:
+                break
+            images = reader.pages[index].images
+            image_keys = images.keys()
+            candidates = []
+            for key in image_keys:
+                try:
+                    image = images[key]
+                except Exception:
+                    logger.debug(
+                        "Could not decode embedded PDF image on page %s", index + 1, exc_info=True
+                    )
+                    continue
+                candidate = _encode_pdf_image(getattr(image, "image", None), image.data, min_edge)
+                if candidate is not None:
+                    candidates.append(candidate)
+            candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+            extracted.extend((index + 1, encoded) for _, encoded in candidates[:remaining])
+    except IngestError:
+        raise
+    except Exception as error:
+        raise IngestError("Could not read the PDF") from error
+    return extracted
+
+
+def _attachment_basename(filename: str, default: str) -> str:
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    basename = "".join(char for char in basename if char.isprintable())[:160]
+    return basename if basename and basename not in {".", ".."} else default
 
 
 async def ingest_pdf_bytes(
@@ -562,12 +666,31 @@ async def ingest_pdf_bytes(
     _validate_pdf_size(data)
     digest = sha256(data).hexdigest()
     external_id = f"pdf:{digest}"
-    basename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    basename = "".join(char for char in basename if char.isprintable())[:160] or "document.pdf"
-    safe_name = quote(basename, safe="") if basename not in {".", ".."} else "document.pdf"
+    basename = _attachment_basename(filename, "document.pdf")
+    safe_name = quote(basename, safe="")
 
     async def make_item(url: str) -> RawItem:
-        title, content = await asyncio.to_thread(extract_pdf_text, data)
+        try:
+            title, content = await asyncio.to_thread(extract_pdf_text, data)
+        except _NoPdfText as error:
+            title = error.title
+            images = await asyncio.to_thread(extract_pdf_images, data)
+            if not images:
+                raise IngestError("PDF 未检测到可提取文字或内嵌图片，暂无法解析。") from None
+            if not has_api_key(settings.vision_api_key):
+                raise IngestError(
+                    "该 PDF 为扫描件或图片型文档（无可提取文字），"
+                    "请配置 XCLAW_VISION_API_KEY 以启用视觉 OCR 解析。"
+                ) from None
+            parts = []
+            for page_no, image in images:
+                text = await analyze_image(
+                    image, prompt=_PDF_OCR_PROMPT, settings=settings, db=db,
+                    run_id=f"pdf-ocr-{digest[:12]}-p{page_no}", max_tokens=1500,
+                    max_edge=_PDF_OCR_MAX_EDGE,
+                )
+                parts.append(text if len(images) == 1 else f"## 第 {page_no} 页\n{text}")
+            content = "\n\n".join(parts)[:_MAX_PDF_CHARS]
         return RawItem(
             source_id=MANUAL_SOURCE_ID,
             source_type=SourceType.RSS,
@@ -580,7 +703,58 @@ async def ingest_pdf_bytes(
 
     return await _publish_ingest(
         f"feishu://file/{digest[:16]}/{safe_name}", make_item, db=db, settings=settings,
-        router=router, vault=vault, embed_provider=embed_provider, pdf_external_id=external_id,
+        router=router, vault=vault, embed_provider=embed_provider, content_external_id=external_id,
+    )
+
+
+async def ingest_text_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    db: Database,
+    settings: Settings,
+    router: ModelRouter,
+    vault: MarkdownVault | None = None,
+    embed_provider: EmbeddingProvider | None = None,
+) -> IngestResult:
+    """Archive a Feishu plain text or Markdown attachment once per file content."""
+    if not filename.strip().lower().endswith(_TEXT_ATTACHMENT_SUFFIXES):
+        raise IngestError("文本附件须为 TXT 或 Markdown 格式。")
+    if len(data) > _MAX_TEXT_ATTACHMENT_BYTES:
+        raise IngestError("文本附件超过 2 MiB 大小限制。")
+
+    digest = sha256(data).hexdigest()
+    external_id = f"text:{digest}"
+    basename = _attachment_basename(filename, "document.txt")
+    safe_name = quote(basename, safe="")
+
+    async def make_item(url: str) -> RawItem:
+        for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                content = data.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            raise IngestError("文本附件编码无法识别，请使用 UTF-8 或 GB18030。")
+        if _BINARY_TEXT_CONTROLS.search(content):
+            raise IngestError("文本附件包含二进制数据。")
+        content = content.strip()[:_MAX_PDF_CHARS]
+        if not content:
+            raise IngestError("文本附件为空。")
+        return RawItem(
+            source_id=MANUAL_SOURCE_ID,
+            source_type=SourceType.RSS,
+            external_id=external_id,
+            url=url,
+            title=basename,
+            summary=_clean(content)[:500],
+            content=content,
+        )
+
+    return await _publish_ingest(
+        f"feishu://file/{digest[:16]}/{safe_name}", make_item, db=db, settings=settings,
+        router=router, vault=vault, embed_provider=embed_provider, content_external_id=external_id,
     )
 
 
@@ -593,13 +767,13 @@ async def _publish_ingest(
     router: ModelRouter,
     vault: MarkdownVault | None,
     embed_provider: EmbeddingProvider | None,
-    pdf_external_id: str | None = None,
+    content_external_id: str | None = None,
 ) -> IngestResult:
     vault = vault if vault is not None else MarkdownVault(settings.vault_dir)
-    lock_key = (str(db.db_path.resolve()), pdf_external_id or url)
+    lock_key = (str(db.db_path.resolve()), content_external_id or url)
     async with _INGEST_LOCKS.setdefault(lock_key, asyncio.Lock()):
-        if pdf_external_id:
-            url = db.find_raw_item_url(MANUAL_SOURCE_ID, pdf_external_id) or url
+        if content_external_id:
+            url = db.find_raw_item_url(MANUAL_SOURCE_ID, content_external_id) or url
         run_id = f"ingest-{uuid4().hex[:12]}"
         doc = db.find_note_by_url(url)
         already_exists = doc is not None
@@ -611,10 +785,10 @@ async def _publish_ingest(
                     enabled=False,
                 )
             )
-            if pdf_external_id:
+            if content_external_id:
                 raw_id, inserted = db.insert_raw_item(item, dedup_external_id=True)
                 if not inserted:
-                    existing_url = db.find_raw_item_url(MANUAL_SOURCE_ID, pdf_external_id)
+                    existing_url = db.find_raw_item_url(MANUAL_SOURCE_ID, content_external_id)
                     if existing_url:
                         doc = db.find_note_by_url(existing_url)
                         already_exists = doc is not None

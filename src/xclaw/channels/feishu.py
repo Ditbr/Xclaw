@@ -8,7 +8,7 @@ import logging
 import re
 import signal
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,7 +32,16 @@ from xclaw.config import (
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image
 from xclaw.models import DocumentRecord
-from xclaw.pipeline.ingest import IngestError, IngestResult, ingest_pdf_bytes, ingest_url
+from xclaw.pipeline.ingest import (
+    _MAX_PDF_BYTES,
+    _MAX_TEXT_ATTACHMENT_BYTES,
+    _TEXT_ATTACHMENT_SUFFIXES,
+    IngestError,
+    IngestResult,
+    ingest_pdf_bytes,
+    ingest_text_bytes,
+    ingest_url,
+)
 from xclaw.pipeline.watchlist import (
     DEFAULT_TIMEZONE,
     WatchScheduler,
@@ -492,7 +501,7 @@ def build_help_card() -> dict[str, Any]:
         "`/sources add github <id> <owner/repo> [名称]` · `/sources remove <id>`（管理员）\n"
         "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
         "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
-        "- 直接发送 PDF 文件：研读并归档到知识库\n"
+        "- 直接发送 PDF、TXT 或 Markdown 文件：研读并归档到知识库\n"
         "- 直接发送图片或图文消息：分析图片，可在同一会话继续追问\n"
         "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖\n\n"
         "直接说「明天早上 9 点提醒我投递简历」或「每天 9 点帮我关注 LangGraph 最新动态」。\n"
@@ -663,7 +672,13 @@ class LarkAPIMessenger:
         )
         try:
             response = self._client.im.v1.message_resource.get(request)
-            if not response.success() or response.file is None:
+            if not response.success():
+                logger.warning(
+                    "Feishu download_message_resource failed: code=%s msg=%s",
+                    response.code, response.msg,
+                )
+                raise IngestError("无法从飞书下载附件。")
+            if response.file is None:
                 raise IngestError("无法从飞书下载附件。")
             with response.file as resource:
                 data = resource.read(max_bytes + 1)
@@ -868,18 +883,28 @@ class FeishuBotService:
     ) -> bool:
         if not message_id or self._mark_seen(message_id):
             return False
-        if not file_name.strip().lower().endswith(".pdf"):
-            await self._send_text(message_id, "目前仅支持 PDF 文档附件研读入库。")
-        else:
-            await self._send_text(message_id, "正在下载并研读 PDF 文档，完成后自动推送知识卡片...")
+        name = file_name.strip().lower()
+        if name.endswith(".pdf"):
+            await self._send_text(
+                message_id,
+                "正在下载并研读 PDF 文档（若为扫描件或导图将自动启用视觉 OCR），"
+                "完成后自动推送知识卡片...",
+            )
             self._schedule(self._ingest_pdf(chat_id.strip(), message_id, file_key, file_name))
+        elif name.endswith(_TEXT_ATTACHMENT_SUFFIXES):
+            await self._send_text(message_id, "正在下载并研读文本文档，完成后自动推送知识卡片...")
+            self._schedule(self._ingest_text(chat_id.strip(), message_id, file_key, file_name))
+        else:
+            await self._send_text(
+                message_id, "目前支持 PDF、TXT 和 Markdown（.md）文档附件研读入库。"
+            )
         return True
 
     async def handle_unsupported_media(self, *, message_id: str) -> bool:
         if not message_id or self._mark_seen(message_id):
             return False
         await self._send_text(
-            message_id, "当前已支持文本、链接、PDF 文档和图片分析；语音/视频暂未开启。"
+            message_id, "当前已支持文本、链接、PDF/TXT/Markdown 文档和图片分析；语音/视频暂未开启。"
         )
         return True
 
@@ -1315,23 +1340,50 @@ class FeishuBotService:
     async def _ingest_pdf(
         self, chat_id: str, message_id: str, file_key: str, file_name: str
     ) -> None:
+        await self._ingest_attachment(
+            chat_id, message_id, file_key, file_name,
+            ingest=ingest_pdf_bytes, label="PDF", max_bytes=_MAX_PDF_BYTES,
+        )
+
+    async def _ingest_text(
+        self, chat_id: str, message_id: str, file_key: str, file_name: str
+    ) -> None:
+        await self._ingest_attachment(
+            chat_id, message_id, file_key, file_name,
+            ingest=ingest_text_bytes, label="文本文档", max_bytes=_MAX_TEXT_ATTACHMENT_BYTES,
+        )
+
+    async def _ingest_attachment(
+        self, chat_id: str, message_id: str, file_key: str, file_name: str, *,
+        ingest: Callable[..., Awaitable[IngestResult]], label: str, max_bytes: int,
+    ) -> None:
         try:
             data = await asyncio.to_thread(
-                self._messenger.download_message_resource, message_id, file_key
+                self._messenger.download_message_resource,
+                message_id, file_key, max_bytes=max_bytes,
             )
             async with self._model_router() as router:
-                result = await ingest_pdf_bytes(
+                result = await ingest(
                     data, file_name, db=self._db, settings=self._settings, router=router,
                     vault=self._vault, embed_provider=self._embed_provider,
                 )
         except IngestError as error:
-            await self._send_text(message_id, f"PDF 归档失败：{error}")
+            logger.warning("Feishu %s ingest failed: %s", label, error)
+            await self._send_text(message_id, f"{label} 归档失败：{error}")
             return
         except Exception:
-            logger.exception("Feishu PDF ingest failed")
-            await self._send_text(message_id, "PDF 归档暂未完成，请稍后重试。")
+            logger.exception("Feishu %s ingest failed", label)
+            await self._send_text(message_id, f"{label} 归档暂未完成，请稍后重试。")
             return
-        await self._deliver_ingest(chat_id, message_id, result, "该 PDF 已归档。")
+        await self._deliver_ingest(chat_id, message_id, result, f"该 {label} 已归档。")
+        if chat_id:
+            await asyncio.to_thread(
+                self._db.append_chat_turn,
+                chat_id,
+                f"[文档] {file_name}",
+                f"已研读归档《{result.doc.title}》（`{result.doc.doc_id}`）。\n\n"
+                f"{result.doc.summary}",
+            )
 
     async def _deliver_ingest(
         self, chat_id: str, message_id: str, result: IngestResult, duplicate_notice: str

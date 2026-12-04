@@ -91,12 +91,13 @@ async def analyze_image(
     client: AsyncOpenAI | None = None,
     on_partial: Callable[[str], None] | None = None,
     max_tokens: int = 1000,
+    max_edge: int = 1600,
 ) -> str:
     key = settings.vision_api_key.strip()
     if not has_api_key(key):
         raise ValueError("未配置 XCLAW_VISION_API_KEY")
     original_bytes = len(data)
-    data, mime, resized = await asyncio.to_thread(prepare_image_for_vision, data)
+    data, mime, resized = await asyncio.to_thread(prepare_image_for_vision, data, max_edge=max_edge)
     data_uri = f"data:{mime};base64,{b64encode(data).decode('ascii')}"
 
     from openai import APIConnectionError, AsyncOpenAI
