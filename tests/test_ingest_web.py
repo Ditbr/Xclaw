@@ -1135,6 +1135,7 @@ async def test_scanned_pdf_without_vision_key_explains_ocr_setup(settings, monke
     ("filename", "encoding", "content"),
     [
         ("Guide.MD", "utf-8-sig", "# 检查点\n\n- 回放游标"),
+        ("Guide.CSV", "utf-8-sig", "名称,数量\n检查点,2"),
         ("suale (14).txt", "gb18030", "游标回放与检查点"),
         ("Guide.markdown", "utf-8", "# Title\n\n" + "x" * ingest._MAX_PDF_CHARS),
     ],
@@ -1146,7 +1147,7 @@ async def test_text_attachment_publishes_and_deduplicates(settings, filename, en
     data = (" \n" + content + "\n ").encode(encoding)
     digest = sha256(data).hexdigest()
     kwargs = dict(db=db, settings=settings, router=router, embed_provider=ExampleEmbedding())
-    first = await ingest.ingest_text_bytes(data, f"uploads/{filename}", **kwargs)
+    first = await ingest.ingest_file_bytes(data, f"uploads/{filename}", **kwargs)
     second = await ingest.ingest_text_bytes(data, "renamed.md", **kwargs)
 
     [item] = db.list_raw_items()
@@ -1170,7 +1171,7 @@ async def test_text_attachment_publishes_and_deduplicates(settings, filename, en
         (b"PK\x03\x04payload", "binary.txt", "二进制"),
         (b"\xff", "binary.txt", "编码无法识别"),
         (b"x" * (2 * 1024 * 1024 + 1), "large.txt", "超过 2 MiB"),
-        (b"text", "file.docx", "须为 TXT 或 Markdown"),
+        (b"text", "file.docx", "须为 TXT、Markdown 或 CSV"),
     ],
 )
 async def test_text_attachment_validation(settings, payload, filename, error):

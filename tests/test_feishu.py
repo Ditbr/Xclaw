@@ -1148,7 +1148,7 @@ def test_websocket_dispatch_and_signal_shutdown(
                             "content": json.dumps({
                                 "image_key": "image_key",
                                 "file_key": "file_key",
-                                "file_name": "notes.docx",
+                                "file_name": "notes.zip",
                             }),
                         }},
                     )
@@ -1181,10 +1181,15 @@ def test_websocket_dispatch_and_signal_shutdown(
     assert "已将当前会话绑定" in replies["ou_admin"]
     assert replies["ou_guest"] == "该操作仅限管理员执行。"
     assert replies["om_image"] == "图片理解尚未启用，请配置 XCLAW_VISION_API_KEY 后使用。"
-    unsupported = "当前已支持文本、链接、PDF/TXT/Markdown 文档和图片分析；语音/视频暂未开启。"
+    unsupported = (
+        "当前已支持文本、链接、PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown 和 CSV 文档"
+        "及图片分析；语音/视频暂未开启。"
+    )
     for kind in ("audio", "media"):
         assert replies[f"om_{kind}"] == unsupported
-    assert replies["om_file"] == "目前支持 PDF、TXT 和 Markdown（.md）文档附件研读入库。"
+    assert replies["om_file"] == (
+        "目前支持 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown（.md）和 CSV 文档附件研读入库。"
+    )
     assert len(messenger.texts) == len(replies) == 7
     assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == "ou_admin"
     assert {target for target, _ in messenger.cards} == (
@@ -1714,6 +1719,11 @@ async def test_agent_creates_natural_language_jobs_with_local_time(workspace):
         ("Guide.PDF", "duplicate"),
         ("Guide.PDF", "download_error"),
         ("Guide.PDF", "ingest_error"),
+        ("Guide.docx", "new"),
+        ("Guide.PPTX", "duplicate"),
+        ("Guide.xlsx", "new"),
+        ("Guide.DOCX", "ingest_error"),
+        ("Guide.csv", "new"),
         ("Guide.TXT", "new"),
         ("Guide.Md", "new"),
         ("Guide.MARKDOWN", "new"),
@@ -1731,17 +1741,28 @@ async def test_feishu_file_message_acks_before_background_ingest(
     service = FeishuBotService(db, settings, messenger, router=router)
     download_calls = []
     archive_calls = []
-    is_pdf = filename.endswith(".PDF")
-    label = "PDF" if is_pdf else "文本文档"
-    acknowledgement = (
-        "正在下载并研读 PDF 文档（若为扫描件或导图将自动启用视觉 OCR），"
-        "完成后自动推送知识卡片..."
-        if is_pdf else "正在下载并研读文本文档，完成后自动推送知识卡片..."
-    )
+    if filename.lower().endswith(".pdf"):
+        label = "PDF"
+        archive_function = "ingest_pdf_bytes"
+        size_mib = 10
+        acknowledgement = (
+            "正在下载并研读 PDF 文档（若为扫描件或导图将自动启用视觉 OCR），"
+            "完成后自动推送知识卡片..."
+        )
+    elif filename.lower().endswith((".docx", ".pptx", ".xlsx")):
+        label = "Office 文档"
+        archive_function = "ingest_office_bytes"
+        size_mib = 10
+        acknowledgement = "正在下载并研读 Office 文档（Word/PPT/Excel），完成后自动推送知识卡片..."
+    else:
+        label = "文本文档"
+        archive_function = "ingest_text_bytes"
+        size_mib = 2
+        acknowledgement = "正在下载并研读文本文档，完成后自动推送知识卡片..."
 
     def download(message_id, file_key, *, max_bytes):
         assert (message_id, acknowledgement) in messenger.texts
-        assert max_bytes == (10 if is_pdf else 2) * 1024 * 1024
+        assert max_bytes == size_mib * 1024 * 1024
         download_calls.append((message_id, file_key))
         if outcome == "download_error":
             raise IngestError("附件过大")
@@ -1761,7 +1782,7 @@ async def test_feishu_file_message_acks_before_background_ingest(
         messenger.cards.append((chat_id, card))
 
     monkeypatch.setattr(messenger, "download_message_resource", download, raising=False)
-    monkeypatch.setattr(feishu, "ingest_pdf_bytes" if is_pdf else "ingest_text_bytes", archive)
+    monkeypatch.setattr(feishu, archive_function, archive)
     monkeypatch.setattr(messenger, "send_card", send_card)
     chat_id = "" if outcome == "no_chat" else "chat"
     kwargs = dict(chat_id=chat_id, message_id="attachment", file_key="key", file_name=filename)
@@ -1803,17 +1824,32 @@ async def test_feishu_file_message_acks_before_background_ingest(
     assert db.list_recent_chat_messages(chat_id) == expected_turn
 
 
-@pytest.mark.parametrize("filename", ["Guide.zip", "Guide.docx"])
-async def test_feishu_file_message_rejects_unsupported_extensions(workspace, filename):
+@pytest.mark.parametrize(
+    ("filename", "reply"),
+    [
+        (
+            "Guide.zip",
+            "目前支持 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown（.md）和 CSV"
+            " 文档附件研读入库。",
+        ),
+        *[
+            (
+                f"Guide.{suffix}",
+                "暂不支持旧版二进制 Office 格式（.doc/.ppt/.xls），"
+                "请另存为 .docx/.pptx/.xlsx 或导出为 PDF 后再发送。",
+            )
+            for suffix in ("doc", "PPT", "xls")
+        ],
+    ],
+)
+async def test_feishu_file_message_rejects_unsupported_extensions(workspace, filename, reply):
     db, settings, _ = workspace
     messenger = Messenger()
     service = FeishuBotService(db, settings, messenger)
     assert await service.handle_file_message(
         chat_id="chat", message_id="attachment", file_key="key", file_name=filename,
     )
-    assert messenger.texts == [
-        ("attachment", "目前支持 PDF、TXT 和 Markdown（.md）文档附件研读入库。")
-    ]
+    assert messenger.texts == [("attachment", reply)]
     assert not service._background_tasks
 
 

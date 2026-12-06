@@ -38,9 +38,16 @@ from xclaw.pipeline.ingest import (
     _TEXT_ATTACHMENT_SUFFIXES,
     IngestError,
     IngestResult,
+    ingest_office_bytes,
     ingest_pdf_bytes,
     ingest_text_bytes,
     ingest_url,
+)
+from xclaw.pipeline.office import (
+    LEGACY_OFFICE_MESSAGE,
+    LEGACY_OFFICE_SUFFIXES,
+    MAX_OFFICE_BYTES,
+    OFFICE_ATTACHMENT_SUFFIXES,
 )
 from xclaw.pipeline.watchlist import (
     DEFAULT_TIMEZONE,
@@ -501,7 +508,8 @@ def build_help_card() -> dict[str, Any]:
         "`/sources add github <id> <owner/repo> [名称]` · `/sources remove <id>`（管理员）\n"
         "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
         "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
-        "- 直接发送 PDF、TXT 或 Markdown 文件：研读并归档到知识库\n"
+        "- 直接发送 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown 或 CSV 文件："
+        "研读并归档到知识库\n"
         "- 直接发送图片或图文消息：分析图片，可在同一会话继续追问\n"
         "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖\n\n"
         "直接说「明天早上 9 点提醒我投递简历」或「每天 9 点帮我关注 LangGraph 最新动态」。\n"
@@ -891,12 +899,22 @@ class FeishuBotService:
                 "完成后自动推送知识卡片...",
             )
             self._schedule(self._ingest_pdf(chat_id.strip(), message_id, file_key, file_name))
+        elif name.endswith(OFFICE_ATTACHMENT_SUFFIXES):
+            await self._send_text(
+                message_id,
+                "正在下载并研读 Office 文档（Word/PPT/Excel），完成后自动推送知识卡片...",
+            )
+            self._schedule(self._ingest_office(chat_id.strip(), message_id, file_key, file_name))
+        elif name.endswith(LEGACY_OFFICE_SUFFIXES):
+            await self._send_text(message_id, LEGACY_OFFICE_MESSAGE)
         elif name.endswith(_TEXT_ATTACHMENT_SUFFIXES):
             await self._send_text(message_id, "正在下载并研读文本文档，完成后自动推送知识卡片...")
             self._schedule(self._ingest_text(chat_id.strip(), message_id, file_key, file_name))
         else:
             await self._send_text(
-                message_id, "目前支持 PDF、TXT 和 Markdown（.md）文档附件研读入库。"
+                message_id,
+                "目前支持 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown（.md）和 CSV"
+                " 文档附件研读入库。",
             )
         return True
 
@@ -904,7 +922,9 @@ class FeishuBotService:
         if not message_id or self._mark_seen(message_id):
             return False
         await self._send_text(
-            message_id, "当前已支持文本、链接、PDF/TXT/Markdown 文档和图片分析；语音/视频暂未开启。"
+            message_id,
+            "当前已支持文本、链接、PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown 和 CSV 文档"
+            "及图片分析；语音/视频暂未开启。",
         )
         return True
 
@@ -1343,6 +1363,14 @@ class FeishuBotService:
         await self._ingest_attachment(
             chat_id, message_id, file_key, file_name,
             ingest=ingest_pdf_bytes, label="PDF", max_bytes=_MAX_PDF_BYTES,
+        )
+
+    async def _ingest_office(
+        self, chat_id: str, message_id: str, file_key: str, file_name: str
+    ) -> None:
+        await self._ingest_attachment(
+            chat_id, message_id, file_key, file_name,
+            ingest=ingest_office_bytes, label="Office 文档", max_bytes=MAX_OFFICE_BYTES,
         )
 
     async def _ingest_text(

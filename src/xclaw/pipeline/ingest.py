@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from html.parser import HTMLParser
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urljoin, urlsplit
 from uuid import uuid4
@@ -35,6 +36,17 @@ from xclaw.models import (
     compute_url_hash,
     normalize_url,
 )
+from xclaw.pipeline.errors import IngestError
+from xclaw.pipeline.office import (
+    LEGACY_OFFICE_MESSAGE,
+    LEGACY_OFFICE_SUFFIXES,
+    OFFICE_ATTACHMENT_SUFFIXES,
+    NoOfficeTextError,
+    extract_office_images,
+    extract_office_text,
+    truncate_office_text,
+    validate_office_size,
+)
 from xclaw.pipeline.synthesize import run_synthesis
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import index_document_chunks
@@ -54,11 +66,16 @@ _MAX_TEXT = 12_000
 _MAX_PDF_BYTES = 10 * 1024 * 1024
 _MAX_PDF_CHARS = _MAX_TEXT
 _MAX_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024
-_TEXT_ATTACHMENT_SUFFIXES = (".txt", ".md", ".markdown")
+_TEXT_ATTACHMENT_SUFFIXES = (".txt", ".md", ".markdown", ".csv")
 _BINARY_TEXT_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
 _PDF_OCR_MAX_EDGE = 2048
 _PDF_OCR_PROMPT = (
     "请将这张 PDF 页面图片中的所有可辨认文字转录为结构化 Markdown。"
+    "保留标题、段落、列表和层级，按行列转录表格，并用嵌套列表保留思维导图的节点和分支关系。"
+    "只输出图片中能看清的内容，不要猜测、补写或编造看不清的文字。"
+)
+_OFFICE_OCR_PROMPT = (
+    "请将这张 Office 文档内嵌图片中的所有可辨认文字转录为结构化 Markdown。"
     "保留标题、段落、列表和层级，按行列转录表格，并用嵌套列表保留思维导图的节点和分支关系。"
     "只输出图片中能看清的内容，不要猜测、补写或编造看不清的文字。"
 )
@@ -90,10 +107,6 @@ _BLOCK_TAGS = {
     "tr",
 }
 _INGEST_LOCKS: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
-
-
-class IngestError(ValueError):
-    """An ingest validation or fetch error safe to report to the user."""
 
 
 class _NoPdfText(IngestError):
@@ -707,6 +720,70 @@ async def ingest_pdf_bytes(
     )
 
 
+async def ingest_office_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    db: Database,
+    settings: Settings,
+    router: ModelRouter,
+    vault: MarkdownVault | None = None,
+    embed_provider: EmbeddingProvider | None = None,
+) -> IngestResult:
+    """Archive an Office attachment once per file content."""
+    suffix = PurePath(filename.strip()).suffix.lower()
+    if suffix in LEGACY_OFFICE_SUFFIXES:
+        raise IngestError(LEGACY_OFFICE_MESSAGE)
+    if suffix not in OFFICE_ATTACHMENT_SUFFIXES:
+        raise IngestError("Office 附件须为 .docx、.pptx 或 .xlsx 格式。")
+    validate_office_size(data)
+
+    digest = sha256(data).hexdigest()
+    external_id = f"office:{digest}"
+    basename = _attachment_basename(filename, f"document{suffix}")
+    safe_name = quote(basename, safe="")
+
+    async def make_item(url: str) -> RawItem:
+        try:
+            title, content = await asyncio.to_thread(extract_office_text, data, suffix)
+        except NoOfficeTextError as error:
+            title = error.title
+            if suffix == ".xlsx":
+                raise IngestError(str(error)) from None
+            images = await asyncio.to_thread(extract_office_images, data, suffix)
+            if not images:
+                raise IngestError(str(error)) from None
+            if not has_api_key(settings.vision_api_key):
+                raise IngestError(
+                    "该 Office 文档仅含内嵌图片，请配置 XCLAW_VISION_API_KEY 以启用视觉 OCR 解析。"
+                ) from None
+            sections = []
+            for number, (_, image) in enumerate(images, 1):
+                text = await analyze_image(
+                    image, prompt=_OFFICE_OCR_PROMPT, settings=settings, db=db,
+                    run_id=f"office-ocr-{digest[:12]}-i{number}", max_tokens=1500, max_edge=2048,
+                )
+                if text := text.strip():
+                    sections.append(text if len(images) == 1 else f"## 图片 {number}\n\n{text}")
+            content = truncate_office_text("\n\n".join(sections))
+            if not content:
+                raise IngestError(str(error)) from None
+        return RawItem(
+            source_id=MANUAL_SOURCE_ID,
+            source_type=SourceType.RSS,
+            external_id=external_id,
+            url=url,
+            title=title or basename,
+            summary=_clean(content)[:500],
+            content=content,
+        )
+
+    return await _publish_ingest(
+        f"feishu://file/{digest[:16]}/{safe_name}", make_item, db=db, settings=settings,
+        router=router, vault=vault, embed_provider=embed_provider, content_external_id=external_id,
+    )
+
+
 async def ingest_text_bytes(
     data: bytes,
     filename: str,
@@ -717,9 +794,9 @@ async def ingest_text_bytes(
     vault: MarkdownVault | None = None,
     embed_provider: EmbeddingProvider | None = None,
 ) -> IngestResult:
-    """Archive a Feishu plain text or Markdown attachment once per file content."""
+    """Archive a plain text, Markdown, or CSV attachment once per file content."""
     if not filename.strip().lower().endswith(_TEXT_ATTACHMENT_SUFFIXES):
-        raise IngestError("文本附件须为 TXT 或 Markdown 格式。")
+        raise IngestError("文本附件须为 TXT、Markdown 或 CSV 格式。")
     if len(data) > _MAX_TEXT_ATTACHMENT_BYTES:
         raise IngestError("文本附件超过 2 MiB 大小限制。")
 
@@ -755,6 +832,32 @@ async def ingest_text_bytes(
     return await _publish_ingest(
         f"feishu://file/{digest[:16]}/{safe_name}", make_item, db=db, settings=settings,
         router=router, vault=vault, embed_provider=embed_provider, content_external_id=external_id,
+    )
+
+
+async def ingest_file_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    db: Database,
+    settings: Settings,
+    router: ModelRouter,
+    vault: MarkdownVault | None = None,
+    embed_provider: EmbeddingProvider | None = None,
+) -> IngestResult:
+    """Dispatch a document attachment to its format-specific ingest flow."""
+    name = filename.strip().lower()
+    if name.endswith(".pdf"):
+        archive = ingest_pdf_bytes
+    elif name.endswith(OFFICE_ATTACHMENT_SUFFIXES + LEGACY_OFFICE_SUFFIXES):
+        archive = ingest_office_bytes
+    elif name.endswith(_TEXT_ATTACHMENT_SUFFIXES):
+        archive = ingest_text_bytes
+    else:
+        raise IngestError("目前支持 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown（.md）和 CSV。")
+    return await archive(
+        data, filename, db=db, settings=settings, router=router, vault=vault,
+        embed_provider=embed_provider,
     )
 
 

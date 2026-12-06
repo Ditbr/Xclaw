@@ -396,11 +396,17 @@ def ask(
 
 
 @app.command()
-def ingest(url: str) -> None:
-    """Archive a public URL as a searchable knowledge note."""
+def ingest(target: str) -> None:
+    """Archive a public URL or local PDF, Office, text, Markdown, or CSV file."""
     with _pipeline_errors():
         from xclaw.llm.router import ModelRouter
-        from xclaw.pipeline.ingest import ingest_url
+        from xclaw.pipeline.ingest import (
+            _MAX_PDF_BYTES,
+            _MAX_TEXT_ATTACHMENT_BYTES,
+            ingest_file_bytes,
+            ingest_url,
+        )
+        from xclaw.pipeline.office import MAX_OFFICE_BYTES
 
         settings, db, vault = _load_runtime()
 
@@ -409,10 +415,17 @@ def ingest(url: str) -> None:
                 ModelRouter(settings, db) as router,
                 configured_embeddings(settings, db) as provider,
             ):
-                result = await ingest_url(
-                    url, db=db, settings=settings, router=router, vault=vault,
-                    embed_provider=provider,
+                options = dict(
+                    db=db, settings=settings, router=router, vault=vault, embed_provider=provider,
                 )
+                path = Path(target)
+                if not target.lower().startswith(("http://", "https://")) and path.is_file():
+                    limit = max(_MAX_PDF_BYTES, _MAX_TEXT_ATTACHMENT_BYTES, MAX_OFFICE_BYTES)
+                    with path.open("rb") as file:
+                        data = file.read(limit + 1)
+                    result = await ingest_file_bytes(data, path.name, **options)
+                else:
+                    result = await ingest_url(target, **options)
             label = "Already archived" if result.already_exists else "Archived"
             console.print(f"{label} [{result.doc.doc_id}] {result.doc.title}", markup=False)
             console.print(f"Vault: {vault.vault_dir / result.doc.vault_path}", markup=False)

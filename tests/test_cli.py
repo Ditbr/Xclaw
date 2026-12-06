@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
@@ -10,6 +12,46 @@ from typer.testing import CliRunner
 from xclaw.cli import app
 
 runner = CliRunner()
+
+
+def test_cli_ingests_local_office_and_still_dispatches_urls(tmp_path, monkeypatch):
+    from test_ingest_web import SynthesisRouter
+    from test_office_ingest import make_docx
+
+    from xclaw.llm import router as llm_router
+    from xclaw.pipeline import ingest
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setenv("XCLAW_EMBED_API_KEY", "")
+    document = tmp_path / "local report.docx"
+    document.write_bytes(make_docx())
+    router = SynthesisRouter()
+
+    @asynccontextmanager
+    async def model_router(settings, db):
+        yield router
+
+    monkeypatch.setattr(llm_router, "ModelRouter", model_router)
+    local = runner.invoke(app, ["ingest", document.name])
+    assert local.exit_code == 0, local.output
+    assert "Archived [" in local.output
+    [request] = router.requests
+    assert request["representative"]["title"] == "归档 & 检查点"
+
+    async def archive_url(url, **kwargs):
+        [raw] = kwargs["db"].list_raw_items()
+        doc = kwargs["db"].find_note_by_url(raw["url"])
+        return ingest.IngestResult(doc, True, 0)
+
+    url_ingest = AsyncMock(side_effect=archive_url)
+    monkeypatch.setattr(ingest, "ingest_url", url_ingest)
+    remote = runner.invoke(app, ["ingest", "https://example.test/guide"])
+    assert remote.exit_code == 0, remote.output
+    assert "Already archived [" in remote.output
+    url_ingest.assert_awaited_once()
+    assert url_ingest.call_args.args == ("https://example.test/guide",)
 
 
 def test_cli_init_and_status(tmp_path: Path, monkeypatch) -> None:
