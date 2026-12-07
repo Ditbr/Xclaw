@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Literal, TypedDict, TypeVar, Unpack
 
+import httpx
 from openai import AsyncOpenAI
 from openai.types import CompletionUsage
 from openai.types.chat import (
@@ -74,6 +75,7 @@ class ModelRouter:
     def __init__(self, settings: Settings, db: Database) -> None:
         self._db = db
         self._timeout = settings.llm_timeout_seconds
+        self._proxy_url = settings.llm_proxy_url.strip()
         self._models: dict[ModelTier, ModelConfig] = {
             "fast": ModelConfig(
                 settings.l1_model,
@@ -91,6 +93,7 @@ class ModelRouter:
             ),
         }
         self._clients: dict[ModelTier, AsyncOpenAI] = {}
+        self._client_lock = asyncio.Lock()
         self._stack: AsyncExitStack | None = None
 
     async def __aenter__(self) -> ModelRouter:
@@ -110,22 +113,36 @@ class ModelRouter:
         if stack is not None:
             await stack.aclose()
 
-    def _client(self, tier: ModelTier, config: ModelConfig) -> AsyncOpenAI:
-        if self._stack is None:
-            raise RuntimeError("Use ModelRouter inside an async with block")
-        if tier not in self._clients:
+    async def _client(self, tier: ModelTier, config: ModelConfig) -> AsyncOpenAI:
+        async with self._client_lock:
+            stack = self._stack
+            if stack is None:
+                raise RuntimeError("Use ModelRouter inside an async with block")
+            if tier in self._clients:
+                return self._clients[tier]
             if not has_api_key(config.api_key):
                 setting = "XCLAW_L1_API_KEY" if tier == "fast" else "XCLAW_L2_API_KEY"
                 raise ValueError(f"Configure {setting} to use the {tier} model")
+            http_options = {}
+            if self._proxy_url:
+                try:
+                    http_client = httpx.AsyncClient(
+                        proxy=self._proxy_url, timeout=self._timeout, trust_env=False
+                    )
+                except (ValueError, httpx.InvalidURL, ImportError):
+                    raise ValueError("Invalid or unsupported XCLAW_LLM_PROXY_URL") from None
+                http_options["http_client"] = await stack.enter_async_context(http_client)
             client = AsyncOpenAI(
                 api_key=config.api_key.strip(),
                 base_url=config.base_url,
                 timeout=self._timeout,
                 max_retries=2,
+                **http_options,
             )
-            self._stack.push_async_callback(client.close)
+            if not self._proxy_url:
+                stack.push_async_callback(client.close)
             self._clients[tier] = client
-        return self._clients[tier]
+            return client
 
     @asynccontextmanager
     async def _trace(
@@ -186,7 +203,7 @@ class ModelRouter:
     ) -> ChatCompletion:
         """Send a chat completion and record its provider-reported usage."""
         config = self._models[tier]
-        client = self._client(tier, config)
+        client = await self._client(tier, config)
         async with self._trace(tier, run_id, "llm.complete") as trace:
             result = await client.chat.completions.create(
                 model=config.model, messages=messages, **options
@@ -206,7 +223,7 @@ class ModelRouter:
     ) -> AsyncIterator[AsyncIterator[ChatCompletionChunk]]:
         """Yield SDK chunks, including tool deltas, inside an async with block."""
         config = self._models[tier]
-        client = self._client(tier, config)
+        client = await self._client(tier, config)
         usage_option = {"stream_options": {"include_usage": True}} if include_usage else {}
         async with self._trace(tier, run_id, "llm.stream") as trace:
             response = await client.chat.completions.create(
@@ -250,7 +267,7 @@ class ModelRouter:
             ),
         }
         config = self._models[tier]
-        client = self._client(tier, config)
+        client = await self._client(tier, config)
         options: CompletionOptions = {}
         if response_format is not None:
             options["response_format"] = response_format

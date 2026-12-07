@@ -81,6 +81,7 @@ def test_compose_uses_loopback_and_shared_workspace():
             "./data:/app/data", "./vault:/app/vault", "./config:/app/config:ro",
         }
         assert service["env_file"] == [{"path": ".env", "required": False}]
+        assert service["extra_hosts"] == ["host.docker.internal:host-gateway"]
         assert service["restart"] == "unless-stopped"
 
     healthcheck = dashboard["healthcheck"]["test"]

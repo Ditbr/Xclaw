@@ -6,7 +6,9 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 
@@ -123,6 +125,7 @@ async def test_model_router_retries_validates_and_records_usage(
         thread.start()
         host = f"http://127.0.0.1:{server.server_port}"
         settings = Settings(
+            llm_proxy_url="",
             l1_base_url=f"{host}/fast",
             l1_api_key="test",
             l1_model="fast-model",
@@ -204,10 +207,64 @@ async def test_model_router_uses_llm_timeout(tmp_path: Path) -> None:
 
     settings = Settings(
         _env_file=None, http_timeout_seconds=0.25, llm_timeout_seconds=125.0,
-        l1_api_key="test-fast", l2_api_key="test-strong",
+        l1_api_key="test-fast", l2_api_key="test-strong", llm_proxy_url="",
     )
     async with ModelRouter(settings, Database(tmp_path / "test.db")) as router:
         for tier in ("fast", "strong"):
-            client = router._client(tier, router._models[tier])
+            client = await router._client(tier, router._models[tier])
             assert client.timeout == 125.0
     assert settings.http_timeout_seconds == 0.25
+
+
+@pytest.mark.parametrize("proxy_url", ["", "  ", "http://proxy.test:18080", "socks5://proxy.test:1080"])
+async def test_model_router_configures_and_closes_proxy_clients(
+    proxy_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("openai")
+    from xclaw.llm import router as router_module
+
+    sdk_client = Mock(close=AsyncMock())
+    sdk_factory = Mock(return_value=sdk_client)
+    http_factory = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(router_module, "AsyncOpenAI", sdk_factory)
+    monkeypatch.setattr(httpx, "AsyncClient", http_factory)
+    monkeypatch.setenv("XCLAW_LLM_PROXY_URL", f" {proxy_url} ")
+    settings = Settings(_env_file=None, l1_api_key="test-fast", l2_api_key="test-strong")
+
+    http_clients = []
+    async with router_module.ModelRouter(settings, Database(tmp_path / "test.db")) as router:
+        for tier in ("fast", "strong"):
+            assert await router._client(tier, router._models[tier]) is sdk_client
+            sdk_options = sdk_factory.call_args.kwargs
+            if proxy_url.strip():
+                http_factory.assert_called_with(
+                    proxy=proxy_url, timeout=settings.llm_timeout_seconds, trust_env=False
+                )
+                http_client = sdk_options["http_client"]
+                assert not http_client.is_closed
+                http_clients.append(http_client)
+            else:
+                assert "http_client" not in sdk_options
+
+    assert sdk_factory.call_count == 2
+    if http_clients:
+        assert http_factory.call_count == 2
+        assert http_clients[0] is not http_clients[1]
+        assert all(client.is_closed for client in http_clients)
+    else:
+        http_factory.assert_not_called()
+        assert sdk_client.close.await_count == 2
+
+
+async def test_model_router_hides_invalid_proxy_credentials(tmp_path: Path) -> None:
+    pytest.importorskip("openai")
+    from xclaw.llm.router import ModelRouter
+
+    settings = Settings(
+        _env_file=None, l1_api_key="test", llm_proxy_url="ftp://proxy-user:proxy-pass@proxy.test"
+    )
+    assert "proxy-user" not in repr(settings)
+    async with ModelRouter(settings, Database(tmp_path / "test.db")) as router:
+        with pytest.raises(ValueError, match="^Invalid or unsupported XCLAW_LLM_PROXY_URL$") as exc:
+            await router.complete([])
+    assert exc.value.__suppress_context__

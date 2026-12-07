@@ -44,6 +44,7 @@ class Settings(BaseSettings):
 
     # LLM routing (OpenAI-compatible)
     llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    llm_proxy_url: str = Field(default="", repr=False)
     l1_base_url: str = "https://api.deepseek.com/v1"
     l1_api_key: str = ""
     l1_model: str = "deepseek-chat"

@@ -8,6 +8,7 @@ services:
     pull_policy: build
     ports:
       - "127.0.0.1:8000:8000"
+    extra_hosts: &extra_hosts ["host.docker.internal:host-gateway"]
     volumes: &workspace
       - ./data:/app/data
       - ./vault:/app/vault
@@ -37,6 +38,7 @@ services:
       - dashboard
     volumes: *workspace
     env_file: *env_file
+    extra_hosts: *extra_hosts
     command: ["xclaw", "serve", "--with-heartbeat"]
     restart: unless-stopped
 
@@ -47,5 +49,6 @@ services:
     depends_on: [dashboard]
     volumes: *workspace
     env_file: *env_file
+    extra_hosts: *extra_hosts
     command: ["xclaw", "serve-qq"]
     restart: unless-stopped
