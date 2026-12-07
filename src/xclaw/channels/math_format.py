@@ -1,6 +1,7 @@
 """Render delimited LaTeX as readable text for chat transports."""
 
 import re
+from collections.abc import Iterator
 
 _GREEK_NAMES = (
     "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
@@ -266,6 +267,17 @@ def _format_prose(text: str) -> str:
     return "".join(pieces)
 
 
+def fenced_code_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield start and end offsets for Markdown fences and their contents."""
+    pos = 0
+    while fence := _FENCE.search(text, pos):
+        marker = fence["ticks"] or fence["tildes"]
+        closing = re.compile(rf"(?m)^ {{0,3}}{marker[0]}{{{len(marker)},}}[ \t]*\r?$")
+        end = closing.search(text, fence.end())
+        pos = end.end() if end else len(text)
+        yield fence.start(), pos
+
+
 def format_math_for_chat(text: str) -> str:
     """Convert complete math spans while preserving prose, prices, and Markdown code."""
     if "$" not in text and r"\(" not in text and r"\[" not in text:
@@ -273,12 +285,8 @@ def format_math_for_chat(text: str) -> str:
 
     pieces = []
     pos = 0
-    while fence := _FENCE.search(text, pos):
-        pieces.append(_format_prose(text[pos:fence.start()]))
-        marker = fence["ticks"] or fence["tildes"]
-        closing = re.compile(rf"(?m)^ {{0,3}}{marker[0]}{{{len(marker)},}}[ \t]*\r?$")
-        end = closing.search(text, fence.end())
-        pos = end.end() if end else len(text)
-        pieces.append(text[fence.start():pos])
+    for start, end in fenced_code_spans(text):
+        pieces.extend((_format_prose(text[pos:start]), text[start:end]))
+        pos = end
     pieces.append(_format_prose(text[pos:]))
     return "".join(pieces)
