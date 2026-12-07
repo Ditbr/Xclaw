@@ -198,23 +198,27 @@ _PROSE_TOKEN = re.compile(
 )
 _DELIMITERS = {"$": "$", "$$": "$$", r"\(": r"\)", r"\[": r"\]"}
 _CURRENCY_PROSE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?[ \t]+[^\W\d_]{2,}")
+_CURRENCY_AMOUNT = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?(?=$|[\s=–—-]|,(?!\d))")
+_SPACED_AMOUNT = re.compile(r"[^\S\r\n]+\d")
+_MATH_SIGNAL = re.compile(r"\\[A-Za-z]+|[\^_]|(?<=[\w)\]}])\s*=\s*(?=[\w({\[])")
 
 
 def _can_open(text: str, marker: str, end: int) -> bool:
-    if marker != "$":
-        return marker in _DELIMITERS
-    return (
-        end < len(text)
-        and not text[end].isspace()
-        and not _CURRENCY_PROSE.match(text, end)
-    )
+    return marker in _DELIMITERS and (marker != "$" or end < len(text))
 
 
-def _can_close(text: str, marker: str, start: int, end: int) -> bool:
+def _can_close(text: str, marker: str, source: str, end: int) -> bool:
     if marker != "$":
         return True
-    # A second dollar amount starts with a digit, even when there is no space before it.
-    return not text[start - 1].isspace() and (end == len(text) or not text[end].isdigit())
+    # A closing dollar may instead start another amount, including a spaced amount.
+    if end < len(text) and text[end].isdigit():
+        return False
+    stripped = source.strip()
+    if _SPACED_AMOUNT.match(text, end) and _CURRENCY_AMOUNT.match(stripped):
+        return False
+    if stripped != source:
+        return bool(_MATH_SIGNAL.search(stripped))
+    return bool(source) and not _CURRENCY_PROSE.match(source)
 
 
 def _format_prose(text: str) -> str:
@@ -239,18 +243,24 @@ def _format_prose(text: str) -> str:
             continue
         if marker not in _DELIMITERS and marker not in _DELIMITERS.values():
             continue
-        if opening and _DELIMITERS[opening[0]] == marker and _can_close(text, marker, start, pos):
+        if opening and _DELIMITERS[opening[0]] == marker:
             _, left, inner = opening
             source = text[inner:start]
-            try:
-                converted = _clean(_MathParser(source).expression())
-            except (ValueError, RecursionError):
-                converted = ""
-            if converted:
-                pieces.extend((text[copied:left], converted))
-                copied = pos
-                opening = None
-                continue
+            if _can_close(text, marker, source, pos):
+                try:
+                    converted = _clean(_MathParser(source).expression())
+                except (ValueError, RecursionError):
+                    converted = ""
+                if converted:
+                    if marker == "$":
+                        if source[0].isspace() and left > 0 and text[left - 1].isalnum():
+                            converted = " " + converted
+                        if source[-1].isspace() and pos < len(text) and text[pos].isalnum():
+                            converted += " "
+                    pieces.extend((text[copied:left], converted))
+                    copied = pos
+                    opening = None
+                    continue
         opening = (marker, start, pos) if _can_open(text, marker, pos) else None
     pieces.append(text[copied:])
     return "".join(pieces)
