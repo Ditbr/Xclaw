@@ -19,9 +19,14 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from xclaw.channels.feishu import FeishuBotService
-from xclaw.channels.math_format import format_math_for_chat
-from xclaw.config import QQ_DIGEST_CHAT_KEY, Settings
+from xclaw.channels.feishu import (
+    _AGENT_REPLY_TITLE,
+    _ASSISTANT_TOOL_PROMPT,
+    _CHAT_MATH_PROMPT,
+    FeishuBotService,
+)
+from xclaw.channels.math_format import fenced_code_spans, format_math_for_chat
+from xclaw.config import QQ_DIGEST_CHAT_KEY, QQ_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.ingest import (
@@ -58,8 +63,29 @@ _MARKDOWN_LINK_RE = re.compile(
     r"\[([^\]\n]*)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)", re.IGNORECASE
 )
 _QQ_MENTION_RE = re.compile(r"^(?:<@!?[^<>\s]+>\s*)+")
+_INLINE_CODE_RE = re.compile(r"\\[\\`]|(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.DOTALL)
+_MARKDOWN_HEADING_RE = re.compile(r"(?m)^#{1,6}[^\S\r\n]+")
+_MARKDOWN_RULE_RE = re.compile(r"(?m)^[^\S\r\n]*(?:-{3,}|\*{3,}|_{3,})[^\S\r\n]*(?:\r?\n|$)")
 _MARKDOWN_EMPHASIS_RE = re.compile(r"(\*\*|__|~~)([^\n]+?)\1")
+_EXCESS_BLANK_LINES_RE = re.compile(r"\r?\n(?:[ \t]*\r?\n){2,}")
 _MESSAGE_TYPES = {"C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"}
+_QQ_ASSISTANT_PROMPT = (
+    "你是 QQ 里的 Xclaw 助手。像在 QQ 上帮朋友一样聊，用日常中文直接回答，"
+    "句子和段落都尽量短，结合当前会话理解追问，必要时跟随用户的语言。"
+    "不要套用卡片或报告模板，不分「核心结论」「要点分析」「快捷入口」等固定栏目。"
+    "不要用 ## Markdown 标题、--- 分隔线、Markdown 表格，也别堆项目符号或表情。"
+    "确实需要列举时，直接换行，或用 1. 2. 3. 简单编号。"
+    + _ASSISTANT_TOOL_PROMPT
+    + _CHAT_MATH_PROMPT
+)
+_QQ_IMAGE_PROMPT = (
+    "像在 QQ 上给朋友讲截图或照片一样，用日常中文简短说明，约 150–400 字。"
+    "用自然短段落，不套用「核心结论」「要点分析」等固定模板，不用 ## 标题或 --- 分隔线。"
+    "架构图说清关键组件、关系和数据怎么流动。报错截图指出关键报错、可能的根因和排查办法。"
+    "题目说明解法，文章或数据截图说清重点和可见数据。区分亲眼可见的信息和推测，"
+    "看不清的地方直接说。"
+    + _CHAT_MATH_PROMPT
+)
 
 logger = logging.getLogger(__name__)
 # websockets debug logs include raw Identify/Resume frames with the access token.
@@ -175,13 +201,42 @@ def _card_element_text(element: dict[str, Any]) -> list[str]:
     ]
 
 
+def _strip_card_markdown(text: str) -> str:
+    # Mask code while cleaning the surrounding text, even inside emphasis or across lines.
+    code = []
+    delimiter = "\0"
+    while delimiter in text:
+        delimiter += "\0"
+
+    def protect(span: str) -> str:
+        code.append(span)
+        return f"{delimiter}{len(code) - 1}{delimiter}"
+
+    def protect_inline(match: re.Match[str]) -> str:
+        return protect(match[0]) if match[1] else match[0]
+
+    parts = []
+    pos = 0
+    for start, end in fenced_code_spans(text):
+        parts.append(_INLINE_CODE_RE.sub(protect_inline, text[pos:start]))
+        parts.append(protect(text[start:end]))
+        pos = end
+    parts.append(_INLINE_CODE_RE.sub(protect_inline, text[pos:]))
+    text = "".join(parts)
+    text = _MARKDOWN_RULE_RE.sub("", text)
+    text = _MARKDOWN_HEADING_RE.sub("", text)
+    text = _MARKDOWN_EMPHASIS_RE.sub(r"\2", text)
+    text = _EXCESS_BLANK_LINES_RE.sub("\n\n", text).strip()
+    return re.sub(rf"{delimiter}([0-9]+){delimiter}", lambda m: code[int(m[1])], text)
+
+
 def render_card_as_qq_text(card: dict[str, Any], *, sanitize_urls: bool = True) -> str:
-    parts = [_card_title(card)]
+    title = _card_title(card)
+    parts = [title] if title and title != _AGENT_REPLY_TITLE else []
     for element in card.get("elements", []):
         parts.extend(_card_element_text(element))
     text = "\n\n".join(filter(None, parts))
-    text = sanitize_qq_text(text, sanitize_urls=sanitize_urls)
-    return _MARKDOWN_EMPHASIS_RE.sub(r"\2", text)
+    return _strip_card_markdown(sanitize_qq_text(text, sanitize_urls=sanitize_urls))
 
 
 def split_qq_message(
@@ -383,6 +438,10 @@ class QQBotService:
             default_chat_id="", chat_filter=lambda cid: cid.startswith("qq:"),
             prefer_passive_replies=True,
             channel_name="QQ",
+            reply_prefix_setting_key=QQ_REPLY_PREFIX_KEY,
+            default_reply_prefix="",
+            assistant_prompt=_QQ_ASSISTANT_PROMPT,
+            image_prompt=_QQ_IMAGE_PROMPT,
         )
 
     async def handle_event(self, event_type: str, payload: dict[str, Any]) -> bool:

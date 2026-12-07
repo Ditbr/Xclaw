@@ -18,6 +18,7 @@ PROFILE_OVERRIDE_KEY = "profile_override"
 FEISHU_DIGEST_CHAT_KEY = "feishu_digest_chat_id"
 QQ_DIGEST_CHAT_KEY = "qq_digest_chat_id"
 FEISHU_REPLY_PREFIX_KEY = "feishu_reply_prefix"
+QQ_REPLY_PREFIX_KEY = "qq_reply_prefix"
 
 
 def has_api_key(value: str) -> bool:
