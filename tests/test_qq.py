@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from test_agent import ScriptedRouter, choice
 from test_ingest_web import SynthesisRouter, make_pdf
 from test_office_ingest import make_docx
 
@@ -119,6 +120,41 @@ def test_sanitize_text_links_and_punctuation():
     )
     assert qq.sanitize_qq_text(text, sanitize_urls=False) == text
     assert qq.sanitize_qq_text("https://a.test/?next=https://b.test") == "a[.]test/?next=b[.]test"
+
+
+@pytest.mark.parametrize("sanitize_urls", [True, False])
+def test_qq_formats_math_in_plain_replies_and_rendered_cards(transport, sanitize_urls):
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client, sanitize_urls=sanitize_urls)
+    messenger.register_incoming(
+        "reply", chat_id="qq:c2c:user", target_type="c2c", target_openid="user", qq_msg_id="msg",
+    )
+    latex = r"结果 $\max_{x \in [a,b]} f(x) \leq M$。 https://example.com/$source$"
+    messenger.reply_text("reply", latex)
+    messenger.reply_card("reply", {"elements": [{"tag": "markdown", "content": latex}]})
+    url = "example[.]com/$source$" if sanitize_urls else "https://example.com/$source$"
+    expected = f"结果 max(x ∈ [a,b]) f(x) ≤ M。 {url}"
+    assert [json.loads(request.content)["content"] for request in requests] == [expected, expected]
+
+
+async def test_qq_agent_prompt_identifies_channel_and_guides_math(workspace, transport):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client, sanitize_urls=False)
+    router = ScriptedRouter([[choice({"content": r"答案 \[\frac{a}{b}\]。"}, "stop")]])
+    service = qq.QQBotService(db, settings, messenger, vault=vault, router=router)
+
+    assert await service.handle_event("C2C_MESSAGE_CREATE", {
+        "id": "prompt", "author": {"user_openid": "user"}, "content": "请自我介绍，并给出分式。",
+    })
+    [(messages, _)] = router.requests
+    prompt = messages[0]["content"]
+    assert messages[0]["role"] == "system"
+    assert "你是 QQ 里的 Xclaw 助手" in prompt
+    assert "飞书" not in prompt
+    assert "可读的 Unicode 字符" in prompt
+    [request] = requests
+    assert json.loads(request.content)["content"].endswith("答案 a/b。")
 
 
 def test_render_card_as_text_includes_source_buttons_but_skips_callbacks():
@@ -320,7 +356,7 @@ async def test_service_uses_shared_vision_pipeline_and_prefers_image(
 ):
     db, settings, vault = workspace
     tokens, client, requests = transport
-    analyze = AsyncMock(return_value="The image contains a table.")
+    analyze = AsyncMock(return_value=r"The image contains a table and $x^2 \geq 0$.")
     monkeypatch.setattr(feishu, "analyze_image", analyze)
 
     with httpx.Client(transport=httpx.MockTransport(
@@ -343,7 +379,7 @@ async def test_service_uses_shared_vision_pipeline_and_prefers_image(
     assert analyze.call_args.kwargs["db"] is db
     [reply] = [json.loads(request.content) for request in requests]
     assert reply["msg_seq"] == 1
-    assert "The image contains a table." in reply["content"]
+    assert "The image contains a table and x² ≥ 0." in reply["content"]
     assert db.list_recent_chat_messages("qq:group:group")[0]["content"] == "[图片] What is shown?"
 
 

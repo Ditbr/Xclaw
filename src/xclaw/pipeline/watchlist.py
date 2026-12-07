@@ -11,6 +11,7 @@ from datetime import UTC, datetime, time, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from xclaw.channels.math_format import format_math_for_chat
 from xclaw.config import has_api_key
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.tools.web import web_search
@@ -178,11 +179,13 @@ def build_watch_briefing_card(
     local_hits: list[RetrievalHit],
     web_hits: list[WebSearchHit],
 ) -> dict[str, Any]:
-    lines = _source_lines(local_hits, web_hits)
-    body = briefing[:2500] if briefing else "\n".join(lines) or "本次未检索到相关资料。"
+    sources = format_math_for_chat("\n".join(_source_lines(local_hits, web_hits)))
+    body = (
+        format_math_for_chat(briefing)[:2500] if briefing else sources or "本次未检索到相关资料。"
+    )
     card = _job_card(job, "主题关注简报", body)
-    if briefing and lines:
-        card["elements"].insert(1, {"tag": "markdown", "content": "来源\n" + "\n".join(lines)})
+    if briefing and sources:
+        card["elements"].insert(1, {"tag": "markdown", "content": "来源\n" + sources})
     return card
 
 

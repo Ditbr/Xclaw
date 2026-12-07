@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from xclaw.channels.feishu import FeishuBotService
+from xclaw.channels.math_format import format_math_for_chat
 from xclaw.config import QQ_DIGEST_CHAT_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.pipeline.errors import IngestError
@@ -131,6 +132,7 @@ def _defang_url(url: str) -> str:
 
 
 def sanitize_qq_text(text: str, *, sanitize_urls: bool = True) -> str:
+    text = format_math_for_chat(text)
     if not sanitize_urls:
         return text
 
@@ -178,8 +180,8 @@ def render_card_as_qq_text(card: dict[str, Any], *, sanitize_urls: bool = True) 
     for element in card.get("elements", []):
         parts.extend(_card_element_text(element))
     text = "\n\n".join(filter(None, parts))
-    text = _MARKDOWN_EMPHASIS_RE.sub(r"\2", text)
-    return sanitize_qq_text(text, sanitize_urls=sanitize_urls)
+    text = sanitize_qq_text(text, sanitize_urls=sanitize_urls)
+    return _MARKDOWN_EMPHASIS_RE.sub(r"\2", text)
 
 
 def split_qq_message(
@@ -280,12 +282,14 @@ class QQAPIMessenger:
             raise QQRequestError(f"QQ message request failed (HTTP {response.status_code})")
 
     def reply_text(self, message_id: str, text: str) -> None:
+        self._reply_text(message_id, sanitize_qq_text(text, sanitize_urls=self._sanitize_urls))
+
+    def _reply_text(self, message_id: str, text: str) -> None:
         with self._lock:
             context = self._replies.get(message_id)
             if context is None:
                 raise RuntimeError("QQ reply context is unavailable")
             self._replies.move_to_end(message_id)
-        text = sanitize_qq_text(text, sanitize_urls=self._sanitize_urls)
         with context.lock:
             for chunk in split_qq_message(text):
                 seq = context.next_seq
@@ -298,7 +302,7 @@ class QQAPIMessenger:
         title = _card_title(card)
         if "思考中" in title or title.startswith("⏳"):
             return
-        self.reply_text(
+        self._reply_text(
             message_id, render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls)
         )
 
@@ -378,6 +382,7 @@ class QQBotService:
             digest_chat_setting_key=QQ_DIGEST_CHAT_KEY,
             default_chat_id="", chat_filter=lambda cid: cid.startswith("qq:"),
             prefer_passive_replies=True,
+            channel_name="QQ",
         )
 
     async def handle_event(self, event_type: str, payload: dict[str, Any]) -> bool:

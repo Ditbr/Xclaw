@@ -25,7 +25,7 @@ from xclaw.config import (
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig, SourceType
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.pipeline.ingest import FetchedPage, IngestError, IngestResult
-from xclaw.pipeline.watchlist import DEFAULT_TIMEZONE, resolve_timezone
+from xclaw.pipeline.watchlist import DEFAULT_TIMEZONE, build_watch_briefing_card, resolve_timezone
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
@@ -177,6 +177,78 @@ def test_digest_card_warns_about_failed_sources(workspace, source_errors):
     for source in source_errors:
         assert f'`{source["source_id"]}`：{source["error"][:240]}' in warning["content"]
     assert source_errors[0]["error"] not in warning["content"]
+
+
+def test_math_is_formatted_across_feishu_card_types(workspace):
+    _, _, [note, _] = workspace
+    latex = r"结果 $x_1 \leq \frac{\pi}{2}$。"
+    display = "结果 x₁ ≤ π/2。"
+    note = note.model_copy(update={"summary": latex, "body_markdown": latex})
+    grounded = replace(grounded_answer("What is the result?", note), answer=latex)
+    job = {"id": 1, "title": "Math", "kind": "watch", "schedule_kind": "once"}
+    cards = [
+        build_answer_card(grounded),
+        build_digest_card(digest([note])),
+        feishu.build_weekly_card(note, note_count=1, days=7),
+        build_watch_briefing_card(job, latex, [], []),
+    ]
+    for card in cards:
+        body = "\n".join(
+            element["content"] for element in card["elements"] if element["tag"] == "markdown"
+        )
+        assert display in body
+        assert latex not in body
+    assert note.body_markdown == latex
+
+
+async def test_feishu_formats_agent_cards_and_plain_text_without_changing_history(workspace):
+    db, settings, _ = workspace
+    latex = r"结果 \(\xi_1 \in (a, b)\)。"
+    router = ScriptedRouter([[choice({"content": latex}, "stop")]])
+    messenger = PatchingMessenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_text_message(chat_id="chat", message_id="msg", text="求解")
+    assert messenger.patches[-1][1]["elements"][0]["content"] == "结果 ξ₁ ∈ (a, b)。"
+    assert db.list_recent_chat_messages("chat")[-1]["content"] == latex
+    [(messages, _)] = router.requests
+    assert "你是 飞书 里的 Xclaw 助手" in messages[0]["content"]
+    assert "可读的 Unicode 字符" in messages[0]["content"]
+
+    await service._send_text("msg", latex)
+    assert messenger.texts == [("msg", "结果 ξ₁ ∈ (a, b)。")]
+
+
+@pytest.mark.parametrize("prompt", ["", "请只解这道题"])
+async def test_feishu_formats_vision_previews_and_final_cards(workspace, monkeypatch, prompt):
+    db, settings, _ = workspace
+    settings.vision_api_key = "offline"
+    messenger = PatchingMessenger()
+    latex = "推导：" + "结果" * 20 + r" $x^2 \geq 0$"
+    display = "推导：" + "结果" * 20 + " x² ≥ 0"
+
+    async def analyze(data, *, prompt, on_partial, **kwargs):
+        prompts.append(prompt)
+        on_partial(latex)
+        return latex
+
+    prompts = []
+    monkeypatch.setattr(
+        messenger, "download_message_resource", lambda *args, **kwargs: b"image", raising=False,
+    )
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    service = FeishuBotService(db, settings, messenger)
+
+    assert await service.handle_image_message(
+        chat_id="chat", message_id="image", image_key="key", prompt=prompt,
+    )
+    assert [card["elements"][0]["content"] for _, card in messenger.patches] == [
+        display + " ▌", display,
+    ]
+    if prompt:
+        assert prompts == [prompt]
+    else:
+        assert "可读的 Unicode 字符" in prompts[0]
 
 
 async def test_text_commands_mentions_dedup_and_rag_reply(workspace, monkeypatch):
