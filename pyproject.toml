@@ -23,6 +23,7 @@ feishu = [
     "pillow>=11.0.0",
     "pypdf>=5.0.0",
 ]
+qq = ["websockets>=13.0", "pypdf>=5.0.0", "pillow>=11.0.0"]
 vec = [
     "sqlite-vec>=0.1.6",
 ]

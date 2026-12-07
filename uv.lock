@@ -1637,6 +1637,11 @@ llm = [
     { name = "mcp" },
     { name = "openai" },
 ]
+qq = [
+    { name = "pillow" },
+    { name = "pypdf" },
+    { name = "websockets" },
+]
 vec = [
     { name = "sqlite-vec" },
 ]
@@ -1660,16 +1665,19 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'llm'", specifier = ">=2.3.0,<3" },
     { name = "openai", marker = "extra == 'llm'", specifier = ">=1.60.0" },
     { name = "pillow", marker = "extra == 'feishu'", specifier = ">=11.0.0" },
+    { name = "pillow", marker = "extra == 'qq'", specifier = ">=11.0.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pydantic-settings", specifier = ">=2.7.0" },
     { name = "pypdf", marker = "extra == 'feishu'", specifier = ">=5.0.0" },
+    { name = "pypdf", marker = "extra == 'qq'", specifier = ">=5.0.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "rich", specifier = ">=13.9.0" },
     { name = "sqlite-vec", marker = "extra == 'vec'", specifier = ">=0.1.6" },
     { name = "typer", specifier = ">=0.15.0" },
     { name = "uvicorn", marker = "extra == 'web'", specifier = ">=0.34.0" },
+    { name = "websockets", marker = "extra == 'qq'", specifier = ">=13.0" },
 ]
-provides-extras = ["llm", "feishu", "vec", "web"]
+provides-extras = ["llm", "feishu", "qq", "vec", "web"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -1,0 +1,509 @@
+"""Offline coverage for the QQ transport and its shared bot service."""
+
+import asyncio
+import json
+import socket
+import traceback
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from test_ingest_web import SynthesisRouter, make_pdf
+from test_office_ingest import make_docx
+
+from xclaw.channels import feishu, qq
+from xclaw.config import FEISHU_DIGEST_CHAT_KEY, QQ_DIGEST_CHAT_KEY, Settings
+from xclaw.pipeline.errors import IngestError
+from xclaw.storage.db import Database
+from xclaw.storage.vault import MarkdownVault
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path / "data", vault_dir=tmp_path / "vault",
+        profile_path=tmp_path / "profile.md", embed_api_key="", vision_api_key="mock",
+        feishu_default_chat_id="oc_default", feishu_admin_open_ids="feishu-admin",
+        qq_admin_open_ids=" qq-admin, , qq-group-admin ", qq_app_id="app", qq_app_secret="secret",
+    )
+    settings.ensure_directories()
+    db = Database(settings.db_path)
+    db.init_schema()
+    return db, settings, MarkdownVault(settings.vault_dir)
+
+
+@pytest.fixture
+def public_dns(monkeypatch):
+    def resolve(host, port, *, type):
+        return [(socket.AF_INET, type, 0, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+
+@pytest.fixture
+def transport():
+    requests = []
+
+    def openapi(request):
+        if str(request.url) == qq.QQ_TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "qq-access", "expires_in": "7200"})
+        requests.append(request)
+        if request.url.path == "/gateway":
+            return httpx.Response(200, json={"url": "wss://gateway.example.test"})
+        return httpx.Response(200, json={"id": "outgoing"})
+
+    with httpx.Client(transport=httpx.MockTransport(openapi)) as client:
+        yield qq.QQTokenProvider("app", "secret", client), client, requests
+
+
+def test_token_cache_refreshes_once_for_concurrent_callers(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(qq.time, "monotonic", lambda: now)
+    call_count = 0
+
+    def fetch(request):
+        nonlocal call_count
+        assert request.method == "POST"
+        assert str(request.url) == qq.QQ_TOKEN_URL
+        assert json.loads(request.content) == {"appId": "app", "clientSecret": "secret"}
+        call_count += 1
+        return httpx.Response(
+            200, json={"access_token": f"token-{call_count}", "expires_in": "100"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as client:
+        provider = qq.QQTokenProvider("app", "secret", client)
+        assert provider.get_token() == "token-1"
+        now += 39
+        assert provider.get_token() == "token-1"
+        now += 1
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            assert list(workers.map(lambda _: provider.get_token(), range(8))) == ["token-2"] * 8
+        provider.invalidate("token-1")
+        assert provider.get_token() == "token-2"
+        provider.invalidate("token-2")
+        assert provider.get_token() == "token-3"
+    assert call_count == 3
+
+
+@pytest.mark.parametrize("outcome", ["http", "bad_response", "network"])
+def test_token_error_redacts_credentials(outcome, caplog):
+    def fetch(request):
+        leaked = {"access_token": "sensitive-token", "trace": "sensitive-secret"}
+        if outcome == "network":
+            raise httpx.ConnectError(str(leaked), request=request)
+        status = 400 if outcome == "http" else 200
+        return httpx.Response(status, json=leaked)
+
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as client:
+        provider = qq.QQTokenProvider("app", "sensitive-secret", client)
+        with pytest.raises(RuntimeError, match="QQ token request failed") as error:
+            provider.get_token()
+    assert "sensitive-" not in "".join(traceback.format_exception(error.value))
+    assert "sensitive-" not in caplog.text
+
+
+def test_sanitize_text_links_and_punctuation():
+    text = (
+        "See [notes](https://www.example.com/report_(2025)), "
+        "[https://docs.example/a](https://docs.example/a) and "
+        "(http://example.com:443/pages/a.pdf?q=a.b#v1)."
+    )
+    assert qq.sanitize_qq_text(text) == (
+        "See notes（www[.]example[.]com/report_(2025)）, "
+        "docs[.]example/a and (example[.]com:443/pages/a.pdf?q=a.b#v1)."
+    )
+    assert qq.sanitize_qq_text(text, sanitize_urls=False) == text
+    assert qq.sanitize_qq_text("https://a.test/?next=https://b.test") == "a[.]test/?next=b[.]test"
+
+
+def test_render_card_as_text_includes_source_buttons_but_skips_callbacks():
+    card = {
+        "header": {"title": {"content": "Report"}},
+        "elements": [
+            {"tag": "markdown", "content": "**Summary**"},
+            {"tag": "div", "text": {"tag": "plain_text", "content": "Detail"}},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": "Footnote"}]},
+            {"tag": "action", "actions": [
+                {"text": {"content": "Read more"}, "url": "https://example.com/a"},
+                {"text": {"content": "Like"}, "value": {"action": "like"}},
+            ]},
+        ],
+    }
+    assert qq.render_card_as_qq_text(card) == (
+        "Report\n\nSummary\n\nDetail\n\nFootnote\n\nRead more（example[.]com/a）"
+    )
+    assert "[Read more](https://example.com/a)" in qq.render_card_as_qq_text(
+        card, sanitize_urls=False,
+    )
+
+
+def test_split_message_prefers_paragraphs_then_lines_and_limits_chunks():
+    assert qq.split_qq_message("alpha\n\nbeta\ngamma", max_chars=11) == ["alpha", "beta\ngamma"]
+    assert qq.split_qq_message("alpha\nbeta\ngamma", max_chars=8) == ["alpha", "beta", "gamma"]
+    assert qq.split_qq_message("abcdefghijkl", max_chars=6) == ["abcdef", "ghijkl"]
+    chunks = qq.split_qq_message("字" * 8000)
+    assert len(chunks) == 4
+    assert all(len(chunk) <= 1800 for chunk in chunks)
+    assert chunks[-1].endswith("…（内容已截断）")
+    assert qq.split_qq_message("xx", max_chars=1, max_chunks=1) == ["…"]
+    assert qq.split_qq_message(" \n ") == []
+
+
+def test_passive_active_message_routes_and_sequences(transport):
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    assert not hasattr(messenger, "patch_card")
+    assert messenger.reply_card("unregistered", feishu.build_thinking_card()) is None
+    assert not requests
+
+    for target in ("c2c", "group"):
+        messenger.register_incoming(
+            target, chat_id=f"qq:{target}:openid", target_type=target,
+            target_openid="openid", qq_msg_id="original",
+        )
+        assert messenger.reply_card(target, feishu.build_thinking_card()) is None
+        messenger.reply_text(target, "a" * 1800 + "\n\nhttps://example.com/source")
+        card = {"header": {"title": {"content": "Result"}}}
+        assert messenger.reply_card(target, card) is None
+        messenger.send_card(f"qq:{target}:openid", card)
+
+    for route, offset in (("users", 0), ("groups", 4)):
+        batch = requests[offset:offset + 4]
+        assert {r.url.path for r in batch} == {f"/v2/{route}/openid/messages"}
+        assert {r.headers["Authorization"] for r in batch} == {"QQBot qq-access"}
+        assert all(r.method == "POST" for r in batch)
+        first, second, third, active = [json.loads(r.content) for r in batch]
+        assert first == {"content": "a" * 1800, "msg_type": 0, "msg_id": "original", "msg_seq": 1}
+        assert second == {
+            "content": "example[.]com/source", "msg_type": 0, "msg_id": "original", "msg_seq": 2,
+        }
+        assert third == {"content": "Result", "msg_type": 0, "msg_id": "original", "msg_seq": 3}
+        assert active == {"content": "Result", "msg_type": 0}
+    with pytest.raises(ValueError, match="Invalid QQ chat ID"):
+        messenger.send_card("oc_feishu", {})
+
+
+def test_contexts_are_bounded_and_duplicate_registration_preserves_reply_sequence(transport):
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    context = {"chat_id": "qq:c2c:alice", "target_type": "c2c",
+               "target_openid": "alice", "qq_msg_id": "original"}
+    for i in range(1025):
+        messenger.register_incoming(str(i), **context)
+        messenger.register_attachment(str(i), "//cdn.example.test/file")
+    with pytest.raises(RuntimeError, match="context"):
+        messenger.reply_text("0", "expired")
+    with pytest.raises(IngestError, match="unavailable"):
+        messenger.download_message_resource("0", "0")
+    messenger.reply_text("1", "first")
+    messenger.register_incoming("1", **context)
+    messenger.reply_text("1", "second")
+    assert [json.loads(r.content)["msg_seq"] for r in requests] == [1, 2]
+
+
+@pytest.mark.parametrize("url", [
+    "http://cdn.example.test/file", "https://127.0.0.1/file", "https://10.0.0.2/file",
+    "https://169.254.169.254/file", "https://[::1]/file",
+])
+def test_attachment_rejects_non_https_and_private_ips(transport, public_dns, url):
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    messenger.register_attachment("resource", url)
+    with pytest.raises(IngestError, match="HTTPS|public IP"):
+        messenger.download_message_resource("message", "resource")
+    assert not requests
+
+
+class AttachmentStream(httpx.SyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"abcd"
+        yield b"efgh"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "size_header", "size_stream", "private_dns", "redirect"],
+)
+def test_attachment_pins_dns_and_bounds_stream(transport, public_dns, monkeypatch, outcome):
+    tokens, client, _ = transport
+
+    def fetch(request):
+        assert request.url.host == "93.184.216.34"
+        assert request.headers["Host"] == "cdn.example.test"
+        assert request.extensions["sni_hostname"] == "cdn.example.test"
+        assert "Authorization" not in request.headers
+        if outcome == "redirect":
+            return httpx.Response(302, headers={"location": "https://10.0.0.1"})
+        headers = {"content-length": "8"} if outcome == "size_header" else {}
+        return httpx.Response(200, headers=headers, stream=AttachmentStream())
+
+    handler = Mock(side_effect=fetch)
+    if outcome == "private_dns":
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.0.0.1", 443)),
+        ])
+    with httpx.Client(transport=httpx.MockTransport(handler)) as attachments:
+        messenger = qq.QQAPIMessenger(tokens, client, attachments)
+        messenger.register_attachment("resource", "//cdn.example.test/file")
+        if outcome == "success":
+            assert messenger.download_message_resource("message", "resource", max_bytes=8) == (
+                b"abcdefgh"
+            )
+        else:
+            with pytest.raises(IngestError, match="size limit|public IP|download"):
+                messenger.download_message_resource("message", "resource", max_bytes=7)
+    assert handler.call_count == (0 if outcome == "private_dns" else 1)
+
+
+async def test_service_commands_use_channel_specific_bindings_and_admins(workspace, transport):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    service = qq.QQBotService(db, settings, messenger, vault=vault)
+    feishu_messenger = Mock()
+    feishu_service = feishu.FeishuBotService(db, settings, feishu_messenger, vault=vault)
+    db.set_app_setting(FEISHU_DIGEST_CHAT_KEY, "oc_existing")
+    assert service._service._digest_target(None) == ""
+    assert feishu_service._digest_target(None) == "oc_default"
+
+    direct = "C2C_MESSAGE_CREATE"
+    group = "GROUP_AT_MESSAGE_CREATE"
+    assert not await service.handle_event("READY", {})
+    assert not await service.handle_event(direct, {"content": "/bind"})
+    assert await service.handle_event(direct, {
+        "id": "1", "author": {"user_openid": "feishu-admin"}, "content": "/bind",
+    })
+    assert "仅限管理员" in json.loads(requests[-1].content)["content"]
+    assert db.get_app_setting(QQ_DIGEST_CHAT_KEY) is None
+    await feishu_service.handle_text_message(
+        message_id="fs-1", sender_open_id="qq-admin", chat_id="oc_other", text="/bind",
+    )
+    assert "仅限管理员" in feishu_messenger.reply_text.call_args.args[1]
+
+    assert await service.handle_event(direct, {
+        "id": "2", "author": {"id": "qq-admin"}, "content": "  /bind ",
+    })
+    assert requests[-1].url.path == "/v2/users/qq-admin/messages"
+    assert service._service._digest_target(None) == "qq:c2c:qq-admin"
+    assert "环境配置" not in json.loads(requests[-1].content)["content"]
+    assert await service.handle_event(group, {
+        "id": "3", "author": {"member_openid": "qq-group-admin"}, "group_openid": "group-id",
+        "content": " <@!app> /bind",
+    })
+    assert requests[-1].url.path == "/v2/groups/group-id/messages"
+    assert db.get_app_setting(QQ_DIGEST_CHAT_KEY) == "qq:group:group-id"
+    assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == "oc_existing"
+
+    assert await service.handle_event(group, {
+        "id": "4", "author": {"id": "qq-group-admin"}, "group_openid": "group-id",
+        "content": "/unbind",
+    })
+    assert service._service._digest_target(None) == ""
+    assert db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) == "oc_existing"
+
+    open_service = qq.QQBotService(
+        db, settings.model_copy(update={"qq_admin_open_ids": ""}), messenger, vault=vault,
+    )
+    assert await open_service.handle_event(direct, {
+        "id": "5", "author": {"id": "any-qq-user"}, "content": "/bind",
+    })
+    assert db.get_app_setting(QQ_DIGEST_CHAT_KEY) == "qq:c2c:any-qq-user"
+
+
+async def test_service_uses_shared_vision_pipeline_and_prefers_image(
+    workspace, transport, public_dns, monkeypatch,
+):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    analyze = AsyncMock(return_value="The image contains a table.")
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=b"mock jpeg"),
+    )) as attachments:
+        messenger = qq.QQAPIMessenger(tokens, client, attachments)
+        service = qq.QQBotService(db, settings, messenger, vault=vault)
+        payload = {
+            "id": "image", "group_openid": "group", "author": {"member_openid": "sender"},
+            "content": " <@app> What is shown? ", "attachments": [
+                {"filename": "first.pdf", "url": "//cdn.example.test/ignored"},
+                {"content_type": "image/jpeg", "url": "//cdn.example.test/selected"},
+            ],
+        }
+        assert await service.handle_event("GROUP_AT_MESSAGE_CREATE", payload)
+        assert not await service.handle_event("GROUP_AT_MESSAGE_CREATE", payload)
+    analyze.assert_awaited_once()
+    assert analyze.call_args.args == (b"mock jpeg",)
+    assert analyze.call_args.kwargs["prompt"] == "What is shown?"
+    assert analyze.call_args.kwargs["db"] is db
+    [reply] = [json.loads(request.content) for request in requests]
+    assert reply["msg_seq"] == 1
+    assert "The image contains a table." in reply["content"]
+    assert db.list_recent_chat_messages("qq:group:group")[0]["content"] == "[图片] What is shown?"
+
+
+@pytest.mark.parametrize("filename", ["report.docx", "report.pdf", "report.csv"])
+async def test_service_document_ingest_replies_passively_and_writes_shared_kb(
+    workspace, transport, public_dns, filename,
+):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    if filename.endswith(".pdf"):
+        data = make_pdf("A detailed architecture note about document analysis for integration.")
+    elif filename.endswith(".docx"):
+        data = make_docx()
+    else:
+        data = b"name,value\nfoo,12\nbar,34"
+    router = SynthesisRouter()
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=data),
+    )) as attachments:
+        messenger = qq.QQAPIMessenger(tokens, client, attachments)
+        service = qq.QQBotService(db, settings, messenger, vault=vault, router=router)
+        assert await service.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "attachment", "author": {"user_openid": "user"}, "attachments": [
+                {"filename": filename, "url": "//cdn.example.test/file"},
+            ],
+        })
+        await service.drain()
+    assert len(router.requests) == 1
+    [doc] = db.list_notes_since("2000-01-01")
+    assert (settings.vault_dir / doc.vault_path).is_file()
+    replies = [json.loads(request.content) for request in requests]
+    assert [reply["msg_seq"] for reply in replies] == [1, 2]
+    assert {reply["msg_id"] for reply in replies} == {"attachment"}
+    assert db.list_recent_chat_messages("qq:c2c:user")[0]["content"] == f"[文档] {filename}"
+
+
+async def test_schedulers_leave_other_channels_jobs_due(workspace, transport):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    qq_service = qq.QQBotService(db, settings, messenger, vault=vault)
+    feishu_messenger = Mock()
+    feishu_service = feishu.FeishuBotService(
+        db, settings, feishu_messenger, chat_filter=lambda cid: not cid.startswith("qq:"),
+    )
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+
+    def create_job(chat_id):
+        return db.create_watch_job(
+            chat_id=chat_id, kind="reminder", title="Test", query_or_message="Review the project",
+            schedule_kind="once", schedule_value="2026-12-01T08:00", next_run_at=now.isoformat(),
+        )
+
+    direct = create_job("qq:c2c:alice")
+    group = create_job("qq:group:team")
+    lark = create_job("oc_team")
+    assert await feishu_service._watch_scheduler.tick(now=now) == 1
+    assert feishu_messenger.send_card.call_args.args[0] == "oc_team"
+    assert db.list_due_watch_jobs(now.isoformat()) == [direct, group]
+    assert await qq_service._service._watch_scheduler.tick(now=now) == 2
+    assert {r.url.path for r in requests} == {
+        "/v2/users/alice/messages", "/v2/groups/team/messages",
+    }
+    assert db.list_due_watch_jobs(now.isoformat()) == []
+    assert db.get_watch_job(lark["id"])["last_run_at"] == now.isoformat()
+
+
+class FakeSocket:
+    def __init__(self):
+        self.inbound = asyncio.Queue()
+        self.outbound = asyncio.Queue()
+        self.feed({"op": 10, "d": {"heartbeat_interval": 20}})
+        self.closed = asyncio.Event()
+
+    def feed(self, frame):
+        self.inbound.put_nowait(json.dumps(frame))
+
+    async def recv(self):
+        return await self.inbound.get()
+
+    async def send(self, text):
+        self.outbound.put_nowait(json.loads(text))
+
+    async def sent(self):
+        return await asyncio.wait_for(self.outbound.get(), timeout=2)
+
+
+async def test_gateway_handshake_dispatch_heartbeat_reconnect_resume_and_shutdown(
+    transport, monkeypatch,
+):
+    tokens, http, requests = transport
+    sockets = [FakeSocket() for _ in range(4)]
+    pending_connections = iter(sockets)
+    delays = []
+    processing = asyncio.Event()
+    release = asyncio.Event()
+    heartbeat_ticks = asyncio.Queue()
+
+    @asynccontextmanager
+    async def connect(url, **kwargs):
+        assert url == "wss://gateway.example.test"
+        socket = next(pending_connections)
+        try:
+            yield socket
+        finally:
+            socket.closed.set()
+
+    async def handle_event(event_type, payload):
+        assert event_type == "GROUP_AT_MESSAGE_CREATE" and payload == {"id": "event"}
+        processing.set()
+        await release.wait()
+
+    service = Mock(handle_event=AsyncMock(side_effect=handle_event), drain=AsyncMock())
+    gateway = qq.QQWebSocketClient(tokens, http, service, api_base=qq.QQ_SANDBOX_API_BASE)
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay):
+        if delay >= 1:
+            delays.append(delay)
+            await real_sleep(0)
+        else:
+            await heartbeat_ticks.get()
+
+    monkeypatch.setattr(qq.asyncio, "sleep", sleep)
+    runner = asyncio.create_task(gateway.run_forever(connect=connect))
+    first, second, third, fourth = sockets
+    identify = {"op": 2, "d": {
+        "token": "QQBot qq-access", "intents": 1 << 25, "shard": [0, 1],
+    }}
+    resume = {"op": 6, "d": {"token": "QQBot qq-access", "session_id": "session", "seq": 3}}
+    try:
+        assert await first.sent() == identify
+        first.feed({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "session"}})
+        first.feed({"op": 0, "t": "GROUP_AT_MESSAGE_CREATE", "s": 3, "d": {"id": "event"}})
+        await asyncio.wait_for(processing.wait(), timeout=2)
+        heartbeat_ticks.put_nowait(None)
+        assert await first.sent() == {"op": 1, "d": 3}
+        first.feed({"op": 11})
+        heartbeat_ticks.put_nowait(None)
+        assert await first.sent() == {"op": 1, "d": 3}
+        first.feed({"op": 7})
+        assert await second.sent() == resume
+        assert first.closed.is_set()
+        second.feed({"op": 9, "d": True})
+        assert await third.sent() == resume
+        third.feed({"op": 9, "d": False})
+        assert await fourth.sent() == identify
+        assert delays == [1, 2, 4]
+    finally:
+        runner.cancel()
+        try:
+            await asyncio.wait_for(fourth.closed.wait(), timeout=2)
+            assert not runner.done()
+            service.drain.assert_not_awaited()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await runner
+    service.handle_event.assert_awaited_once()
+    service.drain.assert_awaited_once()
+    assert all(socket.closed.is_set() for socket in sockets)
+    assert {str(r.url) for r in requests} == {f"{qq.QQ_SANDBOX_API_BASE}/gateway"}
+    assert {r.headers["Authorization"] for r in requests} == {"QQBot qq-access"}

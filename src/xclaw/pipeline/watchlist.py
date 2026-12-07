@@ -1,4 +1,4 @@
-"""Schedule and deliver Feishu reminders and topic briefings."""
+"""Schedule and deliver reminders and topic briefings."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from xclaw.storage.retrieval import HybridRetriever
 from xclaw.tools.web import web_search
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from xclaw.channels.feishu import FeishuMessenger
     from xclaw.config import Settings
     from xclaw.llm.embeddings import EmbeddingProvider
@@ -193,12 +195,14 @@ class WatchScheduler:
         *,
         embed_provider: EmbeddingProvider | None = None,
         router: ModelRouter | None = None,
+        chat_filter: Callable[[str], bool] | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
         self._messenger = messenger
         self._embed_provider = embed_provider
         self._router = router
+        self._chat_filter = chat_filter
         self._retriever = HybridRetriever(db, settings)
         self._tick_lock = asyncio.Lock()
 
@@ -282,6 +286,8 @@ class WatchScheduler:
             jobs = await asyncio.to_thread(self._db.list_due_watch_jobs, timestamp)
             sent = 0
             for job in jobs:
+                if self._chat_filter is not None and not self._chat_filter(job["chat_id"]):
+                    continue
                 job_id = job["id"]
                 enabled = job["schedule_kind"] != "once"
                 try:

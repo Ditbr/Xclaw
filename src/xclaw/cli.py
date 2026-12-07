@@ -455,6 +455,25 @@ def serve(
         )
 
 
+@app.command()
+def serve_qq(
+    with_heartbeat: Annotated[
+        bool, typer.Option("--with-heartbeat", help="Run scheduled collection and digest pushes.")
+    ] = False,
+    interval: Annotated[
+        int | None, typer.Option(min=1, metavar="MINUTES", help="Minutes between heartbeat runs.")
+    ] = None,
+) -> None:
+    """Run the QQ Official Bot via the WebSocket Gateway."""
+    if interval is not None and not with_heartbeat:
+        raise typer.BadParameter("--interval requires --with-heartbeat.", param_hint="--interval")
+    with _pipeline_errors():
+        from xclaw.channels.qq import run_qq_bot
+
+        settings, db, vault = _load_runtime()
+        run_qq_bot(settings, db, vault, with_heartbeat=with_heartbeat, interval_minutes=interval)
+
+
 @contextmanager
 def _pipeline_errors() -> Iterator[None]:
     try:
@@ -469,7 +488,7 @@ def _pipeline_errors() -> Iterator[None]:
     try:
         yield
     except ModuleNotFoundError as error:
-        extras = {"openai": "llm", "lark_oapi": "feishu"}
+        extras = {"openai": "llm", "lark_oapi": "feishu", "websockets": "qq"}
         extra = extras.get(error.name)
         if extra is None:
             raise

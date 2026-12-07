@@ -238,7 +238,10 @@ def stage4_cli(tmp_path, monkeypatch):
     from xclaw.storage.db import Database
 
     monkeypatch.chdir(tmp_path)
-    for key in ("EMBED_API_KEY", "L1_API_KEY", "L2_API_KEY", "FEISHU_APP_ID", "FEISHU_APP_SECRET"):
+    for key in (
+        "EMBED_API_KEY", "L1_API_KEY", "L2_API_KEY", "FEISHU_APP_ID", "FEISHU_APP_SECRET",
+        "QQ_APP_ID", "QQ_APP_SECRET",
+    ):
         monkeypatch.setenv(f"XCLAW_{key}", "")
     monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
@@ -277,6 +280,9 @@ def stage4_cli(tmp_path, monkeypatch):
         (["serve"], 1, "XCLAW_FEISHU_APP_ID and XCLAW_FEISHU_APP_SECRET"),
         (["serve", "--interval", "5"], 2, "--interval requires --with-heartbeat"),
         (["serve", "--with-heartbeat", "--interval", "0"], 2, "Invalid value for '--interval'"),
+        (["serve-qq"], 1, "XCLAW_QQ_APP_ID and XCLAW_QQ_APP_SECRET"),
+        (["serve-qq", "--interval", "5"], 2, "--interval requires --with-heartbeat"),
+        (["serve-qq", "--with-heartbeat", "--interval", "0"], 2, "Invalid value for '--interval'"),
     ],
 )
 def test_stage4_cli_modes_validation_and_missing_credentials(stage4_cli, args, exit_code, expected):

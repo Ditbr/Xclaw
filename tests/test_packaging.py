@@ -43,7 +43,7 @@ def test_dockerfile_installs_the_runtime_as_non_root():
     )
     assert {"--frozen", "--no-dev"} <= set(sync)
     assert {sync[i + 1] for i, arg in enumerate(sync) if arg == "--extra"} == {
-        "llm", "vec", "feishu", "web",
+        "llm", "vec", "feishu", "qq", "web",
     }
     provisioning = next(command for command in commands if "useradd" in command)
     assert {"10001", "xclaw", "/app/data", "/app/vault"} <= set(provisioning)
@@ -62,16 +62,21 @@ def test_dockerignore_excludes_workspace_state_and_caches():
 
 def test_compose_uses_loopback_and_shared_workspace():
     services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
-    dashboard, bot = services["dashboard"], services["bot"]
+    dashboard, bot, qq = services["dashboard"], services["bot"], services["bot-qq"]
     assert dashboard["build"]["context"] == "."
     assert dashboard["build"]["args"]["PYPI_INDEX_URL"] == "${PYPI_INDEX_URL:-}"
     assert dashboard["ports"] == ["127.0.0.1:8000:8000"]
     assert "profiles" not in dashboard
     assert bot["profiles"] == ["feishu"]
-    assert "ports" not in bot
-    assert bot["image"] == dashboard["image"]
     assert bot["command"] == ["xclaw", "serve", "--with-heartbeat"]
-    for service in (dashboard, bot):
+    assert qq["profiles"] == ["qq"]
+    assert qq["command"] == ["xclaw", "serve-qq"]
+    for service in (bot, qq):
+        assert "ports" not in service
+        assert service["image"] == dashboard["image"]
+        assert service["depends_on"] == ["dashboard"]
+        assert service["pull_policy"] == "never"
+    for service in (dashboard, bot, qq):
         assert set(service["volumes"]) == {
             "./data:/app/data", "./vault:/app/vault", "./config:/app/config:ro",
         }

@@ -784,16 +784,26 @@ class FeishuBotService:
         router: ModelRouter | None = None,
         embed_provider: EmbeddingProvider | None = None,
         vault: MarkdownVault | None = None,
+        admin_open_ids: frozenset[str] | None = None,
+        digest_chat_setting_key: str = FEISHU_DIGEST_CHAT_KEY,
+        default_chat_id: str | None = None,
+        chat_filter: Callable[[str], bool] | None = None,
+        prefer_passive_replies: bool = False,
     ) -> None:
         self._db = db
         self._settings = settings
         self._messenger = messenger
         self._router = router
         self._embed_provider = embed_provider
+        self._admin_open_ids = admin_open_ids
+        self._digest_chat_setting_key = digest_chat_setting_key
+        self._default_chat_id = default_chat_id
+        self._prefer_passive_replies = prefer_passive_replies
         self._vault = vault if vault is not None else MarkdownVault(settings.vault_dir)
         self._retriever = HybridRetriever(db, settings)
         self._watch_scheduler = WatchScheduler(
-            db, settings, messenger, router=router, embed_provider=embed_provider
+            db, settings, messenger, router=router, embed_provider=embed_provider,
+            chat_filter=chat_filter,
         )
         self._chat_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._seen_messages: OrderedDict[str, None] = OrderedDict()
@@ -837,11 +847,15 @@ class FeishuBotService:
         self._send_card(target, build_source_alert_card(result.run_id, result.source_errors))
         return True
 
+    def _default_digest_chat(self) -> str:
+        default = self._default_chat_id
+        return (self._settings.feishu_default_chat_id if default is None else default).strip()
+
     def _digest_target(self, chat_id: str | None) -> str:
         return (
             (chat_id or "").strip()
-            or self._settings.feishu_default_chat_id.strip()
-            or (self._db.get_app_setting(FEISHU_DIGEST_CHAT_KEY) or "").strip()
+            or self._default_digest_chat()
+            or (self._db.get_app_setting(self._digest_chat_setting_key) or "").strip()
         )
 
     def _effective_reply_prefix(self) -> str:
@@ -882,7 +896,9 @@ class FeishuBotService:
         await asyncio.to_thread(self._messenger.reply_card, message_id, self._prepare_card(card))
 
     def _is_admin(self, open_id: str) -> bool:
-        allowed = self._settings.admin_open_id_set
+        allowed = self._admin_open_ids
+        if allowed is None:
+            allowed = self._settings.admin_open_id_set
         return not allowed or open_id.strip() in allowed
 
     async def handle_file_message(
@@ -1093,16 +1109,16 @@ class FeishuBotService:
                 else:
                     job = await asyncio.to_thread(owned_watch_job, self._db, chat_id, job_id)
                     await self._send_text(message_id, f"正在执行任务 #{job_id}，完成后将推送结果。")
-                    self._schedule(self._push_watch_job(job))
+                    self._schedule(self._push_watch_job(job, message_id=message_id))
                     return
         except ToolError as error:
             reply = str(error)
         await self._send_text(message_id, reply)
 
-    async def _push_watch_job(self, job: dict[str, Any]) -> None:
+    async def _push_watch_job(self, job: dict[str, Any], *, message_id: str = "") -> None:
         card = await self._watch_scheduler.execute_job(job)
         if await asyncio.to_thread(self._db.get_watch_job, job["id"]) is not None:
-            await asyncio.to_thread(self._send_card, job["chat_id"], card)
+            await self._deliver_command_card(job["chat_id"], message_id, card)
 
     async def _handle_message(
         self, chat_id: str, message_id: str, cleaned: str, sender_open_id: str
@@ -1150,15 +1166,15 @@ class FeishuBotService:
             if not chat_id:
                 await self._send_text(message_id, "缺少会话 chat_id，无法绑定简报推送。")
                 return
-            self._db.set_app_setting(FEISHU_DIGEST_CHAT_KEY, chat_id)
+            self._db.set_app_setting(self._digest_chat_setting_key, chat_id)
             reply = "已将当前会话绑定为简报推送目标。"
-            if self._settings.feishu_default_chat_id.strip():
+            if self._default_digest_chat():
                 reply += "环境配置中的推送目标优先。"
             await self._send_text(message_id, reply)
             return
 
         if cmd == "/unbind":
-            self._db.delete_app_setting(FEISHU_DIGEST_CHAT_KEY)
+            self._db.delete_app_setting(self._digest_chat_setting_key)
             await self._send_text(message_id, "已解除简报推送绑定。")
             return
 
@@ -1419,7 +1435,12 @@ class FeishuBotService:
         card = build_note_card(result.doc)
         if result.already_exists:
             card["elements"].insert(0, {"tag": "markdown", "content": duplicate_notice})
-        if chat_id:
+        await self._deliver_command_card(chat_id, message_id, card)
+
+    async def _deliver_command_card(
+        self, chat_id: str, message_id: str, card: dict[str, Any]
+    ) -> None:
+        if chat_id and not self._prefer_passive_replies:
             await asyncio.to_thread(self._send_card, chat_id, card)
         else:
             await self._send_reply_card(message_id, card)
@@ -1441,16 +1462,10 @@ class FeishuBotService:
             await self._send_text(message_id, "采集失败，请查看服务日志后重试。")
         else:
             if result.notes:
-                if chat_id:
-                    await asyncio.to_thread(self.push_digest, result, chat_id=chat_id)
-                else:
-                    await self._send_reply_card(message_id, build_digest_card(result))
+                await self._deliver_command_card(chat_id, message_id, build_digest_card(result))
             elif result.source_errors:
-                if chat_id:
-                    await asyncio.to_thread(self.push_source_alerts, result, chat_id=chat_id)
-                else:
-                    card = build_source_alert_card(result.run_id, result.source_errors)
-                    await self._send_reply_card(message_id, card)
+                card = build_source_alert_card(result.run_id, result.source_errors)
+                await self._deliver_command_card(chat_id, message_id, card)
             else:
                 await self._send_text(
                     message_id,
@@ -1478,10 +1493,9 @@ class FeishuBotService:
             )
             if result.digest is None:
                 await self._send_text(message_id, f"过去 {days} 天没有知识库笔记可供汇总。")
-            elif chat_id:
-                await asyncio.to_thread(self.push_weekly, result, chat_id=chat_id)
             else:
-                await self._send_reply_card(
+                await self._deliver_command_card(
+                    chat_id,
                     message_id,
                     build_weekly_card(
                         result.digest, note_count=result.note_count, days=result.days
@@ -1773,6 +1787,10 @@ class FeishuBotService:
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.error("Feishu background task failed", exc_info=error)
 
+    async def drain(self) -> None:
+        while self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+
     @asynccontextmanager
     async def _model_router(self) -> AsyncIterator[ModelRouter]:
         if self._router is not None:
@@ -2021,7 +2039,10 @@ def _serve_on_loop(
         provider = loop.run_until_complete(
             stack.enter_async_context(configured_embeddings(settings, db))
         )
-        service = FeishuBotService(db, settings, messenger, embed_provider=provider, vault=vault)
+        service = FeishuBotService(
+            db, settings, messenger, embed_provider=provider, vault=vault,
+            chat_filter=lambda cid: not cid.startswith("qq:"),
+        )
         for sig in (signal.SIGINT, signal.SIGTERM):
             signals[sig] = signal.getsignal(sig)
             loop.add_signal_handler(sig, stop, sig)

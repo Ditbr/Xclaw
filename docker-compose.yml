@@ -39,3 +39,13 @@ services:
     env_file: *env_file
     command: ["xclaw", "serve", "--with-heartbeat"]
     restart: unless-stopped
+
+  bot-qq:
+    profiles: ["qq"]
+    image: *image
+    pull_policy: never
+    depends_on: [dashboard]
+    volumes: *workspace
+    env_file: *env_file
+    command: ["xclaw", "serve-qq"]
+    restart: unless-stopped

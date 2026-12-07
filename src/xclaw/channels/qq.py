@@ -1,0 +1,703 @@
+"""Tencent QQ Official Bot OpenAPI v2 and WebSocket Gateway transport."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import signal
+import time
+from _thread import LockType
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from threading import Lock, current_thread, main_thread
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from xclaw.channels.feishu import FeishuBotService
+from xclaw.config import QQ_DIGEST_CHAT_KEY, Settings
+from xclaw.llm.embeddings import configured_embeddings
+from xclaw.pipeline.errors import IngestError
+from xclaw.pipeline.ingest import (
+    _TEXT_ATTACHMENT_SUFFIXES,
+    _parse_url,
+    _resolve_public_url,
+)
+from xclaw.pipeline.office import LEGACY_OFFICE_SUFFIXES, OFFICE_ATTACHMENT_SUFFIXES
+
+if TYPE_CHECKING:
+    from websockets.asyncio.client import ClientConnection
+
+    from xclaw.llm.embeddings import EmbeddingProvider
+    from xclaw.llm.router import ModelRouter
+    from xclaw.pipeline.heartbeat import DigestResult, Heartbeat
+    from xclaw.storage.db import Database
+    from xclaw.storage.vault import MarkdownVault
+
+QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
+QQ_API_BASE = "https://api.sgroup.qq.com"
+QQ_SANDBOX_API_BASE = "https://sandbox.api.sgroup.qq.com"
+QQ_INTENTS_GROUP_AND_C2C = 1 << 25
+QQ_C2C_PREFIX = "qq:c2c:"
+QQ_GROUP_PREFIX = "qq:group:"
+
+_MESSAGE_ENDPOINTS = {"c2c": "users", "group": "groups"}
+_CONTEXT_LIMIT = 1024
+_DOCUMENT_SUFFIXES = (
+    (".pdf",) + OFFICE_ATTACHMENT_SUFFIXES + LEGACY_OFFICE_SUFFIXES + _TEXT_ATTACHMENT_SUFFIXES
+)
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_URL_RE = re.compile(r"""https?://(?:(?!https?://)[^\s<>"'（）。，！？；、])+""", re.IGNORECASE)
+_MARKDOWN_LINK_RE = re.compile(
+    r"\[([^\]\n]*)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)", re.IGNORECASE
+)
+_QQ_MENTION_RE = re.compile(r"^(?:<@!?[^<>\s]+>\s*)+")
+_MARKDOWN_EMPHASIS_RE = re.compile(r"(\*\*|__|~~)([^\n]+?)\1")
+_MESSAGE_TYPES = {"C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"}
+
+logger = logging.getLogger(__name__)
+# websockets debug logs include raw Identify/Resume frames with the access token.
+_wire_logger = logging.Logger(f"{__name__}.wire", level=logging.CRITICAL + 1)
+
+
+class QQRequestError(RuntimeError):
+    """A QQ API failure with a credential-free diagnostic."""
+
+
+class QQTokenProvider:
+    """Serialize token refreshes across inbound, outbound, and scheduled work."""
+
+    def __init__(self, app_id: str, app_secret: str, client: httpx.Client) -> None:
+        self._app_id = app_id
+        self._app_secret = app_secret
+        self._client = client
+        self._lock = Lock()
+        self._token = ""
+        self._expires_at = 0.0
+
+    def get_token(self) -> str:
+        with self._lock:
+            now = time.monotonic()
+            if self._token and self._expires_at - now > 60:
+                return self._token
+
+            try:
+                response = self._client.post(
+                    QQ_TOKEN_URL,
+                    json={"appId": self._app_id, "clientSecret": self._app_secret},
+                    follow_redirects=False,
+                )
+                if not response.is_success:
+                    raise QQRequestError(f"QQ token request failed (HTTP {response.status_code})")
+                data = response.json()
+                token = data["access_token"]
+                expires_in = float(data["expires_in"])
+                if not isinstance(token, str) or not token.strip():
+                    raise ValueError
+                if not math.isfinite(expires_in) or expires_in <= 0:
+                    raise ValueError
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError):
+                # Response bodies and underlying transport errors may contain credentials.
+                raise QQRequestError(
+                    "QQ token request failed or returned an invalid token"
+                ) from None
+
+            self._token = token
+            self._expires_at = now + expires_in
+            return token
+
+    def invalidate(self, token: str) -> None:
+        with self._lock:
+            if self._token == token:
+                self._expires_at = 0.0
+
+
+def _defang_url(url: str) -> str:
+    # Keep sentence punctuation and unmatched closing delimiters outside the URL.
+    trimmed = url.rstrip(".,!?;:")
+    while trimmed.endswith((")", "]", "}")):
+        closing = trimmed[-1]
+        opening = {")": "(", "]": "[", "}": "{"}[closing]
+        if trimmed.count(closing) <= trimmed.count(opening):
+            break
+        trimmed = trimmed[:-1]
+    authority, *rest = re.split(r"([/?#])", trimmed.split("://", 1)[1], maxsplit=1)
+    return authority.replace(".", "[.]") + "".join(rest) + url[len(trimmed):]
+
+
+def sanitize_qq_text(text: str, *, sanitize_urls: bool = True) -> str:
+    if not sanitize_urls:
+        return text
+
+    def replace_link(match: re.Match[str]) -> str:
+        label, url = match.groups()
+        safe_url = _URL_RE.sub(lambda bare: _defang_url(bare[0]), url)
+        if not label.strip() or label.strip() in {url, url.split("://", 1)[1]}:
+            return safe_url
+        return f"{label}（{safe_url}）"
+
+    text = _MARKDOWN_LINK_RE.sub(replace_link, text)
+    return _URL_RE.sub(lambda match: _defang_url(match[0]), text)
+
+
+def _card_title(card: dict[str, Any]) -> str:
+    return card.get("header", {}).get("title", {}).get("content", "").strip()
+
+
+def _card_element_text(element: dict[str, Any]) -> list[str]:
+    tag = element.get("tag")
+    if tag in {"markdown", "plain_text", "lark_md"}:
+        content = element.get("content", "").strip()
+        return [content] if content else []
+    if tag == "div":
+        children = [element.get("text")]
+        children.extend(field.get("text") for field in element.get("fields", []))
+    elif tag == "note":
+        children = element.get("elements", [])
+    elif tag == "action":
+        # Preserve source links while omitting Feishu-only callback buttons.
+        return [
+            f"[{action.get('text', {}).get('content', '原文')}]({action['url']})"
+            for action in element.get("actions", [])
+            if action.get("url", "").startswith(("https://", "http://"))
+        ]
+    else:
+        return []
+    return [
+        line for child in children if isinstance(child, dict) for line in _card_element_text(child)
+    ]
+
+
+def render_card_as_qq_text(card: dict[str, Any], *, sanitize_urls: bool = True) -> str:
+    parts = [_card_title(card)]
+    for element in card.get("elements", []):
+        parts.extend(_card_element_text(element))
+    text = "\n\n".join(filter(None, parts))
+    text = _MARKDOWN_EMPHASIS_RE.sub(r"\2", text)
+    return sanitize_qq_text(text, sanitize_urls=sanitize_urls)
+
+
+def split_qq_message(
+    text: str, *, max_chars: int = 1800, max_chunks: int = 4
+) -> list[str]:
+    if max_chars < 1 or max_chunks < 1:
+        raise ValueError("QQ message limits must be positive")
+    remaining = text.strip()
+    chunks = []
+    while len(remaining) > max_chars and len(chunks) < max_chunks - 1:
+        boundary = remaining.rfind("\n\n", 0, max_chars + 1)
+        if boundary <= 0:
+            boundary = remaining.rfind("\n", 0, max_chars + 1)
+        if boundary <= 0:
+            boundary = max_chars
+        chunks.append(remaining[:boundary].rstrip())
+        remaining = remaining[boundary:].lstrip()
+    if len(remaining) > max_chars:
+        notice = "\n…（内容已截断）"
+        if max_chars <= len(notice):
+            notice = "…"
+        remaining = remaining[:max_chars - len(notice)].rstrip() + notice
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+@dataclass
+class QQReplyContext:
+    chat_id: str
+    target_type: str
+    target_openid: str
+    qq_msg_id: str
+    next_seq: int = 1
+    lock: LockType = field(default_factory=Lock, repr=False, compare=False)
+
+
+class QQAPIMessenger:
+    def __init__(
+        self,
+        tokens: QQTokenProvider,
+        client: httpx.Client,
+        attachment_client: httpx.Client,
+        *,
+        api_base: str = QQ_API_BASE,
+        sanitize_urls: bool = True,
+    ) -> None:
+        self._tokens = tokens
+        self._client = client
+        self._attachment_client = attachment_client
+        self._api_base = api_base
+        self._sanitize_urls = sanitize_urls
+        self._lock = Lock()
+        self._replies: OrderedDict[str, QQReplyContext] = OrderedDict()
+        self._attachments: OrderedDict[str, str] = OrderedDict()
+
+    def register_incoming(
+        self, message_id: str, *, chat_id: str, target_type: str, target_openid: str,
+        qq_msg_id: str,
+    ) -> None:
+        with self._lock:
+            self._replies.setdefault(
+                message_id, QQReplyContext(chat_id, target_type, target_openid, qq_msg_id)
+            )
+            self._replies.move_to_end(message_id)
+            if len(self._replies) > _CONTEXT_LIMIT:
+                self._replies.popitem(last=False)
+
+    def register_attachment(self, resource_key: str, url: str) -> None:
+        with self._lock:
+            self._attachments[resource_key] = url
+            self._attachments.move_to_end(resource_key)
+            if len(self._attachments) > _CONTEXT_LIMIT:
+                self._attachments.popitem(last=False)
+
+    def _post(self, target_type: str, openid: str, payload: dict[str, Any]) -> None:
+        endpoint = _MESSAGE_ENDPOINTS[target_type]
+        token = self._tokens.get_token()
+        try:
+            response = self._client.post(
+                f"{self._api_base}/v2/{endpoint}/{quote(openid, safe='')}/messages",
+                headers={"Authorization": f"QQBot {token}"},
+                json=payload,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            raise QQRequestError("QQ message request failed") from None
+        if not response.is_success:
+            if response.status_code == 401:
+                self._tokens.invalidate(token)
+            try:
+                data = response.json()
+                code = data.get("code") if isinstance(data, dict) else None
+            except ValueError:
+                code = None
+            if code in (40054005, "40054005"):
+                raise QQRequestError("QQ rejected the message URL (40054005)")
+            raise QQRequestError(f"QQ message request failed (HTTP {response.status_code})")
+
+    def reply_text(self, message_id: str, text: str) -> None:
+        with self._lock:
+            context = self._replies.get(message_id)
+            if context is None:
+                raise RuntimeError("QQ reply context is unavailable")
+            self._replies.move_to_end(message_id)
+        text = sanitize_qq_text(text, sanitize_urls=self._sanitize_urls)
+        with context.lock:
+            for chunk in split_qq_message(text):
+                seq = context.next_seq
+                context.next_seq += 1
+                self._post(context.target_type, context.target_openid, {
+                    "content": chunk, "msg_type": 0, "msg_id": context.qq_msg_id, "msg_seq": seq,
+                })
+
+    def reply_card(self, message_id: str, card: dict[str, Any]) -> None:
+        title = _card_title(card)
+        if "思考中" in title or title.startswith("⏳"):
+            return
+        self.reply_text(
+            message_id, render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls)
+        )
+
+    def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+        namespace, _, target = chat_id.partition(":")
+        target_type, _, openid = target.partition(":")
+        if namespace != "qq" or target_type not in _MESSAGE_ENDPOINTS or not openid.strip():
+            raise ValueError("Invalid QQ chat ID")
+        text = render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls)
+        for chunk in split_qq_message(text):
+            self._post(target_type, openid, {"content": chunk, "msg_type": 0})
+
+    def download_message_resource(
+        self, message_id: str, file_key: str, *, resource_type: str = "file",
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> bytes:
+        if max_bytes < 0:
+            raise IngestError("Invalid QQ attachment download size limit")
+        with self._lock:
+            url = self._attachments.get(file_key)
+            if url is None:
+                raise IngestError("QQ attachment URL is unavailable")
+            self._attachments.move_to_end(file_key)
+        if url.startswith("//"):
+            url = f"https:{url}"
+        if _parse_url(url).scheme != "https":
+            raise IngestError("QQ attachments require HTTPS")
+        target, address = _resolve_public_url(url, None)
+        # Pin the checked IP and retain Host and TLS verification for the original hostname.
+        headers = {
+            "Host": target.netloc.decode("ascii"), "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+        extensions = {"sni_hostname": target.raw_host.decode("ascii").removesuffix(".")}
+        try:
+            with self._attachment_client.stream(
+                "GET", target.copy_with(host=address), headers=headers, extensions=extensions,
+                follow_redirects=False, auth=None,
+            ) as response:
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise IngestError("QQ attachment response must be uncompressed")
+                length = response.headers.get("content-length", "").lstrip("0")
+                if length.isascii() and length.isdecimal() and (
+                    len(length) > len(str(max_bytes)) or int(length) > max_bytes
+                ):
+                    raise IngestError("QQ attachment exceeds the download size limit")
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(body) + len(chunk) > max_bytes:
+                        raise IngestError("QQ attachment exceeds the download size limit")
+                    body.extend(chunk)
+                return bytes(body)
+        except httpx.HTTPError:
+            raise IngestError("Could not download QQ attachment") from None
+
+
+def _string(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+class QQBotService:
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        messenger: QQAPIMessenger,
+        *,
+        vault: MarkdownVault | None = None,
+        router: ModelRouter | None = None,
+        embed_provider: EmbeddingProvider | None = None,
+    ) -> None:
+        self._messenger = messenger
+        self._service = FeishuBotService(
+            db, settings, messenger, vault=vault, router=router, embed_provider=embed_provider,
+            admin_open_ids=settings.qq_admin_open_id_set,
+            digest_chat_setting_key=QQ_DIGEST_CHAT_KEY,
+            default_chat_id="", chat_filter=lambda cid: cid.startswith("qq:"),
+            prefer_passive_replies=True,
+        )
+
+    async def handle_event(self, event_type: str, payload: dict[str, Any]) -> bool:
+        if event_type not in _MESSAGE_TYPES:
+            return False
+        author = payload.get("author")
+        author = author if isinstance(author, dict) else {}
+        if event_type == "C2C_MESSAGE_CREATE":
+            sender = _string(author.get("user_openid")) or _string(author.get("id"))
+            target_type, target_openid, prefix = "c2c", sender, QQ_C2C_PREFIX
+        else:
+            sender = _string(author.get("member_openid")) or _string(author.get("id"))
+            target_type = "group"
+            target_openid = _string(payload.get("group_openid"))
+            prefix = QQ_GROUP_PREFIX
+        qq_msg_id = _string(payload.get("id"))
+        if not qq_msg_id or not target_openid:
+            return False
+
+        chat_id = f"{prefix}{target_openid}"
+        message_id = f"qq:{qq_msg_id}"
+        text = _QQ_MENTION_RE.sub("", _string(payload.get("content"))).strip()
+        self._messenger.register_incoming(
+            message_id, chat_id=chat_id, target_type=target_type, target_openid=target_openid,
+            qq_msg_id=qq_msg_id,
+        )
+        metadata = {"chat_id": chat_id, "message_id": message_id, "sender_open_id": sender}
+        attachments = payload.get("attachments")
+        document = None
+        if isinstance(attachments, list):
+            for index, attachment in enumerate(attachments):
+                if not isinstance(attachment, dict) or not (url := _string(attachment.get("url"))):
+                    continue
+                name = _string(attachment.get("filename"))
+                mime = _string(attachment.get("content_type")).lower()
+                key = f"{message_id}:attachment:{index}"
+                if mime.startswith("image/") or name.lower().endswith(_IMAGE_SUFFIXES):
+                    self._messenger.register_attachment(key, url)
+                    return await self._service.handle_image_message(
+                        image_key=key, prompt=text, **metadata,
+                    )
+                if document is None and name.lower().endswith(_DOCUMENT_SUFFIXES):
+                    document = (key, name, url)
+        if document is not None:
+            key, name, url = document
+            self._messenger.register_attachment(key, url)
+            return await self._service.handle_file_message(file_key=key, file_name=name, **metadata)
+        return await self._service.handle_text_message(text=text, **metadata)
+
+    async def drain(self) -> None:
+        await self._service.drain()
+
+
+class QQWebSocketClient:
+    def __init__(
+        self,
+        tokens: QQTokenProvider,
+        client: httpx.Client,
+        service: QQBotService,
+        *,
+        api_base: str = QQ_API_BASE,
+    ) -> None:
+        self._tokens = tokens
+        self._client = client
+        self._service = service
+        self._api_base = api_base
+        self._session_id = ""
+        self._last_seq: int | None = None
+        self._retry_delay = 1
+        self._event_tasks: set[asyncio.Task[None]] = set()
+
+    def _get_gateway(self, token: str) -> str:
+        try:
+            response = self._client.get(
+                f"{self._api_base}/gateway",
+                headers={"Authorization": f"QQBot {token}"},
+                follow_redirects=False,
+            )
+            if response.status_code == 401:
+                self._tokens.invalidate(token)
+            if not response.is_success:
+                raise QQRequestError(f"QQ gateway request failed (HTTP {response.status_code})")
+            url = response.json()["url"]
+            if isinstance(url, str):
+                parsed = urlsplit(url)
+                if parsed.scheme == "wss" and parsed.hostname and parsed.username is None:
+                    return url
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            pass
+        raise QQRequestError("QQ gateway request failed or returned an invalid WebSocket URL")
+
+    async def _handle_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        try:
+            await self._service.handle_event(event_type, payload)
+        except Exception:
+            logger.exception("QQ message processing failed")
+
+    def _dispatch(self, frame: dict[str, Any]) -> None:
+        seq = frame.get("s")
+        if type(seq) is int:
+            self._last_seq = seq
+        event_type, payload = frame.get("t"), frame.get("d")
+        if not isinstance(payload, dict):
+            return
+        if event_type == "READY":
+            self._session_id = _string(payload.get("session_id"))
+            self._retry_delay = 1
+            logger.info("QQ gateway ready")
+        elif event_type == "RESUMED":
+            self._retry_delay = 1
+            logger.info("QQ gateway resumed")
+        elif isinstance(event_type, str) and event_type in _MESSAGE_TYPES:
+            task = asyncio.create_task(self._handle_event(event_type, payload))
+            self._event_tasks.add(task)
+            task.add_done_callback(self._event_tasks.discard)
+
+    def _reset_session(self) -> None:
+        self._session_id = ""
+        self._last_seq = None
+
+    async def _heartbeat(
+        self, socket: ClientConnection, interval: float, acknowledged: asyncio.Event,
+    ) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            if not acknowledged.is_set():
+                raise TimeoutError("QQ gateway heartbeat was not acknowledged")
+            acknowledged.clear()
+            await socket.send(json.dumps({"op": 1, "d": self._last_seq}))
+
+    async def _receive(self, socket: ClientConnection, acknowledged: asyncio.Event) -> None:
+        while True:
+            frame = json.loads(await socket.recv())
+            match frame["op"]:
+                case 0:
+                    self._dispatch(frame)
+                case 1:
+                    await socket.send(json.dumps({"op": 1, "d": self._last_seq}))
+                case 7:
+                    return
+                case 9:
+                    if frame.get("d") is not True:
+                        self._reset_session()
+                    return
+                case 11:
+                    acknowledged.set()
+
+    async def _connect_once(self, connect: Callable[..., Any]) -> None:
+        token = await asyncio.to_thread(self._tokens.get_token)
+        gateway_url = await asyncio.to_thread(self._get_gateway, token)
+        async with connect(gateway_url, close_timeout=3, logger=_wire_logger) as socket:
+            hello = json.loads(await asyncio.wait_for(socket.recv(), timeout=15))
+            if hello["op"] != 10:
+                raise ValueError("QQ gateway did not send Hello")
+            interval = float(hello["d"]["heartbeat_interval"]) / 1000
+            if interval <= 0 or not math.isfinite(interval):
+                raise ValueError("QQ gateway sent an invalid heartbeat interval")
+
+            auth = f"QQBot {token}"
+            if self._session_id and self._last_seq is not None:
+                handshake = {
+                    "op": 6,
+                    "d": {"token": auth, "session_id": self._session_id, "seq": self._last_seq},
+                }
+            else:
+                handshake = {
+                    "op": 2,
+                    "d": {"token": auth, "intents": QQ_INTENTS_GROUP_AND_C2C, "shard": [0, 1]},
+                }
+            await socket.send(json.dumps(handshake))
+            acknowledged = asyncio.Event()
+            acknowledged.set()
+            heartbeat = asyncio.create_task(self._heartbeat(socket, interval, acknowledged))
+            receiver = asyncio.create_task(self._receive(socket, acknowledged))
+            tasks = (heartbeat, receiver)
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def run_forever(self, *, connect: Callable[..., Any] | None = None) -> None:
+        from websockets.exceptions import ConnectionClosed, WebSocketException
+
+        if connect is None:
+            from websockets import connect
+
+        try:
+            while True:
+                try:
+                    await self._connect_once(connect)
+                except ConnectionClosed as error:
+                    code = error.rcvd.code if error.rcvd else None
+                    if code in {4006, 4007, 4009} or (code is not None and 4900 <= code <= 4913):
+                        self._reset_session()
+                    logger.warning("QQ gateway closed (code %s)", code)
+                except QQRequestError as error:
+                    logger.warning("%s", error)
+                except (
+                    OSError, TimeoutError, WebSocketException,
+                    ValueError, TypeError, KeyError, OverflowError,
+                ) as error:
+                    logger.warning("QQ gateway disconnected (%s)", type(error).__name__)
+                delay = self._retry_delay
+                self._retry_delay = min(delay * 2, 30)
+                await asyncio.sleep(delay)
+        finally:
+            await asyncio.gather(*self._event_tasks)
+            await self._service.drain()
+
+
+async def _run_heartbeat(
+    heartbeat: Heartbeat, service: FeishuBotService, interval: int,
+) -> None:
+    from xclaw.pipeline.heartbeat import HeartbeatBusy
+
+    async def deliver(result: DigestResult) -> None:
+        try:
+            if result.notes:
+                await asyncio.to_thread(service.push_digest, result)
+            elif result.source_errors:
+                await asyncio.to_thread(service.push_source_alerts, result)
+        except Exception:
+            logger.exception("QQ digest delivery failed for run %s", result.run_id)
+
+    while True:
+        try:
+            await heartbeat.run_forever(
+                interval_minutes=interval, on_result=deliver, handle_signals=False,
+                lock_between_runs=False,
+            )
+            return
+        except HeartbeatBusy:
+            logger.warning("QQ Heartbeat workspace is busy. Retrying in %s minute(s).", interval)
+            await asyncio.sleep(interval * 60)
+
+
+async def _serve_qq(
+    settings: Settings,
+    db: Database,
+    vault: MarkdownVault,
+    heartbeat: Heartbeat | None,
+    interval_minutes: int | None,
+    connect: Callable[..., Any],
+) -> None:
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    received_signal = None
+
+    def stop(signum: signal.Signals) -> None:
+        nonlocal received_signal
+        if received_signal is None:
+            received_signal = signum
+            task.cancel()
+
+    handlers = {}
+    if current_thread() is main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.getsignal(sig)
+            loop.add_signal_handler(sig, stop, sig)
+
+    try:
+        async with configured_embeddings(settings, db) as provider:
+            with (
+                httpx.Client(timeout=settings.http_timeout_seconds) as client,
+                httpx.Client(timeout=settings.http_timeout_seconds, trust_env=False) as attachments,
+            ):
+                tokens = QQTokenProvider(
+                    settings.qq_app_id.strip(), settings.qq_app_secret.strip(), client
+                )
+                api_base = QQ_SANDBOX_API_BASE if settings.qq_sandbox else QQ_API_BASE
+                messenger = QQAPIMessenger(
+                    tokens, client, attachments, api_base=api_base,
+                    sanitize_urls=settings.qq_sanitize_urls,
+                )
+                service = QQBotService(
+                    db, settings, messenger, embed_provider=provider, vault=vault,
+                )
+                gateway = QQWebSocketClient(tokens, client, service, api_base=api_base)
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(gateway.run_forever(connect=connect))
+                    tasks.create_task(service._service._watch_scheduler.run_forever())
+                    if heartbeat is not None:
+                        interval = interval_minutes or settings.heartbeat_interval_minutes
+                        tasks.create_task(_run_heartbeat(heartbeat, service._service, interval))
+    except asyncio.CancelledError:
+        if received_signal is None:
+            raise
+    finally:
+        for sig, previous in handlers.items():
+            loop.remove_signal_handler(sig)
+            signal.signal(sig, previous)
+
+
+def run_qq_bot(
+    settings: Settings,
+    db: Database,
+    vault: MarkdownVault,
+    *,
+    with_heartbeat: bool = False,
+    interval_minutes: int | None = None,
+) -> None:
+    """Run the QQ Gateway, watch scheduler, and optional collection Heartbeat."""
+    if not settings.qq_app_id.strip() or not settings.qq_app_secret.strip():
+        raise ValueError(
+            "Configure XCLAW_QQ_APP_ID and XCLAW_QQ_APP_SECRET in .env to run `xclaw serve-qq`."
+        )
+    if interval_minutes is not None and (not with_heartbeat or interval_minutes < 1):
+        raise ValueError("A positive --interval requires --with-heartbeat.")
+
+    # Fail before starting the scheduler if the optional transport is unavailable.
+    from websockets import connect
+
+    heartbeat = None
+    if with_heartbeat:
+        from xclaw.pipeline.heartbeat import Heartbeat
+
+        heartbeat = Heartbeat(db, vault, settings)
+    asyncio.run(_serve_qq(settings, db, vault, heartbeat, interval_minutes, connect))

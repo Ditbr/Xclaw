@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 PROFILE_OVERRIDE_KEY = "profile_override"
 FEISHU_DIGEST_CHAT_KEY = "feishu_digest_chat_id"
+QQ_DIGEST_CHAT_KEY = "qq_digest_chat_id"
 FEISHU_REPLY_PREFIX_KEY = "feishu_reply_prefix"
 
 
@@ -94,9 +95,20 @@ class Settings(BaseSettings):
     feishu_reply_prefix: str = ""
     feishu_admin_open_ids: str = ""
 
+    # QQ Official Bot
+    qq_app_id: str = ""
+    qq_app_secret: str = Field(default="", repr=False)
+    qq_sandbox: bool = False
+    qq_admin_open_ids: str = ""
+    qq_sanitize_urls: bool = True
+
     @property
     def admin_open_id_set(self) -> frozenset[str]:
         return frozenset(filter(None, map(str.strip, self.feishu_admin_open_ids.split(","))))
+
+    @property
+    def qq_admin_open_id_set(self) -> frozenset[str]:
+        return frozenset(filter(None, map(str.strip, self.qq_admin_open_ids.split(","))))
 
     @property
     def db_path(self) -> Path:

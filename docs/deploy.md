@@ -49,6 +49,19 @@ docker compose --profile feishu logs --tail 100 bot
 
 Both services use the same image and host workspace. The bot runs Heartbeat, so use a single bot replica for the workspace. To apply changes to `.env`, rerun `up -d --force-recreate` with the same profiles. Use `docker compose --profile feishu config --quiet` to validate both services without printing resolved credentials.
 
+## QQ Official Bot (WebSocket)
+
+1. Create a bot in the QQ Open Platform, enable QQ direct messages and group @mentions, and confirm that the app has WebSocket Gateway access. Copy its AppID and AppSecret into `XCLAW_QQ_APP_ID` and `XCLAW_QQ_APP_SECRET` in `.env`. Add the deployment host’s public egress IP to the production bot’s IP whitelist. For sandbox testing, set `XCLAW_QQ_SANDBOX=true` and configure the test accounts and groups in the platform console. [QQ Open Platform](https://q.qq.com/) · [Tencent setup guide](https://bot.q.qq.com/wiki/)
+2. Set `XCLAW_QQ_ADMIN_OPEN_IDS` to a comma-separated list of QQ sender open IDs to restrict admin commands. An empty list allows every QQ sender. `XCLAW_QQ_SANITIZE_URLS=true` defangs outgoing links by default. Set it to `false` if your bot’s URL configuration allows the links you send. [Tencent message API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)
+3. Start both channels from the same checkout.
+
+   ```bash
+   docker compose --profile feishu --profile qq up -d --build
+   docker compose --profile feishu --profile qq logs --tail 100 bot bot-qq
+   ```
+
+Both channels use the same SQLite database and Obsidian Vault. Run `/bind` in each channel to set its own digest destination. Conversation history and personal memory still follow their chat and sender IDs. The Compose setup runs the collection Heartbeat in Feishu. For QQ-only local operation, install the QQ extra with `uv sync --extra qq --extra llm` and run `xclaw serve-qq`. Add `--with-heartbeat` to run collection on the QQ service. Tencent currently restricts proactive QQ messages, so scheduled QQ reminders and digest pushes may be rejected. Use `/digest` or `/runjob <ID>` in QQ to get the results as replies. [Tencent message API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)
+
 ## 阿里云上海 ECS + 宝塔面板（Baota Panel）
 
 ### Upload and start the Compose project

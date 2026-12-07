@@ -102,7 +102,7 @@ Prepare writable `data/` and `vault/` directories once. The [deployment guide](d
 docker compose up -d
 ```
 
-The dashboard is published at `127.0.0.1:8000`. To include the bot after configuring Feishu credentials, run `docker compose --profile feishu up -d`. The [deployment guide](docs/deploy.md) covers Aliyun Shanghai, 宝塔面板, proxy access and backups.
+The dashboard is published at `127.0.0.1:8000`. To include the Feishu bot and/or QQ Official Bot (`q.qq.com` WebSocket v2), run `docker compose --profile feishu up -d` or `docker compose --profile feishu --profile qq up -d` (CLI: `xclaw serve-qq`). The [deployment guide](docs/deploy.md) covers Aliyun Shanghai, QQ bot setup, 宝塔面板, proxy access and backups.
 
 ### Feishu
 
@@ -146,7 +146,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **441 passed**. Ruff is clean.
+The offline suite reports **470 passed**. Ruff is clean.
 
 ```bash
 .venv/bin/pytest -q

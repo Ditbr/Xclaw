@@ -31,7 +31,7 @@ lock.write_text(
 PY
     export UV_DEFAULT_INDEX="$PYPI_INDEX_URL"
 fi
-uv sync --frozen --no-dev --extra llm --extra vec --extra feishu --extra web --no-editable
+uv sync --frozen --no-dev --extra llm --extra vec --extra feishu --extra qq --extra web --no-editable
 SH
 
 RUN groupadd --gid 10001 xclaw \
