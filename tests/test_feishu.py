@@ -555,7 +555,7 @@ async def test_assistant_only_persists_delivered_turns_with_chat_ids(workspace, 
     messenger = Messenger()
     service = FeishuBotService(db, settings, messenger, router=router)
     assert await service.handle_text_message(chat_id="chat", message_id="1", text="first")
-    assert "暂时无法完成回答" in messenger.texts[-1][1]
+    assert messenger.texts[-1] == ("1", "生成内容过长被截断，请尝试分段或精简要求后重试。")
 
     def failed_delivery(message_id, card):
         raise RuntimeError("delivery failed")
@@ -688,8 +688,25 @@ async def test_thinking_card_finishes_with_error_if_agent_fails(workspace, monke
     assert messenger.replies == [("incoming", feishu.build_thinking_card())]
     [(message_id, card)] = messenger.patches
     assert message_id == "om_placeholder"
-    assert [e["content"] for e in card["elements"]] == ["前缀", "暂时无法完成回答，请稍后重试。"]
+    assert [e["content"] for e in card["elements"]] == [
+        "前缀", "生成内容过长被截断，请尝试分段或精简要求后重试。",
+    ]
     assert not messenger.texts
+    assert not db.list_recent_chat_messages("chat")
+
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("Model response TIMED OUT", "模型响应超时，请稍后重试或简化请求。"),
+    ("Maximum model steps reached", "暂时无法完成回答，请稍后重试。"),
+])
+async def test_feishu_replies_with_agent_stop_message(workspace, monkeypatch, reason, expected):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+    monkeypatch.setattr(service, "_run_agent", AsyncMock(side_effect=feishu.AgentStop(reason)))
+
+    assert await service.handle_text_message(chat_id="chat", message_id="incoming", text="Hi")
+    assert messenger.texts == [("incoming", expected)]
     assert not db.list_recent_chat_messages("chat")
 
 

@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from openai.types.chat import (
-    ChatCompletionChunk,
-    ChatCompletionMessageParam,
-    ChatCompletionToolParam,
-)
+if TYPE_CHECKING:
+    from openai.types.chat import (
+        ChatCompletionChunk,
+        ChatCompletionMessageParam,
+        ChatCompletionToolParam,
+    )
 
-from xclaw.agent.context import ContextManager
-from xclaw.llm.router import CompletionOptions, ModelRouter, ModelTier
-from xclaw.tools.registry import ToolRegistry
+    from xclaw.agent.context import ContextManager
+    from xclaw.llm.router import CompletionOptions, ModelRouter, ModelTier
+    from xclaw.tools.registry import ToolRegistry
 
 SYSTEM_PROMPT = (
     "You are Xclaw, a local knowledge-base assistant. Use search_knowledge when asked about "
@@ -35,7 +37,7 @@ SYSTEM_PROMPT = (
     "If a tool fails, correct the arguments or use a different approach."
 )
 MIN_COMPLETION_TOKENS = 64
-MAX_COMPLETION_TOKENS = 4096
+MAX_COMPLETION_TOKENS = 16384
 MAX_PARALLEL_TOOLS = 4
 
 
@@ -95,7 +97,7 @@ class ModelStep:
             message["tool_calls"] = [
                 self.calls[index].as_function() for index in sorted(self.calls)
             ]
-        return cast(ChatCompletionMessageParam, message)
+        return cast("ChatCompletionMessageParam", message)
 
 
 @dataclass(frozen=True)
@@ -121,15 +123,21 @@ class AgentLoop:
         system_prompt: str | None = None,
         initial_history: list[list[ChatCompletionMessageParam]] | None = None,
         finalize_on_last_step: bool = False,
+        step_timeout_seconds: float | None = None,
     ) -> None:
         if max_steps < 1 or token_budget < 1:
             raise ValueError("Agent limits must be positive")
+        if step_timeout_seconds is not None and (
+            not math.isfinite(step_timeout_seconds) or step_timeout_seconds <= 0
+        ):
+            raise ValueError("step_timeout_seconds must be finite and positive")
         self._router = router
         self._context = context
         self._tier = tier
         self._max_steps = max_steps
         self._token_budget = token_budget
         self._finalize_on_last_step = finalize_on_last_step
+        self._step_timeout_seconds = step_timeout_seconds
         self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
         self._history = deepcopy(initial_history) if initial_history is not None else []
 
@@ -188,13 +196,18 @@ class AgentLoop:
             if request_tools:
                 options["tools"] = request_tools
             step = ModelStep()
-            async with self._router.stream(
-                messages, tier=self._tier, run_id=run_id, **options
-            ) as chunks:
-                async for chunk in chunks:
-                    text = step.append(chunk)
-                    if text and on_text is not None:
-                        on_text(text)
+            try:
+                async with asyncio.timeout(self._step_timeout_seconds), self._router.stream(
+                    messages, tier=self._tier, run_id=run_id, **options
+                ) as chunks:
+                    async for chunk in chunks:
+                        text = step.append(chunk)
+                        if text and on_text is not None:
+                            on_text(text)
+            except TimeoutError as error:
+                if self._step_timeout_seconds is None:
+                    raise
+                raise AgentStop("Model response timed out") from error
             remaining -= (
                 step.tokens if step.tokens is not None else estimated + _size(step.message())
             )
@@ -215,7 +228,7 @@ class AgentLoop:
                 self._history.append(
                     [
                         cast(
-                            ChatCompletionMessageParam,
+                            "ChatCompletionMessageParam",
                             {
                                 key: value
                                 for key, value in message.items()

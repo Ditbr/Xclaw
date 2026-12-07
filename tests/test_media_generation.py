@@ -375,7 +375,71 @@ async def test_media_tools_limit_parallel_calls_per_turn(settings, monkeypatch):
     assert len(list((settings.data_dir / "generated").iterdir())) == 5
 
 
-async def test_media_tools_return_clean_errors(settings):
+@pytest.mark.parametrize(("tool", "args", "limit"), [
+    ("generate_image", {"prompt": "cat"}, 2),
+    ("generate_file", {"filename": "cat.md", "content": "cat"}, 3),
+])
+async def test_media_tools_retry_failed_delivery_without_spending_success_quota(
+    settings, monkeypatch, tool, args, limit,
+):
+    generate = AsyncMock(return_value=GeneratedImage(b"image", "image/png", "generated.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    send = AsyncMock(side_effect=[RuntimeError("temporary failure"), *([None] * limit)])
+    registry = ToolRegistry()
+    media.register_media_tools(
+        registry, settings=settings, db=None, on_send_image=send, on_send_file=send,
+    )
+
+    results = await asyncio.gather(*[registry.call(tool, args) for _ in range(limit + 1)])
+    assert sum(result["ok"] for result in results) == limit
+    assert [result["error"] for result in results if not result["ok"]] == [
+        "Could not deliver the generated attachment in this chat",
+    ]
+    assert await registry.call(tool, args) == {
+        "ok": False,
+        "error": f"Only {limit} {tool.removeprefix('generate_')}s can be generated per turn",
+    }
+    assert send.await_count == limit + 1
+
+
+@pytest.mark.parametrize(("kind", "args", "invalid", "limit"), [
+    ("image", {"prompt": "cat"}, [{"size": "invalid"}, {"prompt": "   "}], 4),
+    ("file", {"filename": "cat.md", "content": "cat"}, [{"filename": "bad.exe"}], 6),
+])
+async def test_media_tools_retry_limit_excludes_invalid_arguments(
+    settings, monkeypatch, kind, args, invalid, limit,
+):
+    generate = AsyncMock(side_effect=ValueError("Image generation provider request failed"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    send = AsyncMock(side_effect=RuntimeError("temporary delivery failure"))
+    registry = ToolRegistry()
+    media.register_media_tools(
+        registry, settings=settings, db=None, on_send_image=send, on_send_file=send,
+    )
+    tool = f"generate_{kind}"
+
+    for _ in range(limit):
+        for overrides in invalid:
+            result = await registry.call(tool, args | overrides)
+            assert not result["ok"]
+            assert result["error"].startswith(("Unsupported", "Image prompt must contain"))
+    generate.assert_not_awaited()
+    send.assert_not_awaited()
+
+    error = (
+        "Image generation provider request failed" if kind == "image"
+        else "Could not deliver the generated attachment in this chat"
+    )
+    for _ in range(limit):
+        assert await registry.call(tool, args) == {"ok": False, "error": error}
+    assert await registry.call(tool, args) == {
+        "ok": False,
+        "error": f"{kind.capitalize()} generation retry limit reached for this turn",
+    }
+    assert (generate if kind == "image" else send).await_count == limit
+
+
+async def test_media_tools_return_clean_errors(settings, caplog):
     settings.l1_api_key = ""
     registry = ToolRegistry()
     media.register_media_tools(
@@ -394,3 +458,5 @@ async def test_media_tools_return_clean_errors(settings):
         "ok": False,
         "error": "Could not deliver the generated attachment in this chat",
     }
+    assert "Could not deliver generated attachment (RuntimeError)" in caplog.messages
+    assert "private response body" not in caplog.text

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -164,12 +165,64 @@ async def test_agent_hydrates_copied_history_and_uses_custom_prompt(tmp_path: Pa
 async def test_agent_omits_empty_tool_list(tmp_path: Path) -> None:
     pytest.importorskip("openai")
     from xclaw.agent.context import ContextManager
-    from xclaw.agent.loop import AgentLoop
+    from xclaw.agent.loop import MAX_COMPLETION_TOKENS, AgentLoop
 
     model = ScriptedRouter([[choice({"content": "Hello"}, "stop")]])
     reply = await AgentLoop(model, ContextManager(tmp_path)).run("Hi", ToolRegistry())
     assert reply.text == "Hello"
     assert "tools" not in model.requests[0][1]
+    assert model.requests[0][1]["max_tokens"] == MAX_COMPLETION_TOKENS == 16384
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("-inf"), float("nan")])
+def test_agent_validates_step_timeout(tmp_path: Path, timeout: float) -> None:
+    from xclaw.agent.context import ContextManager
+    from xclaw.agent.loop import AgentLoop
+
+    with (
+        ContextManager(tmp_path) as context,
+        pytest.raises(ValueError, match="step_timeout_seconds must be finite and positive"),
+    ):
+        AgentLoop(ScriptedRouter([]), context, step_timeout_seconds=timeout)
+
+
+@pytest.mark.parametrize("stall_on_entry", [True, False])
+async def test_agent_times_out_and_closes_stalled_stream(tmp_path: Path, stall_on_entry) -> None:
+    pytest.importorskip("openai")
+    from xclaw.agent.context import ContextManager
+    from xclaw.agent.loop import AgentLoop, AgentStop
+
+    entered = asyncio.Event()
+    cleared = asyncio.Event()
+    stall = asyncio.Event()
+
+    class StalledRouter(ScriptedRouter):
+        @asynccontextmanager
+        async def stream(self, messages, **kwargs):
+            async with super().stream(messages, **kwargs) as original:
+                async def chunks():
+                    async for chunk in original:
+                        yield chunk
+                    await stall.wait()
+
+                try:
+                    entered.set()
+                    if stall_on_entry:
+                        await stall.wait()
+                    yield chunks()
+                finally:
+                    cleared.set()
+
+    router = StalledRouter([[choice({"content": "Partial response"})]])
+    rendered = []
+    with ContextManager(tmp_path) as context:
+        agent = AgentLoop(router, context, step_timeout_seconds=0.01)
+        async with asyncio.timeout(1):
+            with pytest.raises(AgentStop, match="^Model response timed out$"):
+                await agent.run("Hi", ToolRegistry(), on_text=rendered.append)
+
+    assert entered.is_set() and cleared.is_set()
+    assert rendered == ([] if stall_on_entry else ["Partial response"])
 
 
 @pytest.mark.parametrize("finalize", [True, False])

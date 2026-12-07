@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import Field
 
+from xclaw.agent.loop import AgentLoop, AgentStop
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
 from xclaw.channels.math_format import format_math_for_chat
 from xclaw.config import (
@@ -107,7 +108,7 @@ _MAX_SEEN_MESSAGES = 1000
 _CARD_MARKDOWN_LIMIT = 3500
 _AGENT_REPLY_TITLE = "🦞 Xclaw 助手"
 _REPLY_PREFIX_MAX_LENGTH = 200
-_FEISHU_AGENT_TOKEN_BUDGET = 80_000
+_FEISHU_AGENT_TOKEN_BUDGET = 120_000
 _FEISHU_AGENT_MAX_STEPS = 8
 _THINKING_PATCH_INTERVAL = 1.5
 _IMAGE_PATCH_INTERVAL = 1.0
@@ -852,6 +853,7 @@ class FeishuBotService:
         self._digest_chat_setting_key = digest_chat_setting_key
         self._default_chat_id = default_chat_id
         self._prefer_passive_replies = prefer_passive_replies
+        self._channel_name = channel_name
         self._reply_prefix_setting_key = reply_prefix_setting_key
         self._default_reply_prefix = default_reply_prefix
         self._assistant_prompt = (
@@ -1625,9 +1627,15 @@ class FeishuBotService:
                 on_tool=on_tool if progress_enabled else None,
             )
             answered = True
-        except Exception:
-            logger.exception("Feishu assistant turn failed")
+        except Exception as error:
+            logger.exception("%s assistant turn failed", self._channel_name)
             text = "暂时无法完成回答，请稍后重试。"
+            if isinstance(error, AgentStop):
+                reason = str(error).lower()
+                if "timed out" in reason:
+                    text = "模型响应超时，请稍后重试或简化请求。"
+                elif "ended with length" in reason:
+                    text = "生成内容过长被截断，请尝试分段或精简要求后重试。"
         finally:
             progress_enabled = False
             # Wait for the SDK call in the worker thread before replacing the card.
@@ -1683,7 +1691,6 @@ class FeishuBotService:
         on_tool: Callable[[str, str], None] | None = None,
     ) -> str:
         from xclaw.agent.context import ContextManager
-        from xclaw.agent.loop import AgentLoop
 
         history: list[list[ChatCompletionMessageParam]] = []
         if chat_id:
@@ -1783,6 +1790,7 @@ class FeishuBotService:
                     system_prompt=f"{prompt}\n{current_time}\n{search_status}",
                     initial_history=history,
                     finalize_on_last_step=True,
+                    step_timeout_seconds=max(120.0, self._settings.llm_timeout_seconds * 2),
                 )
                 return (await agent.run(question, registry, on_tool=on_tool, run_id=run_id)).text
 

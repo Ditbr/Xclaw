@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import csv
-from collections.abc import Awaitable, Callable
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from xclaw.llm.image_gen import generate_image_bytes
+from xclaw.llm.image_gen import generate_image_bytes, validate_image_request
 from xclaw.pipeline.export import (
     build_export_bytes,
     sanitize_export_filename,
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
     from xclaw.storage.db import Database
 
 SendMedia = Callable[[bytes, str], Awaitable[None]]
+logger = logging.getLogger(__name__)
 
 
 class ImageArguments(BaseModel):
@@ -40,6 +43,47 @@ class FileArguments(BaseModel):
     format: str = ""
 
 
+class _MediaQuota:
+    def __init__(self, kind: str, success_limit: int, attempt_limit: int) -> None:
+        self._kind = kind
+        self._success_limit = success_limit
+        self._attempt_limit = attempt_limit
+        self._sent = 0
+        self._attempts = 0
+        self._in_flight = 0
+        self._condition = asyncio.Condition()
+
+    @asynccontextmanager
+    async def attempt(self) -> AsyncIterator[None]:
+        async with self._condition:
+            # Reserve a possible delivery for each in-flight attempt.
+            await self._condition.wait_for(
+                lambda: self._sent >= self._success_limit
+                or self._attempts >= self._attempt_limit
+                or self._sent + self._in_flight < self._success_limit
+            )
+            if self._sent >= self._success_limit:
+                raise ToolError(
+                    f"Only {self._success_limit} {self._kind}s can be generated per turn"
+                )
+            if self._attempts >= self._attempt_limit:
+                raise ToolError(
+                    f"{self._kind.capitalize()} generation retry limit reached for this turn"
+                )
+            self._attempts += 1
+            self._in_flight += 1
+        sent = False
+        try:
+            yield
+            sent = True
+        finally:
+            async with self._condition:
+                self._in_flight -= 1
+                if sent:
+                    self._sent += 1
+                self._condition.notify_all()
+
+
 def register_media_tools(
     registry: ToolRegistry,
     *,
@@ -49,9 +93,6 @@ def register_media_tools(
     on_send_file: SendMedia | None,
     run_id: str = "",
 ) -> None:
-    image_attempts = 0
-    file_attempts = 0
-
     async def save_and_send(
         data: bytes,
         filename: str,
@@ -65,28 +106,31 @@ def register_media_tools(
             raise ToolError("Could not save the generated attachment") from None
         try:
             await send(data, filename)
-        except Exception:
+        except Exception as error:
+            logger.warning("Could not deliver generated attachment (%s)", type(error).__name__)
             raise ToolError("Could not deliver the generated attachment in this chat") from None
 
     if on_send_image is not None:
         send_image = on_send_image
+        image_quota = _MediaQuota("image", success_limit=2, attempt_limit=4)
 
         async def image(args: ImageArguments) -> dict[str, str | int]:
-            nonlocal image_attempts
-            if image_attempts >= 2:
-                raise ToolError("Only 2 images can be generated per turn")
-            image_attempts += 1
             try:
-                result = await generate_image_bytes(
-                    args.prompt,
-                    size=args.size,
-                    settings=settings,
-                    db=db,
-                    run_id=run_id,
-                )
+                prompt = validate_image_request(args.prompt, args.size)
             except ValueError as error:
                 raise ToolError(str(error)) from None
-            await save_and_send(result.data, result.filename, send_image)
+            async with image_quota.attempt():
+                try:
+                    result = await generate_image_bytes(
+                        prompt,
+                        size=args.size,
+                        settings=settings,
+                        db=db,
+                        run_id=run_id,
+                    )
+                except ValueError as error:
+                    raise ToolError(str(error)) from None
+                await save_and_send(result.data, result.filename, send_image)
             return {
                 "status": "sent",
                 "filename": result.filename,
@@ -104,23 +148,24 @@ def register_media_tools(
 
     if on_send_file is not None:
         send_file = on_send_file
+        file_quota = _MediaQuota("file", success_limit=3, attempt_limit=6)
 
         async def file(args: FileArguments) -> dict[str, str | int]:
-            nonlocal file_attempts
-            if file_attempts >= 3:
-                raise ToolError("Only 3 files can be generated per turn")
             try:
                 filename, extension = sanitize_export_filename(args.filename, args.format)
-                file_attempts += 1
-                data = await asyncio.to_thread(
-                    build_export_bytes,
-                    args.content,
-                    extension,
-                    title=args.title,
-                )
-            except (ValueError, csv.Error) as error:
+            except ValueError as error:
                 raise ToolError(str(error)) from None
-            await save_and_send(data, filename, send_file)
+            async with file_quota.attempt():
+                try:
+                    data = await asyncio.to_thread(
+                        build_export_bytes,
+                        args.content,
+                        extension,
+                        title=args.title,
+                    )
+                except (ValueError, csv.Error) as error:
+                    raise ToolError(str(error)) from None
+                await save_and_send(data, filename, send_file)
             return {
                 "status": "sent",
                 "filename": filename,

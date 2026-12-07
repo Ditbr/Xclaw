@@ -184,6 +184,38 @@ async def test_qq_agent_uses_conversational_prompt_and_ignores_feishu_prefixes(
     assert json.loads(request.content)["content"] == "答案 a/b。"
 
 
+@pytest.mark.parametrize(("timed_out", "expected"), [
+    (False, "生成内容过长被截断，请尝试分段或精简要求后重试。"),
+    (True, "模型响应超时，请稍后重试或简化请求。"),
+])
+async def test_qq_replies_with_agent_stop_message(
+    workspace, transport, caplog, timed_out, expected,
+):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+
+    class FailingRouter(ScriptedRouter):
+        @asynccontextmanager
+        async def stream(self, messages, **kwargs):
+            if timed_out:
+                raise TimeoutError
+            async with super().stream(messages, **kwargs) as chunks:
+                yield chunks
+
+    router = FailingRouter([[choice({"content": "Incomplete"}, "length")]])
+    service = qq.QQBotService(
+        db, settings, qq.QQAPIMessenger(tokens, client, client), vault=vault, router=router,
+    )
+    assert await service.handle_event("C2C_MESSAGE_CREATE", {
+        "id": "failed-turn", "author": {"user_openid": "user"}, "content": "请生成文件。",
+    })
+    [request] = requests
+    reply = json.loads(request.content)
+    assert (reply["msg_id"], reply["content"]) == ("failed-turn", expected)
+    assert "QQ assistant turn failed" in caplog.messages
+    assert not db.list_recent_chat_messages("qq:c2c:user")
+
+
 async def test_qq_prefix_command_only_changes_qq_replies(workspace, transport):
     db, settings, vault = workspace
     db.set_app_setting(FEISHU_REPLY_PREFIX_KEY, "飞书前缀")

@@ -70,6 +70,15 @@ def _prepare_image(raw: bytes, revised_prompt: str) -> GeneratedImage:
         raise ValueError("Image provider returned an invalid or unsupported image") from None
 
 
+def validate_image_request(prompt: str, size: str) -> str:
+    prompt = prompt.strip()
+    if not prompt or len(prompt) > 2000:
+        raise ValueError("Image prompt must contain 1–2000 characters")
+    if size not in _IMAGE_SIZES:
+        raise ValueError(f"Unsupported image size. Choose from: {', '.join(sorted(_IMAGE_SIZES))}")
+    return prompt
+
+
 async def generate_image_bytes(
     prompt: str,
     *,
@@ -79,11 +88,7 @@ async def generate_image_bytes(
     run_id: str = "",
     client: httpx.AsyncClient | None = None,
 ) -> GeneratedImage:
-    prompt = prompt.strip()
-    if not prompt or len(prompt) > 2000:
-        raise ValueError("Image prompt must contain 1–2000 characters")
-    if size not in _IMAGE_SIZES:
-        raise ValueError(f"Unsupported image size. Choose from: {', '.join(sorted(_IMAGE_SIZES))}")
+    prompt = validate_image_request(prompt, size)
     l1_base = settings.l1_base_url.strip().rstrip("/")
     base = settings.image_gen_base_url.strip().rstrip("/") or l1_base
     key = settings.image_gen_api_key.strip() or settings.l1_api_key.strip()

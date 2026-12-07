@@ -43,6 +43,7 @@
 | [FIX-034](#fix-034-飞书图片解析非流式超时与高分-webp-未缩放导致-181s-卡死) | P1 | `VERIFIED` | Vision / Feishu | SiliconFlow `Qwen/Qwen3-VL-30B-A3B-Instruct` 非流式接口易卡死超时，叠加 OpenAI SDK 默认 `max_retries=2`（3×60s）导致飞书图片解析卡死 `181.3s` 后报错，且高分/WebP 原图未做预处理缩放 | `src/xclaw/llm/vision.py`, `src/xclaw/channels/feishu.py`, `pyproject.toml` |
 | [FIX-035](#fix-035-扫描件导图型-pdf-无文本层导致归档失败并补齐-txtmd-附件支持) | P1 | `VERIFIED` | Ingest / Feishu | 图片/思维导图型 PDF 无矢量文本层，`pypdf.extract_text()` 为空直接报错；同时 `.txt`/`.md` 附件被拒绝且归档结果未写入会话上下文、失败日志静默 | `src/xclaw/pipeline/ingest.py`, `src/xclaw/channels/feishu.py`, `src/xclaw/llm/vision.py` |
 | [FIX-036](#fix-036-飞书与-qq-输出数学公式出现-latex-源码与乱码) | P1 | `VERIFIED` | Channels / Math | 飞书交互卡片与 QQ 纯文本均不支持 LaTeX 渲染，公式中的 `$`、`\`、`_` 导致源码外露或被飞书 Markdown 误解析为斜体乱码 | `src/xclaw/channels/math_format.py`, `src/xclaw/channels/feishu.py`, `src/xclaw/channels/qq.py`, `src/xclaw/pipeline/watchlist.py` |
+| [FIX-037](#fix-037-附件生成截断模型流超时与重试配额) | P1 | `VERIFIED` | Agent / Channels / Media | 推理与工具参数共用过小的输出上限，模型流缺少总时限，附件失败占用成功配额 | `src/xclaw/agent/loop.py`, `src/xclaw/channels/feishu.py`, `src/xclaw/tools/media.py` |
 
 ---
 
@@ -654,6 +655,17 @@
 * **验证计划**：
   * 新增 `tests/test_math_format.py` 及飞书/QQ 集成回归，并在 ECS 容器内用真实线上 `chat_messages`（id=86）高数证明题回复验证零残留 `$`/`\`/裸 `_`。
 * **修复结果**：提交 `2ba94ac` 已落地并部署至阿里云 ECS（本地全量 **530 passed**，Ruff 全绿），飞书卡片、QQ 消息与看图流式预览均已稳定输出清爽 Unicode 数学排版，QQ 自我介绍同步修正。
+
+---
+
+### FIX-037: 附件生成截断、模型流超时与重试配额
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-07
+* **影响位置**：`src/xclaw/agent/loop.py`、`src/xclaw/channels/feishu.py`、`src/xclaw/llm/image_gen.py`、`src/xclaw/tools/media.py`
+* **根因分析**：推理内容和工具 JSON 共用 4,096 token 输出上限，可能以 `finish_reason='length'` 截断；持续缓慢返回数据的流可拖过 QQ 被动回复窗口；附件工具把校验、生成或投递失败混计入每轮成功配额。
+* **修复方案**：
+  1. 将单步输出上限提升至 16,384 token，飞书与 QQ 共享的 Agent 轮次预算提升至 120,000 token，并以 `max(120.0, llm_timeout_seconds * 2)` 限制每步模型请求与流读取的总时长。两个通道分别提示超时与截断原因。
+  2. 图片与文件各自记录有效尝试和成功投递，每轮图片最多投递 2 张、尝试 4 次，文件最多投递 3 个、尝试 6 次。图片提示词、尺寸和文件名校验在计数前完成，投递失败仅记录异常类型。
+* **修复结果**：`uv run pytest` 全量 **605 passed**，覆盖流超时、飞书和 QQ 回复、附件并发与重试配额。`uv run ruff check src tests` 通过。
 
 ---
 
