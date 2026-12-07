@@ -42,6 +42,7 @@
 | [FIX-022](#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5) | P1 | `VERIFIED` | Retrieval / Eval | Track B 消融中 `Hybrid (RRF+TimeDecay)` 单跳 Recall@5（80.0%）低于 `Naive Vector`（100.0%），因 `rrf_k=60` 排名梯度仅 7.6% 而 `time_decay_weight=0.25` 振幅达 25%，叠加 BM25 全词 AND 零命中 | `src/xclaw/storage/retrieval.py`, `src/xclaw/storage/db.py`, `src/xclaw/config.py`, `docs/benchmark.md` |
 | [FIX-034](#fix-034-飞书图片解析非流式超时与高分-webp-未缩放导致-181s-卡死) | P1 | `VERIFIED` | Vision / Feishu | SiliconFlow `Qwen/Qwen3-VL-30B-A3B-Instruct` 非流式接口易卡死超时，叠加 OpenAI SDK 默认 `max_retries=2`（3×60s）导致飞书图片解析卡死 `181.3s` 后报错，且高分/WebP 原图未做预处理缩放 | `src/xclaw/llm/vision.py`, `src/xclaw/channels/feishu.py`, `pyproject.toml` |
 | [FIX-035](#fix-035-扫描件导图型-pdf-无文本层导致归档失败并补齐-txtmd-附件支持) | P1 | `VERIFIED` | Ingest / Feishu | 图片/思维导图型 PDF 无矢量文本层，`pypdf.extract_text()` 为空直接报错；同时 `.txt`/`.md` 附件被拒绝且归档结果未写入会话上下文、失败日志静默 | `src/xclaw/pipeline/ingest.py`, `src/xclaw/channels/feishu.py`, `src/xclaw/llm/vision.py` |
+| [FIX-036](#fix-036-飞书与-qq-输出数学公式出现-latex-源码与乱码) | P1 | `VERIFIED` | Channels / Math | 飞书交互卡片与 QQ 纯文本均不支持 LaTeX 渲染，公式中的 `$`、`\`、`_` 导致源码外露或被飞书 Markdown 误解析为斜体乱码 | `src/xclaw/channels/math_format.py`, `src/xclaw/channels/feishu.py`, `src/xclaw/channels/qq.py`, `src/xclaw/pipeline/watchlist.py` |
 
 ---
 
@@ -635,6 +636,24 @@
 * **验证计划**：
   * 离线单测覆盖真实内存图片型 PDF OCR 兜底、无 Vision Key 提示、UTF-8/GB18030 文本入库与去重、飞书附件路由与会话上下文；并在 ECS 容器内用原失败导图 PDF 做真机端到端验收。
 * **修复结果**：提交 `eea2ed4` 已落地并部署至阿里云 ECS（本地全量 **409 passed**，Ruff 全绿）。ECS 容器真机端到端验收：原失败导图 PDF 自动抽取 1 张内嵌图（`1.26 MB → 468 KB` JPEG），流式 Vision OCR 首字 `1.36s` / `22.3s` 转录完成，L2 合成 `2,137` 字完整笔记（总耗时 **`32.41s`**）；`.txt` 附件 L2 研读 **`4.97s`** 完成，双容器运行正常。
+
+---
+
+### FIX-036: 飞书与 QQ 输出数学公式出现 LaTeX 源码与乱码
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-07
+* **影响位置**：`src/xclaw/channels/math_format.py`、`src/xclaw/channels/feishu.py`、`src/xclaw/channels/qq.py`、`src/xclaw/pipeline/watchlist.py`
+* **现象与复现**：
+  * 线上 QQ/飞书看图解题与数学问答输出 `$f(x)$`、`$\max_{x \in [a,b]} f(x)$`、`$\xi_1 \in (a, b)$`、`$f(a) \leq M$`、`$h(x) \equiv 0$` 等原始 LaTeX 源码；飞书 Markdown 还会将其中成对的 `_` 误解析为斜体，造成公式乱码。
+  * 同时发现 QQ 通道复用 `_ASSISTANT_PROMPT` 时自我介绍仍显示“飞书”。
+* **根因分析**：
+  * 飞书卡片 Markdown 与 QQ 纯文本消息均不支持 KaTeX/MathJax 渲染，缺少出站数学公式排版转换层，且聊天/看图提示词未约束不要输出 LaTeX 源码。
+* **拟定修复方案**：
+  1. 新增 `src/xclaw/channels/math_format.py`（`format_math_for_chat`）：支持 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 嵌套花括号解析，转换分式、根号、上下标、希腊字母、微积分/集合/逻辑符号与矩阵/分段环境为可读 Unicode，同时严格跳过代码块、行内代码、URL 与金额（如 `$100`）。
+  2. 接入飞书卡片/文本出站、定时简报卡片与 QQ 出站清洗（保留 Obsidian Vault 笔记原生 LaTeX 不受影响）。
+  3. 在 `_ASSISTANT_PROMPT`（按通道参数化 `channel_name="飞书"/"QQ"`）与 `_IMAGE_PROMPT` 中明确要求优先输出可读 Unicode 数学排版。
+* **验证计划**：
+  * 新增 `tests/test_math_format.py` 及飞书/QQ 集成回归，并在 ECS 容器内用真实线上 `chat_messages`（id=86）高数证明题回复验证零残留 `$`/`\`/裸 `_`。
+* **修复结果**：提交 `2ba94ac` 已落地并部署至阿里云 ECS（本地全量 **530 passed**，Ruff 全绿），飞书卡片、QQ 消息与看图流式预览均已稳定输出清爽 Unicode 数学排版，QQ 自我介绍同步修正。
 
 ---
 

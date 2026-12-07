@@ -146,7 +146,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **470 passed**. Ruff is clean.
+The offline suite reports **530 passed**. Ruff is clean.
 
 ```bash
 .venv/bin/pytest -q
