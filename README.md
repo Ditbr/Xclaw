@@ -5,7 +5,7 @@ Xclaw is a local-first Python agent that turns recurring technical feeds into a 
 - **Proactive intelligence.** Heartbeat deduplicates, scores, and synthesizes RSS, arXiv, and GitHub feeds through an L0/L1/L2 funnel. SQLite-backed custom feeds, topic watches, reminders, collector alerts, and weekly cross-note reports support ongoing research.
 - **Local knowledge base.** An Obsidian-compatible Markdown Vault and SQLite share document IDs. FTS5 and vector retrieval feed bounded multi-hop RAG with citation checks.
 - **Multi-turn Feishu assistant.** The WebSocket bot's async `AgentLoop` persists chat history in `chat_messages` and cross-session preferences in `user_memories`. It patches a single thinking card with tool progress and the final answer via `im.v1.message.patch`. An `open_id` allowlist gates admin actions when configured. CLI chat supports streaming, tool-result folding, and MCP discovery.
-- **Multimodal intake and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive PDFs (with Vision OCR fallback for scans/mind maps), Office documents (`.docx`, `.pptx`, `.xlsx` via pure-Python zip-bomb-safe OOXML + Vision OCR fallback), and `.txt`/`.md`/`.csv` files (SHA-256 dedup). Feishu image QA streams Qwen3-VL with Pillow downscaling and live card updates. `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
+- **Multimodal intake, generation, and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive PDFs (with Vision OCR fallback for scans/mind maps), Office documents (`.docx`, `.pptx`, `.xlsx` via pure-Python zip-bomb-safe OOXML + Vision OCR fallback), and `.txt`/`.md`/`.csv` files (SHA-256 dedup). Feishu and QQ bots stream Qwen3-VL image QA, generate images (`generate_image`), and export native `.md`/`.txt`/`.csv`/`.json`/`.docx`/`.xlsx`/`.pptx` files (`generate_file`). `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
 - **Operations.** Resume from SQLite checkpoints, back up the live WAL database and Vault, and sync the Vault via Git. The read-only dashboard shows pipeline traces, costs, assistant activity, and a masked `/api/jobs` view protected when a dashboard token is configured.
 
 ## System architecture
@@ -146,7 +146,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **553 passed**. Ruff is clean.
+The offline suite reports **590 passed**. Ruff is clean.
 
 ```bash
 .venv/bin/pytest -q

@@ -208,11 +208,16 @@ async def _fetch(
     resolver: Resolver | None,
     pin_dns: bool,
     headers: dict[str, str] | None = None,
+    max_bytes: int = _MAX_BODY,
+    https_only: bool = False,
 ) -> tuple[str, httpx.Response]:
     request_headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **(headers or {})}
+    size_error = f"Response exceeds the {max_bytes // (1024 * 1024)} MiB size limit"
     try:
         async with asyncio.timeout(timeout_seconds):
             for hop in range(_MAX_REDIRECTS + 1):
+                if https_only and _parse_url(url).scheme != "https":
+                    raise IngestError("URL must use HTTPS")
                 target, address = await asyncio.to_thread(_resolve_public_url, url, resolver)
                 request_url = target
                 hop_headers = request_headers.copy()
@@ -248,17 +253,17 @@ async def _fetch(
                     encoding = response.headers.get("content-encoding", "identity")
                     if encoding.lower().strip() != "identity":
                         raise IngestError("Server ignored the request for an uncompressed response")
-                    size = response.headers.get("content-length", "")
+                    size = response.headers.get("content-length", "").lstrip("0")
                     if (
                         size.isascii()
                         and size.isdecimal()
-                        and (len(size.lstrip("0")) > 7 or int(size.lstrip("0") or "0") > _MAX_BODY)
+                        and (len(size) > len(str(max_bytes)) or int(size) > max_bytes)
                     ):
-                        raise IngestError("Response exceeds the 2 MiB size limit")
+                        raise IngestError(size_error)
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > _MAX_BODY:
-                            raise IngestError("Response exceeds the 2 MiB size limit")
+                        if len(body) + len(chunk) > max_bytes:
+                            raise IngestError(size_error)
                         body.extend(chunk)
                     return str(target), httpx.Response(
                         response.status_code, headers=response.headers, content=bytes(body)
@@ -337,6 +342,24 @@ async def fetch_public_rss(url: str, *, timeout_seconds: float) -> bytes:
             url, client=client, timeout_seconds=timeout_seconds, resolver=None, pin_dns=True
         )
         return response.content
+
+
+async def fetch_public_https_bytes(
+    url: str, *, timeout_seconds: float, max_bytes: int, client: httpx.AsyncClient | None = None,
+) -> bytes:
+    """Fetch a bounded HTTPS resource, pinning DNS and validating each redirect."""
+    if client is None:
+        async with httpx.AsyncClient(
+            trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)
+        ) as direct_client:
+            return await fetch_public_https_bytes(
+                url, timeout_seconds=timeout_seconds, max_bytes=max_bytes, client=direct_client
+            )
+    _, response = await _fetch(
+        url, client=client, timeout_seconds=timeout_seconds, resolver=None, pin_dns=True,
+        max_bytes=max_bytes, https_only=True, headers={"Connection": "close"},
+    )
+    return response.content
 
 
 async def fetch_url_content(

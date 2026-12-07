@@ -1,0 +1,396 @@
+"""Offline coverage for generated chat images and files."""
+
+import asyncio
+import json
+import random
+import socket
+import traceback
+from base64 import b64encode
+from io import BytesIO
+from unittest.mock import AsyncMock
+from zipfile import ZipFile
+
+import httpx
+import pytest
+from PIL import Image
+
+from xclaw.config import Settings
+from xclaw.llm.image_gen import GeneratedImage, generate_image_bytes
+from xclaw.pipeline.export import (
+    MAX_ARTIFACT_BYTES,
+    build_export_bytes,
+    sanitize_export_filename,
+    save_generated_artifact,
+)
+from xclaw.pipeline.office import extract_office_text
+from xclaw.storage.db import Database
+from xclaw.tools import media
+from xclaw.tools.registry import ToolRegistry
+
+TABLE = "| 名称 | 都市 |\n| --- | :---: |\n| 小王 | 上海 |"
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        l1_base_url="https://gateway.example/v1",
+        l1_api_key="test-provider-key",
+    )
+
+
+def png(*, large=False):
+    image = (
+        Image.frombytes("RGBA", (1024, 1024), random.Random(0).randbytes(4 * 1024 * 1024))
+        if large
+        else Image.new("RGB", (16, 16), "blue")
+    )
+    output = BytesIO()
+    image.save(output, "PNG")
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_generate_image_base64_and_trace(settings, large):
+    raw = png(large=large)
+    db = Database(settings.db_path)
+    db.init_schema()
+
+    def provider(request):
+        assert str(request.url) == "https://gateway.example/v1/images/generations"
+        assert request.headers["authorization"] == "Bearer test-provider-key"
+        assert json.loads(request.content) == {
+            "model": "qwen-image-2.1",
+            "prompt": "画一只猫",
+            "size": "1024x768",
+        }
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "b64_json": b64encode(raw).decode(),
+                        "revised_prompt": "一只猫",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        image = await generate_image_bytes(
+            " 画一只猫 ",
+            size="1024x768",
+            settings=settings,
+            db=db,
+            run_id="run",
+            client=client,
+        )
+    if large:
+        assert len(raw) > 3 * 1024 * 1024
+        assert len(image.data) < len(raw)
+        assert len(image.data) <= 3 * 1024 * 1024
+        assert (image.mime, image.filename) == ("image/jpeg", "generated.jpg")
+        with Image.open(BytesIO(image.data)) as decoded:
+            assert (decoded.format, decoded.mode) == ("JPEG", "RGB")
+    else:
+        assert (image.data, image.mime, image.filename) == (raw, "image/png", "generated.png")
+    assert image.revised_prompt == "一只猫"
+    with db.connect() as connection:
+        trace = connection.execute("SELECT * FROM traces").fetchone()
+    assert (trace["run_id"], trace["span_name"], trace["model"], trace["status"]) == (
+        "run",
+        "llm.image_gen",
+        "qwen-image-2.1",
+        "ok",
+    )
+    assert trace["latency_ms"] > 0
+    assert json.loads(trace["meta_json"]) == {
+        "size": "1024x768",
+        "bytes": len(image.data),
+        "mime": image.mime,
+    }
+
+
+@pytest.mark.parametrize("case", ["public", "private", "redirect", "http", "oversize"])
+async def test_generate_image_download_is_public_https_and_bounded(settings, monkeypatch, case):
+    def resolve(host, port, *, type):
+        ip = "127.0.0.1" if host == "private.example" else "93.184.216.34"
+        return [(socket.AF_INET, type, 0, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    urls = {
+        "private": "https://private.example/image.png",
+        "http": "http://cdn.example/image.png",
+    }
+    raw = png()
+    downloads = []
+
+    def request_handler(request):
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "url": urls.get(case, "https://cdn.example/image.png"),
+                        }
+                    ]
+                },
+            )
+        downloads.append(request)
+        assert request.url.host == "93.184.216.34"
+        assert request.headers["host"] == "cdn.example"
+        assert request.extensions["sni_hostname"] == "cdn.example"
+        assert "Authorization" not in request.headers
+        if case == "redirect":
+            return httpx.Response(302, headers={"location": "https://private.example/image"})
+        if case == "oversize":
+            return httpx.Response(200, content=b"a" * (10 * 1024 * 1024 + 1))
+        return httpx.Response(200, content=raw)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request_handler)) as client:
+        if case == "public":
+            assert (await generate_image_bytes("cat", settings=settings, client=client)).data == raw
+        else:
+            with pytest.raises(ValueError, match="public HTTPS URL"):
+                await generate_image_bytes("cat", settings=settings, client=client)
+    assert len(downloads) == (0 if case in {"private", "http"} else 1)
+
+
+@pytest.mark.parametrize(
+    ("base", "configured_proxy", "expected_proxy"),
+    [
+        ("", "", "http://proxy.example:8080"),
+        ("https://gateway.example/v1/", "", "http://proxy.example:8080"),
+        ("https://direct.example/v1", "", None),
+        (
+            "https://direct.example/v1",
+            "http://direct-proxy.example:8080",
+            "http://direct-proxy.example:8080",
+        ),
+    ],
+)
+async def test_image_proxy_resolution(
+    settings, monkeypatch, base, configured_proxy, expected_proxy
+):
+    settings.image_gen_base_url = base
+    settings.image_gen_api_key = "explicit-key"
+    settings.llm_proxy_url = "http://proxy.example:8080"
+    settings.image_gen_proxy_url = configured_proxy
+    real_client = httpx.AsyncClient
+
+    def provider(request):
+        assert (
+            str(request.url) == (base or settings.l1_base_url).rstrip("/") + "/images/generations"
+        )
+        assert request.headers["authorization"] == "Bearer explicit-key"
+        return httpx.Response(200, json={"data": [{"b64_json": b64encode(png()).decode()}]})
+
+    def factory(*, proxy, trust_env):
+        assert proxy == expected_proxy
+        assert trust_env is False
+        return real_client(transport=httpx.MockTransport(provider))
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    await generate_image_bytes("cat", settings=settings)
+
+
+@pytest.mark.parametrize("failure", ["network", "http", "payload", "invalid_image"])
+async def test_image_errors_are_redacted_and_traced(settings, failure, caplog):
+    db = Database(settings.db_path)
+    db.init_schema()
+    secrets = "test-provider-key proxy-password"
+
+    def provider(request):
+        if failure == "network":
+            raise httpx.ConnectError(secrets, request=request)
+        if failure == "http":
+            return httpx.Response(401, text=secrets)
+        if failure == "payload":
+            return httpx.Response(200, json={"data": [{"b64_json": secrets}]})
+        return httpx.Response(
+            200, json={"data": [{"b64_json": b64encode(secrets.encode()).decode()}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        with pytest.raises(ValueError, match="[Ii]mage") as error:
+            await generate_image_bytes("cat", settings=settings, client=client, db=db)
+    with db.connect() as connection:
+        trace = connection.execute("SELECT status, meta_json FROM traces").fetchone()
+    assert trace["status"] == "error"
+    output = "".join(traceback.format_exception(error.value)) + caplog.text + trace["meta_json"]
+    assert all(secret not in output for secret in secrets.split())
+
+
+async def test_image_validates_settings_and_arguments(settings):
+    settings.l1_api_key = ""
+    for prompt, size, error in [
+        (" ", "1024x1024", "prompt"),
+        ("x" * 2001, "1024x1024", "prompt"),
+        ("cat", "1x1", "size"),
+        ("cat", "512x512", "XCLAW_IMAGE_GEN_API_KEY"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            await generate_image_bytes(prompt, size=size, settings=settings)
+
+
+def test_text_export_formats():
+    assert build_export_bytes("正文", ".md", title="标题") == "# 标题\n\n正文".encode()
+    assert build_export_bytes("# 已有标题", "md", title="另一标题") == "# 已有标题".encode()
+    assert build_export_bytes("正文", "txt", title="标题") == "正文".encode()
+    assert build_export_bytes('{"名":"王"}', "json") == '{\n  "名": "王"\n}'.encode()
+    assert json.loads(build_export_bytes("正文", ".json", title="标题")) == {
+        "title": "标题",
+        "content": "正文",
+    }
+    assert build_export_bytes(TABLE, ".csv") == "名称,都市\r\n小王,上海\r\n".encode("utf-8-sig")
+    original = '"小,王",上海\n'
+    assert build_export_bytes(original, ".csv") == original.encode("utf-8-sig")
+
+
+@pytest.mark.parametrize(
+    ("fmt", "source", "expected", "part", "markup"),
+    [
+        (
+            ".docx",
+            f"# 章\n## 节\n### 小节\n段落\n- 条目\n\n{TABLE}",
+            ("# 章", "## 节", "### 小节", "段落", "条目", "| 小王 | 上海 |"),
+            "word/document.xml",
+            (b"<w:tbl>", b"<w:numPr>", b"Heading3"),
+        ),
+        (
+            ".xlsx",
+            TABLE,
+            ("名称", "小王", "上海"),
+            "xl/worksheets/sheet1.xml",
+            (b'r="B2"', b't="s"'),
+        ),
+        (
+            ".xlsx",
+            'Name,City\n"A,B",Shanghai',
+            ("A,B", "Shanghai"),
+            "xl/sharedStrings.xml",
+            (b"A,B",),
+        ),
+        (
+            ".pptx",
+            "# 封面\n介绍\n## 正文\n内容\n---\n结束",
+            ("封面", "介绍", "正文", "内容", "结束"),
+            "ppt/slides/slide2.xml",
+            (b"<p:sp>", b"<p:txBody>", b"<a:p>"),
+        ),
+    ],
+)
+def test_office_export_round_trips(fmt, source, expected, part, markup):
+    title = "标题/[A] & B"
+    data = build_export_bytes(source, fmt, title=title)
+    actual_title, content = extract_office_text(data, fmt)
+    assert actual_title == title
+    assert all(fragment in content for fragment in expected)
+    with ZipFile(BytesIO(data)) as archive:
+        xml = archive.read(part)
+        assert all(fragment in xml for fragment in markup)
+        if fmt == ".xlsx":
+            assert 'name="标题__A_ &amp; B"'.encode() in archive.read("xl/workbook.xml")
+
+
+def test_presentation_caps_slides():
+    source = "\n".join(f"## 第 {n} 页\n正文" for n in range(1, 33))
+    _, content = extract_office_text(build_export_bytes(source, ".pptx"), ".pptx")
+    assert "第 30 页" in content
+    assert "第 31 页" not in content
+
+
+@pytest.mark.parametrize(
+    ("filename", "fmt", "expected"),
+    [
+        ("../evil.docx", "", ("evil.docx", ".docx")),
+        ("C:\\tmp\\bad..\x00name?.TXT", " CSV ", ("bad_name_.csv", ".csv")),
+        (".xlsx", "", ("generated.xlsx", ".xlsx")),
+        ("../", "", ("generated.md", ".md")),
+        ("CON.docx", "", ("_CON.docx", ".docx")),
+        ("a" * 100 + ".pptx", "", ("a" * 60 + ".pptx", ".pptx")),
+    ],
+)
+def test_filename_sanitization(filename, fmt, expected):
+    assert sanitize_export_filename(filename, fmt) == expected
+
+
+def test_artifact_storage_prunes_and_keeps_duplicate_names_separate(tmp_path):
+    first = save_generated_artifact(tmp_path, "same.md", b"first", max_files=2)
+    second = save_generated_artifact(tmp_path, "same.md", b"second", max_files=2)
+    assert first != second
+    assert (first.read_bytes(), second.read_bytes()) == (b"first", b"second")
+    third = save_generated_artifact(tmp_path, "third.md", b"third", max_files=2)
+    assert third.parent == tmp_path / "generated"
+    assert set(third.parent.iterdir()) == {second, third}
+    with pytest.raises(ValueError, match="Invalid"):
+        save_generated_artifact(tmp_path, "../unsafe.md", b"test")
+    with pytest.raises(ValueError, match="size limit"):
+        save_generated_artifact(tmp_path, "large.txt", b"x" * (MAX_ARTIFACT_BYTES + 1))
+    with pytest.raises(ValueError, match="Unsupported"):
+        sanitize_export_filename("script.exe")
+
+
+async def test_media_tools_limit_parallel_calls_per_turn(settings, monkeypatch):
+    generate = AsyncMock(return_value=GeneratedImage(b"image", "image/png", "generated.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    registry = ToolRegistry()
+    send_image, send_file = AsyncMock(), AsyncMock()
+    media.register_media_tools(
+        registry,
+        settings=settings,
+        db=None,
+        on_send_image=send_image,
+        on_send_file=send_file,
+        run_id="turn",
+    )
+    images = await asyncio.gather(
+        *[registry.call("generate_image", {"prompt": "cat"}) for _ in range(3)]
+    )
+    files = await asyncio.gather(
+        *[
+            registry.call("generate_file", {"filename": "../report.txt", "content": "hello"})
+            for _ in range(4)
+        ]
+    )
+    assert images[0]["result"] == {
+        "status": "sent",
+        "filename": "generated.png",
+        "bytes": 5,
+        "size": "1024x1024",
+    }
+    assert files[0]["result"] == {
+        "status": "sent",
+        "filename": "report.txt",
+        "bytes": 5,
+        "format": ".txt",
+    }
+    assert images[-1] == {"ok": False, "error": "Only 2 images can be generated per turn"}
+    assert files[-1] == {"ok": False, "error": "Only 3 files can be generated per turn"}
+    assert generate.await_count == send_image.await_count == 2
+    assert generate.await_args.kwargs["run_id"] == "turn"
+    assert send_file.await_count == 3
+    assert len(list((settings.data_dir / "generated").iterdir())) == 5
+
+
+async def test_media_tools_return_clean_errors(settings):
+    settings.l1_api_key = ""
+    registry = ToolRegistry()
+    media.register_media_tools(
+        registry,
+        settings=settings,
+        db=None,
+        on_send_image=AsyncMock(),
+        on_send_file=AsyncMock(side_effect=RuntimeError("private response body")),
+    )
+    image = await registry.call("generate_image", {"prompt": "cat"})
+    assert not image["ok"] and "XCLAW_IMAGE_GEN_API_KEY" in image["error"]
+    invalid = await registry.call("generate_file", {"filename": "bad.exe", "content": "test"})
+    assert not invalid["ok"] and "Unsupported" in invalid["error"]
+    delivery = await registry.call("generate_file", {"filename": "good.md", "content": "test"})
+    assert delivery == {
+        "ok": False,
+        "error": "Could not deliver the generated attachment in this chat",
+    }

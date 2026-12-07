@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     vision_model: str = "Qwen/Qwen3-VL-30B-A3B-Instruct"
     vision_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
 
+    image_gen_base_url: str = ""
+    image_gen_api_key: str = Field(default="", repr=False)
+    image_gen_model: str = "qwen-image-2.1"
+    image_gen_proxy_url: str = Field(default="", repr=False)
+    image_gen_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
+
     dedup_similarity_threshold: float = Field(default=0.86, gt=0, le=1)
     dedup_window_days: int = Field(default=7, ge=1)
     l1_min_score: float = Field(default=6.5, ge=0, le=10)

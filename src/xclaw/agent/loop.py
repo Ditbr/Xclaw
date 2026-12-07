@@ -162,9 +162,10 @@ class AgentLoop:
         *,
         on_text: Callable[[str], None] | None = None,
         on_tool: Callable[[str, str], None] | None = None,
+        run_id: str = "",
     ) -> AgentReply:
         active: list[ChatCompletionMessageParam] = [{"role": "user", "content": question}]
-        run_id = f"chat-{uuid4().hex[:12]}"
+        run_id = run_id or f"chat-{uuid4().hex[:12]}"
         seen: set[tuple[str, str]] = set()
         tools = registry.schemas()
         remaining = self._token_budget

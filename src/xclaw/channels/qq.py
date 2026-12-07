@@ -10,6 +10,7 @@ import re
 import signal
 import time
 from _thread import LockType
+from base64 import b64encode
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from xclaw.channels.math_format import fenced_code_spans, format_math_for_chat
 from xclaw.config import QQ_DIGEST_CHAT_KEY, QQ_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.pipeline.errors import IngestError
+from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.pipeline.ingest import (
     _TEXT_ATTACHMENT_SUFFIXES,
     _parse_url,
@@ -312,18 +314,21 @@ class QQAPIMessenger:
             if len(self._attachments) > _CONTEXT_LIMIT:
                 self._attachments.popitem(last=False)
 
-    def _post(self, target_type: str, openid: str, payload: dict[str, Any]) -> None:
+    def _post(
+        self, target_type: str, openid: str, payload: dict[str, Any], *, resource: str = "messages",
+    ) -> httpx.Response:
         endpoint = _MESSAGE_ENDPOINTS[target_type]
         token = self._tokens.get_token()
+        operation = "message request" if resource == "messages" else "media upload"
         try:
             response = self._client.post(
-                f"{self._api_base}/v2/{endpoint}/{quote(openid, safe='')}/messages",
+                f"{self._api_base}/v2/{endpoint}/{quote(openid, safe='')}/{resource}",
                 headers={"Authorization": f"QQBot {token}"},
                 json=payload,
                 follow_redirects=False,
             )
         except httpx.HTTPError:
-            raise QQRequestError("QQ message request failed") from None
+            raise QQRequestError(f"QQ {operation} failed") from None
         if not response.is_success:
             if response.status_code == 401:
                 self._tokens.invalidate(token)
@@ -332,26 +337,59 @@ class QQAPIMessenger:
                 code = data.get("code") if isinstance(data, dict) else None
             except ValueError:
                 code = None
-            if code in (40054005, "40054005"):
+            if resource == "messages" and code in (40054005, "40054005"):
                 raise QQRequestError("QQ rejected the message URL (40054005)")
-            raise QQRequestError(f"QQ message request failed (HTTP {response.status_code})")
+            raise QQRequestError(f"QQ {operation} failed (HTTP {response.status_code})")
+        return response
 
     def reply_text(self, message_id: str, text: str) -> None:
         self._reply_text(message_id, sanitize_qq_text(text, sanitize_urls=self._sanitize_urls))
 
     def _reply_text(self, message_id: str, text: str) -> None:
+        context = self._reply_context(message_id)
+        with context.lock:
+            for chunk in split_qq_message(text):
+                self._post_reply(context, {"content": chunk, "msg_type": 0})
+
+    def _reply_context(self, message_id: str) -> QQReplyContext:
         with self._lock:
             context = self._replies.get(message_id)
             if context is None:
                 raise RuntimeError("QQ reply context is unavailable")
             self._replies.move_to_end(message_id)
+            return context
+
+    def _post_reply(self, context: QQReplyContext, payload: dict[str, Any]) -> None:
+        seq = context.next_seq
+        context.next_seq += 1
+        self._post(context.target_type, context.target_openid, {
+            **payload, "msg_id": context.qq_msg_id, "msg_seq": seq,
+        })
+
+    def reply_image(self, message_id: str, data: bytes, *, filename: str = "image.jpg") -> None:
+        self._reply_media(message_id, data, filename=filename, file_type=1)
+
+    def reply_file(self, message_id: str, data: bytes, *, filename: str) -> None:
+        self._reply_media(message_id, data, filename=filename, file_type=4)
+
+    def _reply_media(self, message_id: str, data: bytes, *, filename: str, file_type: int) -> None:
+        if len(data) > MAX_ARTIFACT_BYTES:
+            raise ValueError("QQ media exceeds the 3,500,000-byte size limit")
+        context = self._reply_context(message_id)
+        response = self._post(context.target_type, context.target_openid, {
+            "file_type": file_type,
+            "file_data": b64encode(data).decode("ascii"),
+            "file_name": filename,
+            "srv_send_msg": False,
+        }, resource="files")
+        try:
+            file_info = response.json()["file_info"]
+        except (ValueError, TypeError, KeyError):
+            raise QQRequestError("QQ media upload did not return file_info") from None
+        if not isinstance(file_info, str) or not file_info.strip():
+            raise QQRequestError("QQ media upload did not return file_info")
         with context.lock:
-            for chunk in split_qq_message(text):
-                seq = context.next_seq
-                context.next_seq += 1
-                self._post(context.target_type, context.target_openid, {
-                    "content": chunk, "msg_type": 0, "msg_id": context.qq_msg_id, "msg_seq": seq,
-                })
+            self._post_reply(context, {"msg_type": 7, "media": {"file_info": file_info}})
 
     def reply_card(self, message_id: str, card: dict[str, Any]) -> None:
         title = _card_title(card)

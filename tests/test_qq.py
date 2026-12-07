@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from test_agent import ScriptedRouter, choice
+from test_agent import ScriptedRouter, call_chunks, choice
 from test_ingest_web import SynthesisRouter, make_pdf
 from test_office_ingest import make_docx
 
@@ -24,9 +24,12 @@ from xclaw.config import (
     QQ_REPLY_PREFIX_KEY,
     Settings,
 )
+from xclaw.llm.image_gen import GeneratedImage
 from xclaw.pipeline.errors import IngestError
+from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
+from xclaw.tools import media
 
 
 @pytest.fixture
@@ -61,6 +64,8 @@ def transport():
         requests.append(request)
         if request.url.path == "/gateway":
             return httpx.Response(200, json={"url": "wss://gateway.example.test"})
+        if request.url.path.endswith("/files"):
+            return httpx.Response(200, json={"file_info": "qq-media"})
         return httpx.Response(200, json={"id": "outgoing"})
 
     with httpx.Client(transport=httpx.MockTransport(openapi)) as client:
@@ -616,3 +621,59 @@ async def test_gateway_handshake_dispatch_heartbeat_reconnect_resume_and_shutdow
     assert all(socket.closed.is_set() for socket in sockets)
     assert {str(r.url) for r in requests} == {f"{qq.QQ_SANDBOX_API_BASE}/gateway"}
     assert {r.headers["Authorization"] for r in requests} == {"QQBot qq-access"}
+
+
+@pytest.mark.parametrize(("kind", "file_type", "target_type", "endpoint", "filename"), [
+    ("image", 1, "c2c", "users", "image.jpg"),
+    ("file", 4, "group", "groups", "报告.xlsx"),
+])
+def test_qq_native_media_reply_and_size_guard(transport, kind, file_type, target_type, endpoint,
+                                             filename):
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    messenger.register_incoming(
+        "reply", chat_id=f"qq:{target_type}:openid", target_type=target_type,
+        target_openid="openid", qq_msg_id="incoming-id",
+    )
+    send = getattr(messenger, f"reply_{kind}")
+    with pytest.raises(ValueError, match="size limit"):
+        send("reply", b"x" * (MAX_ARTIFACT_BYTES + 1), filename=filename)
+    assert not requests
+    messenger.reply_text("reply", "先发文字")
+    send("reply", b"abc", filename=filename)
+    _, upload, reply = requests
+    assert upload.url.path == f"/v2/{endpoint}/openid/files"
+    assert json.loads(upload.content) == {
+        "file_type": file_type, "file_data": "YWJj", "file_name": filename, "srv_send_msg": False,
+    }
+    assert reply.url.path == f"/v2/{endpoint}/openid/messages"
+    assert json.loads(reply.content) == {
+        "msg_type": 7, "media": {"file_info": "qq-media"}, "msg_id": "incoming-id", "msg_seq": 2,
+    }
+
+
+async def test_qq_agent_sends_native_image_and_file(workspace, transport, monkeypatch):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    monkeypatch.setattr(media, "generate_image_bytes", AsyncMock(return_value=GeneratedImage(
+        b"image", "image/jpeg", "generated.jpg",
+    )))
+    router = ScriptedRouter([
+        call_chunks("generate_image", '{"prompt":"a cat"}', "image"),
+        call_chunks("generate_file", '{"filename":"cat.md","content":"cat"}', "file"),
+        [choice({"content": "都发给你啦。"}, "stop")],
+    ])
+    service = qq.QQBotService(
+        db, settings, qq.QQAPIMessenger(tokens, client, client), vault=vault, router=router,
+    )
+    assert await service.handle_event("C2C_MESSAGE_CREATE", {
+        "id": "media-turn", "author": {"user_openid": "user"}, "content": "画只猫并导出说明。",
+    })
+    image, reply1, file, reply2, answer = [json.loads(request.content) for request in requests]
+    assert (image["file_type"], image["file_name"]) == (1, "generated.jpg")
+    assert (file["file_type"], file["file_name"]) == (4, "cat.md")
+    assert [reply["msg_type"] for reply in (reply1, reply2, answer)] == [7, 7, 0]
+    assert [reply["msg_seq"] for reply in (reply1, reply2, answer)] == [1, 2, 3]
+    assert all(reply["msg_id"] == "media-turn" for reply in (reply1, reply2, answer))
+    assert "generate_image" in router.requests[0][0][0]["content"]
+    assert "generate_file" in router.requests[0][0][0]["content"]

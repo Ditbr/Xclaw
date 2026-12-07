@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from test_agent import ScriptedRouter, call_chunks, choice
@@ -22,6 +23,7 @@ from xclaw.config import (
     PROFILE_OVERRIDE_KEY,
     Settings,
 )
+from xclaw.llm.image_gen import GeneratedImage
 from xclaw.models import DigestStats, DocumentRecord, RawItem, SourceConfig, SourceType
 from xclaw.pipeline.heartbeat import DigestResult, Heartbeat, HeartbeatBusy
 from xclaw.pipeline.ingest import FetchedPage, IngestError, IngestResult
@@ -29,6 +31,7 @@ from xclaw.pipeline.watchlist import DEFAULT_TIMEZONE, build_watch_briefing_card
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.storage.vault import MarkdownVault
+from xclaw.tools import media
 from xclaw.tools.knowledge import register_assistant_tools
 from xclaw.tools.registry import ToolRegistry
 from xclaw.tools.web import WebSearchHit, WebSearchResponse
@@ -2072,3 +2075,74 @@ async def test_feishu_agent_memory_tools_are_scoped(workspace):
     assert results[2:] == [{"deleted": False}, {"deleted": True}]
     assert db.list_user_memories("peer") == [other]
     assert db.list_user_memories("user") == [results[0]]
+
+
+@pytest.mark.parametrize(("kind", "filename"), [("image", "image.jpg"), ("file", "报告.txt")])
+def test_lark_media_upload_and_native_reply(monkeypatch, kind, filename):
+    pytest.importorskip("lark_oapi")
+    messenger = feishu.LarkAPIMessenger("mock", "mock")
+    api = messenger._client.im.v1
+    uploads, replies = [], []
+    success = True
+
+    def upload(request):
+        body = request.request_body
+        stream = getattr(body, kind)
+        assert (stream.name, stream.read()) == (filename, b"attachment")
+        uploads.append(getattr(body, f"{kind}_type"))
+        if kind == "file":
+            assert body.file_name == filename
+        return SimpleNamespace(
+            success=lambda: success,
+            data=SimpleNamespace(**{f"{kind}_key": "media-key"}) if success else None,
+        )
+
+    def reply(request):
+        replies.append((
+            request.message_id, request.request_body.msg_type,
+            json.loads(request.request_body.content),
+        ))
+        return SimpleNamespace(success=lambda: True)
+
+    monkeypatch.setattr(getattr(api, kind), "create", upload)
+    monkeypatch.setattr(api.message, "reply", reply)
+    send = getattr(messenger, f"reply_{kind}")
+    send("om_message", b"attachment", filename=filename)
+    assert uploads == ["message" if kind == "image" else "stream"]
+    assert replies == [("om_message", kind, {f"{kind}_key": "media-key"})]
+    success = False
+    with pytest.raises(RuntimeError, match="upload failed"):
+        send("om_message", b"attachment", filename=filename)
+    assert len(replies) == 1
+
+
+async def test_feishu_agent_sends_native_image_and_file(workspace, monkeypatch):
+    db, settings, _ = workspace
+    generate = AsyncMock(return_value=GeneratedImage(b"png-bytes", "image/png", "generated.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+
+    class MediaMessenger(Messenger):
+        def reply_image(self, message_id, data, *, filename):
+            attachments.append((message_id, data, filename))
+
+        def reply_file(self, message_id, data, *, filename):
+            attachments.append((message_id, data, filename))
+
+    attachments = []
+    router = ScriptedRouter([
+        call_chunks("generate_image", '{"prompt":"a cat"}', "image"),
+        call_chunks("generate_file", '{"filename":"cat.txt","content":"cat"}', "file"),
+        [choice({"content": "已发送。"}, "stop")],
+    ])
+    messenger = MediaMessenger()
+    service = FeishuBotService(db, settings, messenger, router=router)
+    assert await service.handle_text_message(
+        chat_id="chat", message_id="om_turn", text="画只猫并生成一份说明。",
+    )
+    assert attachments == [
+        ("om_turn", b"png-bytes", "generated.png"), ("om_turn", b"cat", "cat.txt"),
+    ]
+    assert "generate_image" in router.requests[0][0][0]["content"]
+    assert "generate_file" in router.requests[0][0][0]["content"]
+    assert generate.await_args.kwargs["run_id"] == router.requests[0][1]["run_id"]
+    assert len(messenger.replies) == 1
