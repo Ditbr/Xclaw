@@ -7,11 +7,12 @@ import csv
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from inspect import isawaitable
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from xclaw.llm.image_gen import generate_image_bytes, validate_image_request
+from xclaw.llm.image_gen import edit_image_bytes, generate_image_bytes, validate_image_request
 from xclaw.pipeline.export import (
     build_export_bytes,
     sanitize_export_filename,
@@ -20,6 +21,8 @@ from xclaw.pipeline.export import (
 from xclaw.tools.registry import ToolError, ToolRegistry
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from xclaw.config import Settings
     from xclaw.storage.db import Database
 
@@ -92,14 +95,18 @@ def register_media_tools(
     on_send_image: SendMedia | None,
     on_send_file: SendMedia | None,
     run_id: str = "",
+    get_latest_image: Callable[[], Awaitable[bytes | None]] | None = None,
+    on_image_saved: Callable[[Path], Awaitable[None] | None] | None = None,
 ) -> None:
     async def save_and_send(
         data: bytes,
         filename: str,
         send: SendMedia,
-    ) -> None:
+    ) -> Path:
         try:
-            await asyncio.to_thread(save_generated_artifact, settings.data_dir, filename, data)
+            path = await asyncio.to_thread(
+                save_generated_artifact, settings.data_dir, filename, data,
+            )
         except ValueError as error:
             raise ToolError(str(error)) from None
         except OSError:
@@ -109,20 +116,34 @@ def register_media_tools(
         except Exception as error:
             logger.warning("Could not deliver generated attachment (%s)", type(error).__name__)
             raise ToolError("Could not deliver the generated attachment in this chat") from None
+        return path
 
     if on_send_image is not None:
         send_image = on_send_image
         image_quota = _MediaQuota("image", success_limit=2, attempt_limit=4)
+        image_delivery_lock = asyncio.Lock()
 
-        async def image(args: ImageArguments) -> dict[str, str | int]:
+        async def image(
+            args: ImageArguments, *, source: Callable[[], Awaitable[bytes | None]] | None = None,
+        ) -> dict[str, str | int]:
             try:
                 prompt = validate_image_request(args.prompt, args.size)
             except ValueError as error:
                 raise ToolError(str(error)) from None
+            if source is None:
+                operation, inputs = generate_image_bytes, (prompt,)
+            else:
+                raw = await source()
+                if raw is None:
+                    raise ToolError(
+                        "No recent image found in this chat to edit. "
+                        "Ask the user to send or generate an image first."
+                    )
+                operation, inputs = edit_image_bytes, (raw, prompt)
             async with image_quota.attempt():
                 try:
-                    result = await generate_image_bytes(
-                        prompt,
+                    result = await operation(
+                        *inputs,
                         size=args.size,
                         settings=settings,
                         db=db,
@@ -130,7 +151,17 @@ def register_media_tools(
                     )
                 except ValueError as error:
                     raise ToolError(str(error)) from None
-                await save_and_send(result.data, result.filename, send_image)
+                async with image_delivery_lock:
+                    path = await save_and_send(result.data, result.filename, send_image)
+                    if on_image_saved is not None:
+                        try:
+                            saved = on_image_saved(path)
+                            if isawaitable(saved):
+                                await saved
+                        except Exception as error:
+                            logger.warning(
+                                "Could not remember latest image (%s)", type(error).__name__,
+                            )
             return {
                 "status": "sent",
                 "filename": result.filename,
@@ -145,6 +176,18 @@ def register_media_tools(
             image,
             timeout=settings.image_gen_timeout_seconds + 60.0,
         )
+
+        if get_latest_image is not None:
+            async def edit(args: ImageArguments) -> dict[str, str | int]:
+                return await image(args, source=get_latest_image)
+
+            registry.register(
+                "edit_image",
+                "Edit the latest uploaded, generated, or edited image in this chat and send it.",
+                ImageArguments,
+                edit,
+                timeout=settings.image_gen_timeout_seconds + 60.0,
+            )
 
     if on_send_file is not None:
         send_file = on_send_file

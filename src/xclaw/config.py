@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     image_gen_base_url: str = ""
     image_gen_api_key: str = Field(default="", repr=False)
     image_gen_model: str = "qwen-image-2.1"
+    image_edit_model: str = ""
     image_gen_proxy_url: str = Field(default="", repr=False)
     image_gen_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
 

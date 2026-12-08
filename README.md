@@ -5,7 +5,7 @@ Xclaw is a local-first Python agent that turns recurring technical feeds into a 
 - **Proactive intelligence.** Heartbeat deduplicates, scores, and synthesizes RSS, arXiv, and GitHub feeds through an L0/L1/L2 funnel. SQLite-backed custom feeds, topic watches, reminders, collector alerts, and weekly cross-note reports support ongoing research.
 - **Local knowledge base.** An Obsidian-compatible Markdown Vault and SQLite share document IDs. FTS5 and vector retrieval feed bounded multi-hop RAG with citation checks.
 - **Multi-turn Feishu assistant.** The WebSocket bot's async `AgentLoop` persists chat history in `chat_messages` and cross-session preferences in `user_memories`. It patches a single thinking card with tool progress and the final answer via `im.v1.message.patch`. An `open_id` allowlist gates admin actions when configured. CLI chat supports streaming, tool-result folding, and MCP discovery.
-- **Multimodal intake, generation, and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive PDFs (with Vision OCR fallback for scans/mind maps), Office documents (`.docx`, `.pptx`, `.xlsx` via pure-Python zip-bomb-safe OOXML + Vision OCR fallback), and `.txt`/`.md`/`.csv` files (SHA-256 dedup). Feishu and QQ bots stream Qwen3-VL image QA, generate images (`generate_image`), and export native `.md`/`.txt`/`.csv`/`.json`/`.docx`/`.xlsx`/`.pptx` files (`generate_file`). `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
+- **Multimodal intake, generation, and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive PDFs (with Vision OCR fallback for scans/mind maps), Office documents (`.docx`, `.pptx`, `.xlsx` via pure-Python zip-bomb-safe OOXML + Vision OCR fallback), and `.txt`/`.md`/`.csv` files (SHA-256 dedup). Feishu and QQ bots stream Qwen3-VL image QA, generate images (`generate_image`), edit images (`edit_image`), and export native `.md`/`.txt`/`.csv`/`.json`/`.docx`/`.xlsx`/`.pptx` files (`generate_file`). `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
 - **Operations.** Resume from SQLite checkpoints, back up the live WAL database and Vault, and sync the Vault via Git. The read-only dashboard shows pipeline traces, costs, assistant activity, and a masked `/api/jobs` view protected when a dashboard token is configured.
 
 ## System architecture
@@ -123,10 +123,17 @@ Set `XCLAW_FEISHU_ADMIN_OPEN_IDS` to restrict administrative commands to specifi
 | Collect and synthesize | `/collect`, `/digest`, `/weekly [days]` (default 7) | `xclaw run-heartbeat --loop`, `xclaw weekly --push-feishu` |
 | Ask and search | Chat naturally, use `/ask <question>` for local multi-hop RAG, or use `/search`, `/recent`, `/status`, and `/web <query>` | `xclaw chat`, `xclaw ask`, `xclaw search`, `xclaw status` |
 | Ingest and analyze | `/ingest <url>` or drop a standalone URL, including a Feishu rich-text post link. Attach PDF (with Vision OCR fallback), Office (`.docx`/`.pptx`/`.xlsx`), `.txt`/`.md`/`.csv` files (SHA-256 dedup, follow-up chat context), or send an image with an optional question for streaming Qwen3-VL image QA. | `xclaw ingest <url_or_file>` |
-| Manage chat and memory | `/clear` clears current chat history. `/memory`, `/memory add <text>`, and `/memory del <id>` manage long-term memory. | |
+| Edit images | On Feishu and QQ, attach an image with an edit instruction, or use `/edit <instruction>` (also `/改图`) to edit this chat's latest uploaded, generated, or edited image. | |
+| Manage chat and memory | `/clear` clears current chat history and the latest-image reference. `/memory`, `/memory add <text>`, and `/memory del <id>` manage long-term memory. | |
 | Manage settings and sources | `/bind`, `/unbind`, `/profile`, `/prefix [text]`, `/prefix clear`. Use `/sources` to list feeds, `/sources add rss <id> <url>` or `/sources add github <id> <owner/repo>` to add custom feeds, and `/sources remove <id>` to remove one. | |
 | Schedule | `/watch`, `/remind`, `/jobs`, `/runjob <id>`, `/unjob <id>` | |
 | Operate and evaluate | | `xclaw resume --latest`, `xclaw backup --keep 7`, `xclaw sync-vault` (host with Git), `xclaw eval trajectory` |
+
+Image generation and editing share the same OpenAI-compatible provider settings. Set
+`XCLAW_IMAGE_EDIT_MODEL` to override the edit model. It defaults to `XCLAW_IMAGE_GEN_MODEL`
+(`qwen-image-2.1`). Editing uses the provider's multipart `/images/edits` endpoint and does
+not require a vision API key. The agent's `generate_image` and `edit_image` tools share a
+per-turn limit of two delivered images and four attempts.
 
 ## Reproduce the evaluation
 
@@ -148,10 +155,10 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **629 passed**. Ruff is clean.
+The offline suite reports **664 passed**. Ruff is clean.
 
 ```bash
-.venv/bin/pytest -q
-.venv/bin/ruff check src tests evals
+uv run pytest -q
+uv run ruff check src tests
 git diff --check
 ```

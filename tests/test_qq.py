@@ -962,3 +962,79 @@ async def test_qq_agent_sends_native_image_and_file(workspace, transport, monkey
     assert all(reply["msg_id"] == "media-turn" for reply in (reply1, reply2, answer))
     assert "generate_image" in router.requests[0][0][0]["content"]
     assert "generate_file" in router.requests[0][0][0]["content"]
+
+
+@pytest.mark.parametrize(("event_type", "target", "endpoint", "identity"), [
+    ("C2C_MESSAGE_CREATE", "qq:c2c:user", "/v2/users/user", {
+        "author": {"user_openid": "user"},
+    }),
+    ("GROUP_AT_MESSAGE_CREATE", "qq:group:group", "/v2/groups/group", {
+        "group_openid": "group", "author": {"member_openid": "user"},
+    }),
+])
+@pytest.mark.parametrize("caption", ["把背景换成海边", "这是什么"])
+async def test_qq_upload_and_followup_image_edit(
+    workspace, transport, public_dns, monkeypatch, event_type, target, endpoint, identity, caption,
+):
+    db, settings, vault = workspace
+    tokens, client, requests = transport
+    direct_edit = caption != "这是什么"
+    settings.vision_api_key = "" if direct_edit else "mock"
+    analyze = AsyncMock(return_value="分析结果。")
+    edit = AsyncMock(return_value=GeneratedImage(b"first edit", "image/png", "edited.png"))
+    tool_edit = AsyncMock(return_value=GeneratedImage(b"next edit", "image/jpeg", "edited.jpg"))
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(media, "edit_image_bytes", tool_edit)
+    router = ScriptedRouter([
+        call_chunks("edit_image", '{"prompt":"加一只猫"}', "edit"),
+        [choice({"content": "已修改。"}, "stop")],
+    ])
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=b"upload"),
+    )) as attachments:
+        service = qq.QQBotService(
+            db, settings, qq.QQAPIMessenger(tokens, client, attachments),
+            vault=vault, router=router,
+        )
+        assert await service.handle_event(event_type, {
+            **identity, "id": "upload", "content": f"<@app> {caption}", "attachments": [
+                {"content_type": "image/webp", "url": "//cdn.example.test/upload"},
+            ],
+        })
+        if direct_edit:
+            edit.assert_awaited_once()
+            assert edit.await_args.args == (b"upload", caption)
+            analyze.assert_not_awaited()
+            assert [request.url.path for request in requests] == [
+                f"{endpoint}/files", f"{endpoint}/messages", f"{endpoint}/messages",
+            ]
+            image, reply, confirmation = [json.loads(request.content) for request in requests]
+            assert (image["file_type"], image["file_name"]) == (1, "edited.png")
+            assert (reply["msg_id"], reply["msg_type"], reply["msg_seq"]) == ("upload", 7, 1)
+            assert "修改好啦" in confirmation["content"]
+        else:
+            edit.assert_not_awaited()
+            analyze.assert_awaited_once()
+            assert analyze.await_args.args == (b"upload",)
+            assert [request.url.path for request in requests] == [f"{endpoint}/messages"]
+
+        requests.clear()
+        assert await service.handle_event(event_type, {
+            **identity, "id": "followup", "content": "<@app> 加一只猫",
+        })
+
+    tool_edit.assert_awaited_once()
+    assert tool_edit.await_args.args == (b"first edit" if direct_edit else b"upload", "加一只猫")
+    assert "当前会话已有最近一张图片" in router.requests[0][0][0]["content"]
+    assert "edit_image" in router.requests[0][0][0]["content"]
+    assert [request.url.path for request in requests] == [
+        f"{endpoint}/files", f"{endpoint}/messages", f"{endpoint}/messages",
+    ]
+    image, reply, confirmation = [json.loads(request.content) for request in requests]
+    assert (image["file_type"], image["file_name"], image["file_data"]) == (
+        1, "edited.jpg", "bmV4dCBlZGl0",
+    )
+    assert (reply["msg_id"], reply["msg_type"], reply["msg_seq"]) == ("followup", 7, 1)
+    assert confirmation["content"] == "已修改。"
+    assert db.get_app_setting(f"chat_latest_image:{target}") == "edited.jpg"

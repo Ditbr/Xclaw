@@ -484,9 +484,10 @@ def save_generated_artifact(
     data: bytes,
     *,
     max_files: int = 50,
+    max_bytes: int = MAX_ARTIFACT_BYTES,
 ) -> Path:
-    if len(data) > MAX_ARTIFACT_BYTES:
-        raise ValueError("Generated artifact exceeds the 3,500,000-byte size limit")
+    if len(data) > max_bytes:
+        raise ValueError(f"Generated artifact exceeds the {max_bytes:,}-byte size limit")
     if max_files < 1:
         raise ValueError("max_files must be at least 1")
     if (

@@ -1136,6 +1136,9 @@ def test_websocket_dispatch_and_signal_shutdown(
     settings.feishu_app_secret = "offline"
     settings.feishu_admin_open_ids = "ou_admin"
     messenger = Messenger()
+    monkeypatch.setattr(
+        messenger, "download_message_resource", lambda *args, **kwargs: b"image", raising=False,
+    )
     calls = []
     scheduler_calls = []
     watch_job = db.create_watch_job(
@@ -2160,6 +2163,166 @@ async def test_feishu_agent_sends_native_image_and_file(workspace, monkeypatch):
         ("om_turn", b"png-bytes", "generated.png"), ("om_turn", b"cat", "cat.txt"),
     ]
     assert "generate_image" in router.requests[0][0][0]["content"]
+    assert "edit_image" in router.requests[0][0][0]["content"]
     assert "generate_file" in router.requests[0][0][0]["content"]
+    assert service._load_chat_latest_image("chat") == b"png-bytes"
     assert generate.await_args.kwargs["run_id"] == router.requests[0][1]["run_id"]
     assert len(messenger.replies) == 1
+
+
+class ImageEditingMessenger(PatchingMessenger):
+    def __init__(self, data=b"uploaded"):
+        super().__init__()
+        self.data = data
+        self.downloads = []
+        self.images = []
+
+    def download_message_resource(self, message_id, image_key, *, resource_type, max_bytes):
+        self.downloads.append((message_id, image_key, resource_type, max_bytes))
+        return self.data
+
+    def reply_image(self, message_id, data, *, filename):
+        self.images.append((message_id, data, filename))
+
+
+@pytest.mark.parametrize(("caption", "edit_prompt"), [
+    ("把背景换成海边", "把背景换成海边"),
+    ("/edit 改成油画", "改成油画"),
+    ("/改图\n换背景", "换背景"),
+    ("帮我修改这张图，加上文字", "帮我修改这张图，加上文字"),
+    ("Could you change the background to blue?", "Could you change the background to blue?"),
+    ("Remove the watermark", "Remove the watermark"),
+])
+async def test_feishu_image_edit_bypasses_vision_key(workspace, monkeypatch, caption, edit_prompt):
+    db, settings, _ = workspace
+    settings.vision_api_key = ""
+    messenger = ImageEditingMessenger()
+    service = FeishuBotService(db, settings, messenger)
+    analyze = AsyncMock()
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+
+    async def edit(data, prompt, *, settings, db, run_id):
+        assert service._load_chat_latest_image("chat") == data == b"uploaded"
+        assert prompt == edit_prompt
+        assert run_id.startswith("edit-")
+        return GeneratedImage(b"edited", "image/png", "edited.png")
+
+    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    assert await service.handle_image_message(
+        chat_id="chat", message_id="attachment", image_key="image-key", prompt=caption,
+    )
+    analyze.assert_not_awaited()
+    assert messenger.downloads == [
+        ("attachment", "image-key", "image", feishu.MAX_IMAGE_EDIT_BYTES),
+    ]
+    assert messenger.images == [("attachment", b"edited", "edited.png")]
+    assert service._load_chat_latest_image("chat") == b"edited"
+    history = db.list_recent_chat_messages("chat")
+    assert [turn["content"] for turn in history] == [f"[图片] {caption}", messenger.texts[-1][1]]
+    assert "修改好啦" in messenger.texts[-1][1]
+
+
+@pytest.mark.parametrize("caption", [
+    "", "这是什么", "请分析一下怎么把背景换成海边", "帮我翻译这张图写了什么",
+    "How can I remove the background?",
+])
+async def test_feishu_image_qa_remembers_upload_for_text_edit_and_clear(
+    workspace, monkeypatch, caption,
+):
+    db, settings, _ = workspace
+    settings.vision_api_key = "configured"
+    messenger = ImageEditingMessenger()
+    analyze = AsyncMock(return_value="分析结果")
+    edit = AsyncMock(return_value=GeneratedImage(b"edited upload", "image/png", "edited.png"))
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    service = FeishuBotService(db, settings, messenger)
+    assert await service.handle_image_message(
+        chat_id="chat", message_id="upload", image_key="key", prompt=caption,
+    )
+    analyze.assert_awaited_once()
+    assert analyze.await_args.args == (b"uploaded",)
+    assert analyze.await_args.kwargs["prompt"] == (caption or service._image_prompt)
+    edit.assert_not_called()
+
+    # A new service instance resolves the saved basename from the database.
+    service = FeishuBotService(db, settings, messenger)
+    assert db.get_app_setting("chat_latest_image:chat") == "upload.jpg"
+    assert service._load_chat_latest_image("other-chat") is None
+    for command, source in [("/edit 换背景", b"uploaded"), ("/改图 换背景", b"edited upload")]:
+        assert await service.handle_text_message(chat_id="chat", message_id=command, text=command)
+        assert edit.await_args.args == (source, "换背景")
+        assert messenger.images[-1] == (command, b"edited upload", "edited.png")
+    assert db.list_recent_chat_messages("chat")[-2]["content"] == "/改图 换背景"
+
+    assert await service.handle_text_message(chat_id="chat", message_id="clear", text="/clear")
+    assert db.get_app_setting("chat_latest_image:chat") is None
+    assert not service._has_chat_latest_image("chat")
+    assert not db.list_recent_chat_messages("chat")
+    assert await service.handle_text_message(
+        chat_id="chat", message_id="missing", text="/edit 加字",
+    )
+    assert messenger.texts[-1] == (
+        "missing", "当前会话还没有可修改的图片，先发我一张图或让我画一张吧~",
+    )
+    assert edit.await_count == 2
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (ValueError("invalid"), "修改失败"),
+    (TimeoutError(), "修改超时"),
+    (RuntimeError("delivery failed"), "发送失败"),
+])
+async def test_feishu_edit_errors_preserve_uploaded_source(
+    workspace, monkeypatch, failure, expected,
+):
+    db, settings, _ = workspace
+    settings.vision_api_key = ""
+    messenger = ImageEditingMessenger()
+    service = FeishuBotService(db, settings, messenger)
+    if isinstance(failure, RuntimeError):
+        edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edited.png"))
+
+        def fail_delivery(*args, **kwargs):
+            raise failure
+
+        monkeypatch.setattr(messenger, "reply_image", fail_delivery)
+    else:
+        edit = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    assert await service.handle_image_message(
+        chat_id="chat", message_id="upload", image_key="key", prompt="/edit 加字",
+    )
+    assert expected in messenger.texts[-1][1]
+    assert service._load_chat_latest_image("chat") == b"uploaded"
+    assert not db.list_recent_chat_messages("chat")
+
+
+async def test_feishu_remembers_upload_above_vision_limit(workspace, monkeypatch):
+    db, settings, _ = workspace
+    settings.vision_api_key = "configured"
+    messenger = ImageEditingMessenger(b"x" * (feishu._MAX_IMAGE_BYTES + 1))
+    service = FeishuBotService(db, settings, messenger)
+    analyze = AsyncMock()
+    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    assert await service.handle_image_message(chat_id="chat", message_id="large", image_key="key")
+    analyze.assert_not_called()
+    assert service._load_chat_latest_image("chat") == messenger.data
+
+
+def test_feishu_ignores_invalid_latest_image_pointers(workspace):
+    db, settings, _ = workspace
+    service = FeishuBotService(db, settings, Messenger())
+    artifact = service._save_chat_latest_image("chat", b"valid", "test.png")
+    outside = settings.data_dir / "outside.png"
+    outside.write_bytes(b"private")
+    (artifact.parent / "external.png").symlink_to(outside)
+    (artifact.parent / "oversized.png").write_bytes(b"x" * (feishu.MAX_IMAGE_EDIT_BYTES + 1))
+    for filename in ("../outside.png", str(outside), "safe..png", "sub\\test.png",
+                     "missing.png", "external.png", "oversized.png"):
+        db.set_app_setting("chat_latest_image:chat", filename)
+        assert not service._has_chat_latest_image("chat")
+        assert service._load_chat_latest_image("chat") is None
+    db.set_app_setting("chat_latest_image:chat", artifact.name)
+    assert service._has_chat_latest_image("chat")
+    assert service._load_chat_latest_image("chat") == b"valid"

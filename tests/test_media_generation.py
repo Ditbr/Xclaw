@@ -6,6 +6,8 @@ import random
 import socket
 import traceback
 from base64 import b64encode
+from email import policy
+from email.parser import BytesParser
 from io import BytesIO
 from unittest.mock import AsyncMock
 from zipfile import ZipFile
@@ -15,7 +17,14 @@ import pytest
 from PIL import Image
 
 from xclaw.config import Settings
-from xclaw.llm.image_gen import GeneratedImage, generate_image_bytes
+from xclaw.llm.image_gen import (
+    MAX_IMAGE_EDIT_BYTES,
+    GeneratedImage,
+    ImageTimeoutError,
+    _prepare_edit_input,
+    edit_image_bytes,
+    generate_image_bytes,
+)
 from xclaw.pipeline.export import (
     MAX_ARTIFACT_BYTES,
     build_export_bytes,
@@ -113,7 +122,8 @@ async def test_generate_image_base64_and_trace(settings, large):
 
 
 @pytest.mark.parametrize("case", ["public", "private", "redirect", "http", "oversize"])
-async def test_generate_image_download_is_public_https_and_bounded(settings, monkeypatch, case):
+@pytest.mark.parametrize("operation", ["generate", "edit"])
+async def test_image_download_is_public_https_and_bounded(settings, monkeypatch, case, operation):
     def resolve(host, port, *, type):
         ip = "127.0.0.1" if host == "private.example" else "93.184.216.34"
         return [(socket.AF_INET, type, 0, "", (ip, port))]
@@ -150,11 +160,15 @@ async def test_generate_image_download_is_public_https_and_bounded(settings, mon
         return httpx.Response(200, content=raw)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(request_handler)) as client:
+        if operation == "edit":
+            call = edit_image_bytes(raw, "cat", settings=settings, client=client)
+        else:
+            call = generate_image_bytes("cat", settings=settings, client=client)
         if case == "public":
-            assert (await generate_image_bytes("cat", settings=settings, client=client)).data == raw
+            assert (await call).data == raw
         else:
             with pytest.raises(ValueError, match="public HTTPS URL"):
-                await generate_image_bytes("cat", settings=settings, client=client)
+                await call
     assert len(downloads) == (0 if case in {"private", "http"} else 1)
 
 
@@ -233,6 +247,124 @@ async def test_image_validates_settings_and_arguments(settings):
     ]:
         with pytest.raises(ValueError, match=error):
             await generate_image_bytes(prompt, size=size, settings=settings)
+
+
+@pytest.mark.parametrize(("edit_model", "expected_model"), [
+    ("  custom-edit  ", "custom-edit"),
+    ("  ", "qwen-image-2.1"),
+])
+async def test_edit_image_multipart_normalizes_webp_and_records_trace(
+    settings, edit_model, expected_model,
+):
+    settings.image_edit_model = edit_model
+    db = Database(settings.db_path)
+    db.init_schema()
+    source = BytesIO()
+    Image.new("RGBA", (2400, 1200), (50, 100, 150, 120)).save(source, "WEBP", lossless=True)
+    raw = png()
+
+    def provider(request):
+        assert request.method == "POST"
+        assert str(request.url) == "https://gateway.example/v1/images/edits"
+        assert request.headers["authorization"] == "Bearer test-provider-key"
+        content_type = request.headers["content-type"]
+        assert content_type.startswith("multipart/form-data; boundary=")
+        message = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {content_type}\r\n\r\n".encode() + request.content,
+        )
+        parts = {part.get_param("name", header="content-disposition"): part
+                 for part in message.iter_parts()}
+        upload = parts.pop("image")
+        assert {name: part.get_payload(decode=True).decode() for name, part in parts.items()} == {
+            "model": expected_model, "prompt": "改成油画", "size": "768x1024",
+        }
+        assert (upload.get_filename(), upload.get_content_type()) == ("input.png", "image/png")
+        with Image.open(BytesIO(upload.get_payload(decode=True))) as image:
+            assert (image.format, image.mode, image.size) == ("PNG", "RGBA", (1600, 800))
+            assert image.getpixel((0, 0))[3] == 120
+        return httpx.Response(200, json={"data": [{"b64_json": b64encode(raw).decode()}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        edited = await edit_image_bytes(
+            source.getvalue(), "  改成油画  ", size="768x1024",
+            settings=settings, db=db, run_id="edit-run", client=client,
+        )
+    assert edited == GeneratedImage(raw, "image/png", "edited.png")
+    with db.connect() as connection:
+        trace = connection.execute("SELECT * FROM traces").fetchone()
+    assert (trace["run_id"], trace["span_name"], trace["model"], trace["status"]) == (
+        "edit-run", "llm.image_edit", expected_model, "ok",
+    )
+    assert json.loads(trace["meta_json"]) == {
+        "size": "768x1024", "mime": "image/png", "bytes": len(raw),
+    }
+
+
+def test_edit_input_applies_exif_orientation():
+    source = BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (1800, 900), "red").save(source, "JPEG", exif=exif)
+    data, filename, mime = _prepare_edit_input(source.getvalue())
+    assert (filename, mime) == ("input.png", "image/png")
+    with Image.open(BytesIO(data)) as image:
+        assert (image.mode, image.size) == ("RGB", (800, 1600))
+        assert image.getexif().get(274) is None
+
+
+def test_edit_input_falls_back_to_jpeg_when_png_is_too_large():
+    source = png(large=True)
+    assert len(source) > 4 * 1024 * 1024
+    data, filename, mime = _prepare_edit_input(source)
+    assert (filename, mime) == ("input.jpg", "image/jpeg")
+    assert len(data) <= 4 * 1024 * 1024
+    with Image.open(BytesIO(data)) as image:
+        assert (image.format, image.mode, image.size) == ("JPEG", "RGB", (1024, 1024))
+
+
+async def test_edit_rejects_invalid_input_before_request(settings):
+    large = BytesIO()
+    Image.new("L", (5001, 5000)).save(large, "PNG")
+
+    def provider(_):
+        pytest.fail("An invalid edit must not reach the provider")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        for raw, prompt, size, error in [
+            (b"", "edit", "512x512", "non-empty"),
+            (b"x" * (MAX_IMAGE_EDIT_BYTES + 1), "edit", "512x512", "10 MiB"),
+            (b"not an image", "edit", "512x512", "invalid"),
+            (large.getvalue(), "edit", "512x512", "25 million pixels"),
+            (png(), " ", "512x512", "prompt"),
+            (png(), "edit", "1x1", "size"),
+        ]:
+            with pytest.raises(ValueError, match=error):
+                await edit_image_bytes(raw, prompt, size=size, settings=settings, client=client)
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "deadline"])
+async def test_edit_provider_failures_are_redacted_and_traced(settings, failure):
+    settings.image_gen_timeout_seconds = 0.05 if failure == "deadline" else 10
+    db = Database(settings.db_path)
+    db.init_schema()
+
+    async def provider(request):
+        if failure == "deadline":
+            await asyncio.Event().wait()
+        if failure == "timeout":
+            raise httpx.ReadTimeout("secret", request=request)
+        return httpx.Response(429, content=b"secret")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        error_type = ValueError if failure == "http" else ImageTimeoutError
+        message = "HTTP 429" if failure == "http" else "editing timed out"
+        with pytest.raises(error_type, match=message) as error:
+            await edit_image_bytes(png(), "edit", settings=settings, db=db, client=client)
+    assert "secret" not in "".join(traceback.format_exception(error.value))
+    with db.connect() as connection:
+        assert tuple(connection.execute("SELECT span_name, status FROM traces").fetchone()) == (
+            "llm.image_edit", "error",
+        )
 
 
 def test_text_export_formats():
@@ -460,3 +592,77 @@ async def test_media_tools_return_clean_errors(settings, caplog):
     }
     assert "Could not deliver generated attachment (RuntimeError)" in caplog.messages
     assert "private response body" not in caplog.text
+
+
+async def test_edit_tool_can_follow_generation_and_shares_success_quota(settings, monkeypatch):
+    generate = AsyncMock(return_value=GeneratedImage(b"generated", "image/png", "generated.png"))
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edited.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    monkeypatch.setattr(media, "edit_image_bytes", edit)
+    latest = None
+
+    async def get_latest():
+        return latest.read_bytes() if latest else None
+
+    def remember(path):
+        nonlocal latest
+        latest = path
+
+    registry = ToolRegistry()
+    send = AsyncMock()
+    media.register_media_tools(
+        registry, settings=settings, db=None, on_send_image=send, on_send_file=None,
+        get_latest_image=get_latest, on_image_saved=remember, run_id="turn",
+    )
+    for _ in range(5):
+        assert await registry.call("edit_image", {"prompt": "fix"}) == {
+            "ok": False,
+            "error": "No recent image found in this chat to edit. "
+                     "Ask the user to send or generate an image first.",
+        }
+    assert (await registry.call("generate_image", {"prompt": "create"}))["ok"]
+    assert latest.read_bytes() == b"generated"
+    edited = await registry.call("edit_image", {"prompt": " fix ", "size": "768x1024"})
+    assert edited["result"] == {
+        "status": "sent", "filename": "edited.png", "bytes": 6, "size": "768x1024",
+    }
+    assert latest.read_bytes() == b"edited"
+    edit.assert_awaited_once_with(
+        b"generated", "fix", size="768x1024", settings=settings, db=None, run_id="turn",
+    )
+    assert send.await_count == 2
+    for tool in ("generate_image", "edit_image"):
+        assert await registry.call(tool, {"prompt": "again"}) == {
+            "ok": False, "error": "Only 2 images can be generated per turn",
+        }
+
+
+async def test_edit_and_generate_share_attempt_quota(settings, monkeypatch):
+    generate = AsyncMock(side_effect=ValueError("generation failed"))
+    edit = AsyncMock(side_effect=ValueError("edit failed"))
+    source = AsyncMock(return_value=b"upload")
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    monkeypatch.setattr(media, "edit_image_bytes", edit)
+    registry = ToolRegistry()
+    remember = AsyncMock()
+    send = AsyncMock()
+    media.register_media_tools(
+        registry, settings=settings, db=None, on_send_image=send, on_send_file=None,
+        get_latest_image=source, on_image_saved=remember,
+    )
+    for _ in range(5):
+        assert not (await registry.call("edit_image", {"prompt": "ok", "size": "bad"}))["ok"]
+        assert not (await registry.call("edit_image", {"prompt": "  "}))["ok"]
+    source.assert_not_awaited()
+    for _ in range(2):
+        assert (await registry.call("edit_image", {"prompt": "fix"}))["error"] == "edit failed"
+        assert (await registry.call("generate_image", {"prompt": "draw"}))["error"] == (
+            "generation failed"
+        )
+    for tool in ("generate_image", "edit_image"):
+        assert await registry.call(tool, {"prompt": "again"}) == {
+            "ok": False, "error": "Image generation retry limit reached for this turn",
+        }
+    assert generate.await_count == edit.await_count == 2
+    remember.assert_not_awaited()
+    send.assert_not_awaited()

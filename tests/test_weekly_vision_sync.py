@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 from xclaw.channels import feishu
 from xclaw.cli import app
 from xclaw.config import FEISHU_DIGEST_CHAT_KEY, Settings
+from xclaw.llm.image_gen import MAX_IMAGE_EDIT_BYTES
 from xclaw.llm.vision import (
     _MAX_IMAGE_BYTES,
     analyze_image,
@@ -588,14 +589,16 @@ async def test_analyze_image_bounds_attempts_even_when_provider_never_returns(ru
 
 
 class ImageMessenger(PatchingMessenger):
-    def __init__(self, *, fail_patch=False):
+    def __init__(self, *, fail_patch=False, expect_placeholder=True):
         super().__init__()
         self.downloads = []
         self.fail_patch = fail_patch
+        self.expect_placeholder = expect_placeholder
 
     def download_message_resource(self, message_id, image_key, *, resource_type, max_bytes):
-        assert self.replies[-1][0] == message_id
-        assert "正在下载并解析图片..." in self.replies[-1][1]["elements"][0]["content"]
+        if self.expect_placeholder:
+            assert self.replies[-1][0] == message_id
+            assert "正在下载并解析图片..." in self.replies[-1][1]["elements"][0]["content"]
         self.downloads.append((message_id, image_key, resource_type, max_bytes))
         return PNG
 
@@ -707,7 +710,7 @@ async def test_feishu_stream_preview_is_drained_before_final_card(
 
 async def test_feishu_image_disabled_and_deduplicated(runtime):
     db, vault, settings = runtime
-    messenger = ImageMessenger()
+    messenger = ImageMessenger(expect_placeholder=False)
     service = feishu.FeishuBotService(db, settings, messenger, vault=vault)
     args = {"chat_id": "chat", "message_id": "om_disabled", "image_key": "img"}
     assert await service.handle_image_message(**args)
@@ -715,7 +718,9 @@ async def test_feishu_image_disabled_and_deduplicated(runtime):
     assert messenger.texts == [
         ("om_disabled", "图片理解尚未启用，请配置 XCLAW_VISION_API_KEY 后使用。"),
     ]
-    assert not messenger.replies and not messenger.downloads
+    assert not messenger.replies
+    assert messenger.downloads == [("om_disabled", "img", "image", MAX_IMAGE_EDIT_BYTES)]
+    assert service._load_chat_latest_image("chat") == PNG
     assert db.list_recent_chat_messages("chat") == []
 
 
@@ -736,7 +741,7 @@ async def test_feishu_image_replaces_thinking_card_and_persists_turn(
     args = {"chat_id": "chat", "message_id": "om_image", "image_key": "img"}
     assert await service.handle_image_message(**args)
     assert not await service.handle_image_message(**args)
-    assert messenger.downloads == [("om_image", "img", "image", _MAX_IMAGE_BYTES)]
+    assert messenger.downloads == [("om_image", "img", "image", MAX_IMAGE_EDIT_BYTES)]
     assert analyze.await_args.args == (PNG,)
     assert all(term in analyze.await_args.kwargs["prompt"] for term in ("架构图", "报错", "数据"))
     assert analyze.await_args.kwargs["db"] is db
@@ -803,7 +808,7 @@ def test_feishu_websocket_dispatches_post_with_first_image_and_text(runtime, mon
     monkeypatch.setattr(sdk_ws.Client, "start", start)
     monkeypatch.setattr(sdk_ws.Client, "_disconnect", AsyncMock())
     feishu.run_feishu_server(settings, db, vault)
-    assert messenger.downloads == [("om_post", "img_first", "image", _MAX_IMAGE_BYTES)]
+    assert messenger.downloads == [("om_post", "img_first", "image", MAX_IMAGE_EDIT_BYTES)]
     assert analyze.await_args.kwargs["prompt"] == "请解释图中关系\n重点看网关"
     assert db.list_recent_chat_messages("post-chat")[0]["content"] == (
         "[图片] 请解释图中关系\n重点看网关"
