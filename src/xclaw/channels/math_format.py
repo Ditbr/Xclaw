@@ -190,10 +190,13 @@ class _MathParser:
         return "".join(pieces)
 
 
+MENTION_PLACEHOLDER_RE = re.compile(r"\[\[at:((?:(?!\]\])[^\r\n]){1,32})\]\]")
+
 # A backtick fence cannot contain a backtick in its info string.
 _FENCE = re.compile(r"(?m)^ {0,3}(?:(?P<ticks>`{3,})[^`\r\n]*|(?P<tildes>~{3,})[^\r\n]*)\r?$")
 _PROSE_TOKEN = re.compile(
-    r"`+|(?P<protected>(?i:https?://)[^\s<>`]+|(?<!\w)[A-Za-z]:\\[^\s<>`]+"
+    r"`+|(?P<protected>" + MENTION_PLACEHOLDER_RE.pattern
+    + r"|(?i:https?://)[^\s<>`]+|(?<!\w)[A-Za-z]:\\[^\s<>`]+"
     r"|(?<![\w$])(?:\.{1,2}|~)?/[\w.-]+/[^\s<>`]+)|"
     r"\\[\\$`]|\\[()\[\]]|\$+|[\r\n]"
 )

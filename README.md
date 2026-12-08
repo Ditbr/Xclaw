@@ -104,6 +104,8 @@ docker compose up -d
 
 The dashboard is published at `127.0.0.1:8000`. To include the Feishu bot and/or QQ Official Bot (`q.qq.com` WebSocket v2), run `docker compose --profile feishu up -d` or `docker compose --profile feishu --profile qq up -d` (CLI: `xclaw serve-qq`). The [deployment guide](docs/deploy.md) covers Aliyun Shanghai, QQ bot setup, 宝塔面板, proxy access and backups.
 
+In QQ groups, @ the bot and send `叫我 昵称` to register your nickname or `群成员名单` to see registered members. Group replies and scheduled reminders can @ registered members. If QQ rejects Markdown delivery, the bot sends plain-text mentions.
+
 ### Feishu
 
 Enable bot capability for a Feishu custom app with permissions to send and receive messages. Select long-connection delivery and subscribe to `im.message.receive_v1` and `card.action.trigger`. Set `XCLAW_FEISHU_APP_ID` and `XCLAW_FEISHU_APP_SECRET` in `.env`. Start the bot when the console asks for a connection, then publish the app. For scheduled digests, send `/bind` in the target chat or set `XCLAW_FEISHU_DEFAULT_CHAT_ID`, which takes precedence. [Feishu event setup](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
@@ -146,7 +148,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **605 passed**. Ruff is clean.
+The offline suite reports **629 passed**. Ruff is clean.
 
 ```bash
 .venv/bin/pytest -q

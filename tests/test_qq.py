@@ -133,6 +133,154 @@ def test_sanitize_text_links_and_punctuation():
     assert qq.sanitize_qq_text("https://a.test/?next=https://b.test") == "a[.]test/?next=b[.]test"
 
 
+def test_qq_sanitizers_preserve_mention_placeholders():
+    text = r"[[at:小明]] [[at:$x^2$]] [[at:https://example.test]] [[at:**小红**]]"
+    assert qq.sanitize_qq_text(text) == text
+    assert qq.render_card_as_qq_text(feishu.build_agent_reply_card(text)) == text
+
+
+def test_qq_group_member_registry(workspace):
+    db, _, _ = workspace
+    db.touch_qq_group_member("group", "fresh")
+    db.touch_qq_group_member("group", "inactive")
+    db.touch_qq_group_member("group", "fresh")
+    assert [row["member_openid"] for row in db.list_qq_group_members("group")] == [
+        "fresh", "inactive",
+    ]
+    assert db.resolve_qq_group_member("group", " ") is None
+
+    assert db.set_qq_group_member_name("group", "member", " @ ÄL\x00\u200b  Ice\x7f ") == "ÄL Ice"
+    [named, *_] = db.list_qq_group_members("group")
+    db.touch_qq_group_member("group", "member")
+    assert db.list_qq_group_members("group", limit=1)[0]["updated_at"] > named["updated_at"]
+    assert db.resolve_qq_group_member("group", " @ Äl iCE ") == {
+        "member_openid": "member", "display_name": "ÄL Ice",
+    }
+    assert db.resolve_qq_group_member("group", "ÄL") is None
+    with pytest.raises(ValueError, match="That nickname is already taken in this group"):
+        db.set_qq_group_member_name("group", "other", "äl ICE")
+    assert db.set_qq_group_member_name("other-group", "other", "äl ICE") == "äl ICE"
+    assert db.set_qq_group_member_name("group", "member", "äl ice") == "äl ice"
+    assert db.set_qq_group_member_name("group", "member", "z" * 21) == "z" * 20
+    assert db.resolve_qq_group_member("group", "äl ice") is None
+    db.set_qq_group_member_name("group", "inactive", "A")
+    assert [row["display_name"] for row in db.list_qq_group_members("group")] == [
+        "A", "z" * 20, "",
+    ]
+
+
+@pytest.mark.parametrize("name", [
+    "", "@\x00\u200b", "All", "EVERYONE", "全体", "全体成员", "@Me", "我",
+])
+def test_qq_group_member_registry_rejects_empty_and_reserved_names(workspace, name):
+    db, _, _ = workspace
+    with pytest.raises(ValueError, match="non-empty nickname"):
+        db.set_qq_group_member_name("group", "member", name)
+    assert db.list_qq_group_members("group") == []
+
+
+def test_qq_group_member_registry_serializes_duplicate_checks(workspace):
+    db, _, _ = workspace
+
+    def register(member):
+        try:
+            return db.set_qq_group_member_name("group", member, "Shared")
+        except ValueError as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(register, ["first", "second"])) == [
+            "Shared", "That nickname is already taken in this group",
+        ]
+    assert len(db.list_qq_group_members("group")) == 1
+
+
+@pytest.mark.parametrize(("target_type", "sender", "text", "expected"), [
+    ("group", "", "[[at:小明]] 开会", {
+        "msg_type": 2, "markdown": {"content": '<qqbot-at-user id="member_openid" /> 开会'},
+    }),
+    ("group", "speaker", "[[at: ME ]] 收到", {
+        "msg_type": 2, "markdown": {"content": '<qqbot-at-user id="speaker" /> 收到'},
+    }),
+    ("group", "", "[[at:all]] 有通知", {
+        "msg_type": 2, "markdown": {"content": "<qqbot-at-everyone /> 有通知"},
+    }),
+    ("group", "", "[[at:路人]]", {"msg_type": 0, "content": "@路人"}),
+    ("group", "", "[[at:me]]", {"msg_type": 0, "content": "@me"}),
+    ("c2c", "speaker", "[[at:小明]] [[at:me]] [[at:all]]", {
+        "msg_type": 0, "content": "@小明 @me @all",
+    }),
+])
+def test_qq_reply_resolves_mentions(workspace, transport, target_type, sender, text, expected):
+    db, _, _ = workspace
+    db.set_qq_group_member_name("target", "member_openid", "小明")
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client, db=db)
+    messenger.register_incoming(
+        "reply", chat_id=f"qq:{target_type}:target", target_type=target_type,
+        target_openid="target", qq_msg_id="msg", sender_openid=sender,
+    )
+    messenger.reply_text("reply", text)
+    [request] = requests
+    assert json.loads(request.content) == {**expected, "msg_id": "msg", "msg_seq": 1}
+
+
+def test_qq_reply_keeps_markdown_mentions_whole_at_split_and_truncation(workspace, transport):
+    db, _, _ = workspace
+    db.set_qq_group_member_name("group", "member_openid", "小明")
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client, db=db)
+    messenger.register_incoming(
+        "reply", chat_id="qq:group:group", target_type="group", target_openid="group",
+        qq_msg_id="msg",
+    )
+    messenger.reply_text("reply", "字" * 1799 + "[[at:小明]] 请检查")
+    first, second = [json.loads(request.content) for request in requests]
+    tag = '<qqbot-at-user id="member_openid" />'
+    assert first["markdown"]["content"] == "字" * 1799
+    assert second["markdown"]["content"] == f"{tag} 请检查"
+    assert first["msg_type"] == second["msg_type"] == 2
+    assert qq.split_qq_message(
+        f"前缀{tag}后缀", max_chars=20, max_chunks=1, preserve_mentions=True,
+    ) == ["前缀\n…（内容已截断）"]
+
+
+@pytest.mark.parametrize("proactive", [False, True])
+def test_qq_markdown_falls_back_to_plain_text(workspace, proactive, caplog):
+    db, _, _ = workspace
+    db.set_qq_group_member_name("group", "member_openid", "小明")
+    payloads = []
+
+    def openapi(request):
+        if str(request.url) == qq.QQ_TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "token", "expires_in": 7200})
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        return httpx.Response(403 if payload["msg_type"] == 2 else 200)
+
+    with httpx.Client(transport=httpx.MockTransport(openapi)) as client:
+        tokens = qq.QQTokenProvider("app", "secret", client)
+        messenger = qq.QQAPIMessenger(tokens, client, client, db=db)
+        text = "[[at:小明]] [[at:everyone]] [[at:路人]]"
+        if proactive:
+            card = {"elements": [{"tag": "markdown", "content": text}]}
+            messenger.send_card("qq:group:group", card)
+            fallback = {"msg_type": 0, "content": "@小明 @全体成员 @路人"}
+        else:
+            messenger.register_incoming(
+                "reply", chat_id="qq:group:group", target_type="group", target_openid="group",
+                qq_msg_id="msg", sender_openid="member_openid",
+            )
+            messenger.reply_text("reply", "[[at:me]] " + text)
+            fallback = {
+                "msg_type": 0, "content": "@小明 @小明 @全体成员 @路人",
+                "msg_id": "msg", "msg_seq": 2,
+            }
+    assert [payload["msg_type"] for payload in payloads] == [2, 0]
+    assert payloads[1] == fallback
+    assert "falling back to plain text" in caplog.text
+
+
 @pytest.mark.parametrize("sanitize_urls", [True, False])
 def test_qq_formats_math_in_plain_replies_and_rendered_cards(transport, sanitize_urls):
     tokens, client, requests = transport
@@ -449,6 +597,111 @@ async def test_service_commands_use_channel_specific_bindings_and_admins(workspa
         "id": "5", "author": {"id": "any-qq-user"}, "content": "/bind",
     })
     assert db.get_app_setting(QQ_DIGEST_CHAT_KEY) == "qq:c2c:any-qq-user"
+
+
+async def test_qq_group_nickname_commands_are_group_only_and_deduplicated(
+    workspace, transport, monkeypatch,
+):
+    db, settings, _ = workspace
+    tokens, client, requests = transport
+    service = qq.QQBotService(db, settings, qq.QQAPIMessenger(tokens, client, client))
+    shared_handler = AsyncMock(return_value=True)
+    monkeypatch.setattr(service._service, "handle_text_message", shared_handler)
+
+    async def group(message_id, sender, content):
+        return await service.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": message_id, "author": {"member_openid": sender}, "group_openid": "team",
+            "content": f"<@!app> {content}",
+        })
+
+    assert await group("1", "member-one", "叫我 小明")
+    assert not await group("1", "member-one", "叫我 已忽略")
+    assert await group("2", "member-two", "/绑定昵称 小明")
+    assert await group("3", "member-two", "群改名 @Everyone")
+    assert await group("4", "member-two", "叫我 ")
+    assert await group("5", "member-two", "/群成员名单！")
+    assert not await group("5", "member-two", "群成员名单")
+    registered, duplicate, reserved, empty, roster = [
+        json.loads(request.content)["content"] for request in requests
+    ]
+    assert "已登记你的群昵称「小明」" in registered
+    assert "That nickname is already taken in this group" in duplicate
+    assert "昵称登记失败" in reserved and "reserved mention" in reserved
+    assert "昵称登记失败" in empty and "non-empty nickname" in empty
+    assert "已登记的群成员：小明" in roster
+    assert "未登记昵称的活跃成员：1 人" in roster
+    assert "发「叫我 你的称呼」即可登记，之后大家就能让我 @你 啦。" in roster
+    assert "member-one" not in roster and "member-two" not in roster
+    shared_handler.assert_not_awaited()
+
+    for index, content in enumerate(("叫我 小红", "群成员名单")):
+        assert await service.handle_event("C2C_MESSAGE_CREATE", {
+            "id": f"direct-{index}", "author": {"user_openid": "member-one"}, "content": content,
+        })
+    assert [call.kwargs["text"] for call in shared_handler.await_args_list] == [
+        "叫我 小红", "群成员名单",
+    ]
+    assert len(requests) == 5
+    assert db.resolve_qq_group_member("team", "小明")["member_openid"] == "member-one"
+    assert db.resolve_qq_group_member("team", "小红") is None
+
+
+@pytest.mark.parametrize("mention", ["", " [[at:小明]] [[at:me]]"])
+async def test_qq_group_agent_prompt_and_raw_tag_neutralization(workspace, transport, mention):
+    db, settings, _ = workspace
+    tokens, client, requests = transport
+    db.set_qq_group_member_name("group-private-id", "member-private-id", "小明")
+    db.set_qq_group_member_name("group-private-id", "speaker-private-id", "小红")
+    db.set_qq_group_member_name("other-group-id", "other-private-id", "隔壁成员")
+    db.touch_qq_group_member("group-private-id", "unnamed-private-id")
+    raw_tag = '<qqbot-at-user id="fake" />'
+    router = ScriptedRouter([[choice({"content": f"收到 {raw_tag}{mention}"}, "stop")]])
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    service = qq.QQBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event("GROUP_AT_MESSAGE_CREATE", {
+        "id": "prompt", "group_openid": "group-private-id",
+        "author": {"member_openid": "speaker-private-id"}, "content": "请通知小明。",
+    })
+    [(messages, _)] = router.requests
+    assert messages[0]["role"] == "system"
+    prompt = messages[0]["content"]
+    assert "本群已登记可 @ 的成员：小明、小红" in prompt
+    assert "当前发言者的昵称：小红" in prompt
+    assert "[[at:称呼]]" in prompt and "[[at:me]]" in prompt and "[[at:all]]" in prompt
+    assert "叫我 昵称" in prompt
+    assert "private-id" not in prompt and "隔壁成员" not in prompt
+
+    [request] = requests
+    payload = json.loads(request.content)
+    if mention:
+        assert payload["msg_type"] == 2
+        output = payload["markdown"]["content"]
+        assert '<qqbot-at-user id="member-private-id" />' in output
+        assert '<qqbot-at-user id="speaker-private-id" />' in output
+    else:
+        assert payload["msg_type"] == 0
+        output = payload["content"]
+    assert raw_tag not in output
+
+
+async def test_qq_group_scheduled_reminder_resolves_mentions(workspace, transport):
+    db, settings, _ = workspace
+    tokens, client, requests = transport
+    service = qq.QQBotService(db, settings, qq.QQAPIMessenger(tokens, client, client))
+    db.set_qq_group_member_name("group", "member_openid", "小明")
+    assert await service.handle_event("GROUP_AT_MESSAGE_CREATE", {
+        "id": "reminder", "author": {"member_openid": "sender"}, "group_openid": "group",
+        "content": "/remind 2099-01-01T08:00 [[at:小明]] 检查项目",
+    })
+    assert await service._service._watch_scheduler.tick(now=datetime(2099, 1, 1, tzinfo=UTC)) == 1
+    response, proactive = requests
+    assert json.loads(response.content)["msg_type"] == 0
+    assert proactive.url.path == "/v2/groups/group/messages"
+    payload = json.loads(proactive.content)
+    assert payload["msg_type"] == 2
+    assert '<qqbot-at-user id="member_openid" /> 检查项目' in payload["markdown"]["content"]
+    assert "msg_id" not in payload
 
 
 @pytest.mark.parametrize("question", ["", "What is shown?"])

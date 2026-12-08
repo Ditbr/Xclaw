@@ -228,6 +228,14 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON chat_messages(chat_id, id DESC);
 
+CREATE TABLE IF NOT EXISTS qq_group_members (
+    group_openid TEXT NOT NULL,
+    member_openid TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (group_openid, member_openid)
+);
+
 CREATE TABLE IF NOT EXISTS user_memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_key TEXT NOT NULL,
@@ -353,6 +361,7 @@ class Database:
         try:
             conn.row_factory = sqlite3.Row
             conn.create_function("fts_text", 1, _fts_text, deterministic=True)
+            conn.create_function("qq_name_key", 1, str.lower, deterministic=True)
             conn.execute("PRAGMA foreign_keys = ON;")
             yield conn
             conn.commit()
@@ -1523,6 +1532,90 @@ class Database:
     def clear_chat_messages(self, chat_id: str) -> int:
         with self.connect() as conn:
             return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
+
+    def touch_qq_group_member(self, group_openid: str, member_openid: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO qq_group_members (group_openid, member_openid, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (group_openid, member_openid) DO UPDATE
+                SET updated_at = excluded.updated_at
+                """,
+                (group_openid, member_openid, _iso(datetime.now(UTC))),
+            )
+
+    def set_qq_group_member_name(
+        self, group_openid: str, member_openid: str, display_name: str,
+    ) -> str:
+        printable = "".join(
+            char for char in display_name
+            if not (
+                ord(char) < 32 or char == "\x7f" or unicodedata.category(char) == "Cf"
+                or char == "\u034f"  # Combining grapheme joiner, also zero-width.
+            )
+        )
+        name = " ".join(printable.split()).lstrip("@ ")[:20].rstrip()
+        key = name.lower()
+        if not name or key in {"all", "everyone", "全体", "全体成员", "me", "我"}:
+            raise ValueError("Choose a non-empty nickname that is not a reserved mention")
+        with self.connect() as conn:
+            # Keep the duplicate check and upsert atomic across concurrent writers.
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                """
+                SELECT 1 FROM qq_group_members
+                WHERE group_openid = ? AND member_openid != ? AND qq_name_key(display_name) = ?
+                """,
+                (group_openid, member_openid, key),
+            ).fetchone():
+                raise ValueError("That nickname is already taken in this group")
+            conn.execute(
+                """
+                INSERT INTO qq_group_members (group_openid, member_openid, display_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (group_openid, member_openid) DO UPDATE
+                SET display_name = excluded.display_name, updated_at = excluded.updated_at
+                """,
+                (group_openid, member_openid, name, _iso(datetime.now(UTC))),
+            )
+        return name
+
+    def list_qq_group_members(self, group_openid: str, limit: int = 50) -> list[dict[str, str]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT group_openid, member_openid, display_name, updated_at FROM qq_group_members
+                WHERE group_openid = ?
+                ORDER BY display_name = '', qq_name_key(display_name), updated_at DESC
+                LIMIT ?
+                """,
+                (group_openid, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_qq_group_member_name(self, group_openid: str, member_openid: str) -> str:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT display_name FROM qq_group_members "
+                "WHERE group_openid = ? AND member_openid = ?",
+                (group_openid, member_openid),
+            ).fetchone()
+        return row["display_name"] if row else ""
+
+    def resolve_qq_group_member(self, group_openid: str, name: str) -> dict[str, str] | None:
+        key = name.strip().lstrip("@").strip().lower()
+        if not key:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT member_openid, display_name FROM qq_group_members
+                WHERE group_openid = ? AND qq_name_key(display_name) = ?
+                """,
+                (group_openid, key),
+            ).fetchone()
+        return dict(row) if row else None
 
     def add_user_memory(self, scope_key: str, content: str) -> dict[str, Any]:
         content = content.strip()

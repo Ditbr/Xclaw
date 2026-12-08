@@ -843,6 +843,7 @@ class FeishuBotService:
         default_reply_prefix: str | None = None,
         assistant_prompt: str | None = None,
         image_prompt: str | None = None,
+        prompt_context_provider: Callable[[str, str], str] | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -861,6 +862,7 @@ class FeishuBotService:
             if assistant_prompt is None else assistant_prompt
         )
         self._image_prompt = _IMAGE_PROMPT if image_prompt is None else image_prompt
+        self._prompt_context_provider = prompt_context_provider
         self._vault = vault if vault is not None else MarkdownVault(settings.vault_dir)
         self._retriever = HybridRetriever(db, settings)
         self._watch_scheduler = WatchScheduler(
@@ -1781,6 +1783,10 @@ class FeishuBotService:
                         ]
                         heading = "\n用户长期记忆（跨会话持久，/clear 不会清除）：\n"
                         prompt += heading + "\n".join(lines)
+                if self._prompt_context_provider is not None:
+                    extra_context = self._prompt_context_provider(chat_id, sender_open_id)
+                    if extra_context:
+                        prompt += "\n" + extra_context
                 agent = AgentLoop(
                     router,
                     context,
