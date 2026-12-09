@@ -6,6 +6,7 @@ import socket
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
+from itertools import count
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
@@ -495,6 +496,16 @@ async def test_ingest_retry_repairs_vault_and_indexes_without_synthesizing_again
     assert db.list_raw_items()[0]["status"] == "synthesized"
 
 
+def test_tavily_api_keys(monkeypatch):
+    monkeypatch.setenv(
+        "XCLAW_TAVILY_API_KEY",
+        " test-key-b, ,your_api_key_here,test-key-a, test-key-b, your_embedding_api_key_here,",
+    )
+    settings = Settings(_env_file=None)
+    assert settings.tavily_api_keys == ("test-key-b", "test-key-a")
+    assert "tavily_api_key" not in repr(settings)
+
+
 @pytest.mark.parametrize("time_range", [None, "day", "week", "month", "year"])
 async def test_tavily_takes_priority(settings, time_range):
     settings.tavily_api_key = "tavily"
@@ -530,6 +541,63 @@ async def test_tavily_takes_priority(settings, time_range):
     assert [hit.snippet for hit in result.hits] == ["Example result"]
 
 
+async def test_tavily_keys_rotate(settings, monkeypatch):
+    settings.tavily_api_key = "test-key-a,test-key-b,test-key-c"
+    monkeypatch.setattr(web, "_TAVILY_ROTATION", count())
+    attempted = []
+
+    def respond(request):
+        assert request.url.host == "api.tavily.com"
+        attempted.append(request.headers["authorization"])
+        return httpx.Response(
+            200, json={"results": [{"title": "Test", "url": "https://example.test/"}]}
+        )
+
+    async with client_for(respond) as client:
+        for _ in range(4):
+            result = await web_search("agents", settings=settings, client=client)
+            assert result.provider == "tavily"
+
+    assert attempted == [
+        "Bearer test-key-a",
+        "Bearer test-key-b",
+        "Bearer test-key-c",
+        "Bearer test-key-a",
+    ]
+
+
+@pytest.mark.parametrize("failure", [429, 432, "invalid-json", "network", "timeout"])
+async def test_tavily_key_failover(settings, monkeypatch, failure):
+    settings.tavily_api_key = "test-key-a,test-key-b"
+    settings.web_search_timeout_seconds = 0.05
+    monkeypatch.setattr(web, "_TAVILY_ROTATION", count())
+    attempted = []
+
+    async def respond(request):
+        assert request.url.host == "api.tavily.com"
+        authorization = request.headers["authorization"]
+        attempted.append(authorization)
+        if authorization == "Bearer test-key-a":
+            if failure == "timeout":
+                await asyncio.sleep(1)
+                pytest.fail("The request should time out before returning")
+            if failure == "network":
+                raise httpx.ConnectError("offline", request=request)
+            if failure == "invalid-json":
+                return httpx.Response(200, text="invalid JSON")
+            return httpx.Response(failure)
+        return httpx.Response(
+            200, json={"results": [{"title": "Test", "url": "https://example.test/"}]}
+        )
+
+    async with client_for(respond) as client:
+        result = await web_search("agents", settings=settings, client=client)
+
+    assert result.provider == "tavily"
+    assert [hit.url for hit in result.hits] == ["https://example.test/"]
+    assert attempted == ["Bearer test-key-a", "Bearer test-key-b"]
+
+
 @pytest.mark.parametrize(
     ("tavily_fails", "time_range", "freshness"),
     [
@@ -540,13 +608,14 @@ async def test_tavily_takes_priority(settings, time_range):
         (False, "year", "oneYear"),
     ],
 )
-async def test_bocha_search(settings, tavily_fails, time_range, freshness):
-    settings.tavily_api_key = "tavily" if tavily_fails else "your_api_key_here"
+async def test_bocha_search(settings, monkeypatch, tavily_fails, time_range, freshness):
+    settings.tavily_api_key = "test-key-a,test-key-b" if tavily_fails else "your_api_key_here, ,"
     settings.bocha_api_key = "bocha"
+    monkeypatch.setattr(web, "_TAVILY_ROTATION", count())
     requested = []
 
     def respond(request):
-        requested.append(request.url.host)
+        requested.append(request.headers["authorization"])
         if request.url.host == "api.tavily.com":
             assert json.loads(request.content)["time_range"] == time_range
             return httpx.Response(429)
@@ -578,7 +647,32 @@ async def test_bocha_search(settings, tavily_fails, time_range, freshness):
         result = await web_search("技术", settings=settings, client=client, time_range=time_range)
     assert result.provider == "bocha"
     assert result.hits[0].snippet == "网页摘要"
-    assert requested == (["api.tavily.com"] if tavily_fails else []) + ["api.bochaai.com"]
+    tavily_attempts = ["Bearer test-key-a", "Bearer test-key-b"] if tavily_fails else []
+    assert requested == [*tavily_attempts, "Bearer bocha"]
+
+
+async def test_all_tavily_keys_fail_and_search_uses_zero_key_providers(settings, monkeypatch):
+    settings.tavily_api_key = "test-key-a,test-key-b"
+    monkeypatch.setattr(web, "_TAVILY_ROTATION", count())
+    tavily_attempts = []
+    public_providers = set()
+
+    def respond(request):
+        if request.url.host == "api.tavily.com":
+            tavily_attempts.append(request.headers["authorization"])
+            return httpx.Response(432)
+        assert tavily_attempts == ["Bearer test-key-a", "Bearer test-key-b"]
+        public_providers.add(request.url.host)
+        if request.url.host == "export.arxiv.org":
+            return httpx.Response(200, text=ATOM)
+        return httpx.Response(503)
+
+    async with client_for(respond) as client:
+        result = await web_search("agents", settings=settings, client=client)
+
+    assert result.provider == "zero-key"
+    assert [hit.source for hit in result.hits] == ["arXiv"]
+    assert public_providers == {"export.arxiv.org", "api.github.com", "hn.algolia.com"}
 
 
 @pytest.mark.parametrize("failure", [None, "http", "timeout"])

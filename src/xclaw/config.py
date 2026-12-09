@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = Field(default=20.0, gt=0, allow_inf_nan=False)
     max_concurrent_collectors: int = 4
 
-    tavily_api_key: str = ""
+    tavily_api_key: str = Field(default="", repr=False)
     bocha_api_key: str = ""
     web_search_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
 
@@ -114,6 +114,11 @@ class Settings(BaseSettings):
     qq_admin_open_ids: str = ""
     qq_sanitize_urls: bool = True
     qq_progress_notice_seconds: float = Field(default=12.0, ge=0.0, allow_inf_nan=False)
+
+    @property
+    def tavily_api_keys(self) -> tuple[str, ...]:
+        keys = map(str.strip, self.tavily_api_key.split(","))
+        return tuple(dict.fromkeys(filter(has_api_key, keys)))
 
     @property
     def admin_open_id_set(self) -> frozenset[str]:

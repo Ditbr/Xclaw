@@ -197,7 +197,7 @@ _ASSISTANT_PROMPT = (
 
 
 def _search_backend_status(settings: Settings) -> str:
-    if has_api_key(settings.tavily_api_key):
+    if settings.tavily_api_keys:
         return "当前实时搜索后端：Tavily 全网搜索（已启用，支持中文与全网实时检索）"
     if has_api_key(settings.bocha_api_key):
         return "当前实时搜索后端：Bocha 全网搜索（已启用，支持中文与全网实时检索）"

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import islice, zip_longest
+from itertools import count, islice, zip_longest
+from threading import Lock
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import httpx
@@ -28,10 +30,14 @@ if TYPE_CHECKING:
     from xclaw.storage.db import Database
     from xclaw.storage.vault import MarkdownVault
 
+logger = logging.getLogger(__name__)
+
 TimeRange = Literal["day", "week", "month", "year"]
 MAX_WEB_RESULTS = 8
 MAX_TOOL_SNIPPET_LENGTH = 260
 _MAX_RELEASES = 100
+_TAVILY_ROTATION = count()
+_TAVILY_ROTATION_LOCK = Lock()
 _RANGE_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
 _BOCHA_FRESHNESS = {"day": "oneDay", "week": "oneWeek", "month": "oneMonth", "year": "oneYear"}
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -126,14 +132,16 @@ async def _search(
     client: httpx.AsyncClient,
 ) -> WebSearchResponse:
     timeout = settings.web_search_timeout_seconds
+    tavily_keys = settings.tavily_api_keys
 
     async def request(method: str, url: str, *, token: str = "", **kwargs: Any) -> httpx.Response:
         headers = {"User-Agent": USER_AGENT}
         if token:
             headers["Authorization"] = f"Bearer {token.strip()}"
-        response = await client.request(
-            method, url, headers=headers, timeout=timeout, follow_redirects=False, **kwargs
-        )
+        async with asyncio.timeout(timeout):
+            response = await client.request(
+                method, url, headers=headers, timeout=timeout, follow_redirects=False, **kwargs
+            )
         response.raise_for_status()
         return response
 
@@ -141,19 +149,33 @@ async def _search(
         payload: dict[str, Any] = {"query": query, "max_results": count}
         if time_range is not None:
             payload["time_range"] = time_range
-        response = await request(
-            "POST",
-            "https://api.tavily.com/search",
-            token=settings.tavily_api_key,
-            json=payload,
-        )
-        return _unique(
-            (
-                _hit(row.get("title"), row.get("url"), row.get("content"), "Tavily")
-                for row in _objects(_object(response.json()).get("results"))
-            ),
-            count,
-        )
+        keys = tavily_keys
+        if len(keys) > 1:
+            with _TAVILY_ROTATION_LOCK:
+                start = next(_TAVILY_ROTATION) % len(keys)
+            keys = keys[start:] + keys[:start]
+
+        last_error = None
+        for key in keys:
+            try:
+                response = await request(
+                    "POST", "https://api.tavily.com/search", token=key, json=payload
+                )
+                data = _object(response.json())
+            except (httpx.HTTPError, TimeoutError, ValueError) as error:
+                logger.debug("Tavily search attempt failed")
+                last_error = error
+                continue
+            return _unique(
+                (
+                    _hit(row.get("title"), row.get("url"), row.get("content"), "Tavily")
+                    for row in _objects(data.get("results"))
+                ),
+                count,
+            )
+        if last_error is not None:
+            raise last_error
+        return []
 
     async def bocha() -> list[WebSearchHit]:
         payload: dict[str, Any] = {"query": query, "summary": True, "count": count}
@@ -245,17 +267,14 @@ async def _search(
 
     async def attempt(fetch: Callable[[], Awaitable[list[WebSearchHit]]]) -> list[WebSearchHit]:
         try:
-            async with asyncio.timeout(timeout):
-                return await fetch()
+            return await fetch()
         except (httpx.HTTPError, TimeoutError, ValueError, ET.ParseError):
             return []
 
-    for provider, key, fetch in (
-        ("tavily", settings.tavily_api_key, tavily),
-        ("bocha", settings.bocha_api_key, bocha),
-    ):
-        if has_api_key(key) and (hits := await attempt(fetch)):
-            return WebSearchResponse(provider, hits)
+    if tavily_keys and (hits := await attempt(tavily)):
+        return WebSearchResponse("tavily", hits)
+    if has_api_key(settings.bocha_api_key) and (hits := await attempt(bocha)):
+        return WebSearchResponse("bocha", hits)
     cutoff = datetime.now(UTC) - timedelta(days=_RANGE_DAYS[time_range]) if time_range else None
     batches = await asyncio.gather(attempt(arxiv), attempt(github), attempt(hacker_news))
     hits = _unique((hit for row in zip_longest(*batches) for hit in row), count)
@@ -425,12 +444,13 @@ def register_web_tools(
             "indexed_vectors": result.indexed_vectors,
         }
 
+    tavily_attempts = max(1, len(settings.tavily_api_keys))
     registry.register(
         "web_search",
         "Search the live web. Use time_range for recent results and cite the URLs returned.",
         WebSearchArguments,
         search,
-        timeout=3 * settings.web_search_timeout_seconds + 1,
+        timeout=(tavily_attempts + 2) * settings.web_search_timeout_seconds + 1,
     )
     registry.register(
         "read_url",

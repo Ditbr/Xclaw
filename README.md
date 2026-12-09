@@ -84,6 +84,8 @@ uv run --no-sync xclaw dashboard
 
 Open the [dashboard](http://127.0.0.1:8000) to inspect runs, notes and traces. Set `XCLAW_DASHBOARD_TOKEN` to enable API authentication and enter it in the dashboard. For model-backed features, set the L1/L2 API keys in `.env`. Set the embedding key, base URL and model for semantic deduplication and vector retrieval. Relevant inputs and selected evidence are sent to the configured providers when those features run.
 
+For live web search, `XCLAW_TAVILY_API_KEY` accepts a single key or a comma-separated list such as `key1,key2`. Searches rotate the starting key and try the remaining keys if a request fails. If all Tavily keys fail, search falls back to Bocha when configured, then to the zero-key providers.
+
 ```bash
 uv run --no-sync xclaw digest --dry-run --limit 35
 uv run --no-sync xclaw digest --limit 35
@@ -159,7 +161,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **691 passed**. Ruff is clean.
+The offline suite reports **699 passed**. Ruff is clean.
 
 ```bash
 uv run pytest -q
