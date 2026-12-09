@@ -8,6 +8,7 @@ import re
 import socket
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -121,6 +122,8 @@ class BotRuntimeReporter:
         self.path = data_dir / "runtime" / f"bot_{channel}.json"
         self.interval_seconds = interval_seconds
         self._lock = Lock()
+        self._write_lock = Lock()
+        self._change_events: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._started = monotonic()
         self._attempted_connection = False
         self._state = _runtime_fields(channel, "starting")
@@ -129,12 +132,19 @@ class BotRuntimeReporter:
             hostname=socket.gethostname(), started_at=utc_now().isoformat(),
         )
 
+    def _notify_change(self) -> None:
+        # Called under _lock. Event.set runs on its owning loop, including for SDK threads.
+        for loop, changed in self._change_events:
+            with suppress(RuntimeError):  # The loop may have closed during shutdown.
+                loop.call_soon_threadsafe(changed.set)
+
     def mark_connecting(self) -> None:
         with self._lock:
             if self._attempted_connection:
                 self._state["reconnect_count"] += 1
             self._attempted_connection = True
             self._state.update(status="connecting", connected=False)
+            self._notify_change()
 
     def mark_connected(self) -> None:
         with self._lock:
@@ -142,6 +152,7 @@ class BotRuntimeReporter:
             self._state.update(
                 status="online", connected=True, last_connected_at=utc_now().isoformat(),
             )
+            self._notify_change()
 
     def mark_disconnected(self, reason: str | None = None) -> None:
         with self._lock:
@@ -151,12 +162,14 @@ class BotRuntimeReporter:
             )
             if reason:
                 self._record_error(reason)
+            self._notify_change()
 
     def mark_offline(self) -> None:
         with self._lock:
             if self._state["connected"]:
                 self._state["last_disconnected_at"] = utc_now().isoformat()
             self._state.update(status="offline", connected=False)
+            self._notify_change()
 
     def record_message_received(self) -> None:
         with self._lock:
@@ -180,8 +193,11 @@ class BotRuntimeReporter:
             self._state["active_tasks"] = max(0, count)
 
     def flush(self) -> None:
-        with self._lock:
-            self._state.update(
+        # Serialize snapshots and writes while leaving state updates free of file I/O.
+        with self._write_lock:
+            with self._lock:
+                snapshot = self._state.copy()
+            snapshot.update(
                 updated_at=utc_now().isoformat(),
                 uptime_seconds=round(monotonic() - self._started, 2),
                 rss_mb=process_rss_mb(),
@@ -193,11 +209,11 @@ class BotRuntimeReporter:
                     mode="w", encoding="utf-8", dir=self.path.parent, delete=False,
                 ) as file:
                     temporary = Path(file.name)
-                    json.dump(self._state, file, ensure_ascii=False)
+                    json.dump(snapshot, file, ensure_ascii=False)
                 os.replace(temporary, self.path)
                 temporary = None
             except OSError:
-                logger.warning("Could not write %s bot telemetry", self._state["channel"])
+                logger.warning("Could not write %s bot telemetry", snapshot["channel"])
             finally:
                 if temporary is not None:
                     try:
@@ -206,16 +222,27 @@ class BotRuntimeReporter:
                         logger.debug("Could not remove temporary bot telemetry")
 
     async def run_forever(self, active_tasks_fn: Callable[[], int] | None = None) -> None:
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+        with self._lock:
+            self._change_events.add((loop, changed))
         try:
             while True:
+                changed.clear()
                 if active_tasks_fn is not None:
                     self.set_active_tasks(active_tasks_fn())
                 await asyncio.to_thread(self.flush)
-                await asyncio.sleep(self.interval_seconds)
+                try:
+                    async with asyncio.timeout(self.interval_seconds):
+                        await changed.wait()
+                except TimeoutError:
+                    pass
         finally:
+            with self._lock:
+                self._change_events.remove((loop, changed))
             self.mark_offline()
             self.set_active_tasks(0)
-            self.flush()
+            await asyncio.to_thread(self.flush)
 
 
 def channel_configured(settings: Settings) -> dict[str, bool]:

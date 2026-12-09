@@ -192,6 +192,38 @@ async def test_reporter_cancellation_publishes_offline(settings, monkeypatch):
     assert result["status"] == "offline" and result["active_tasks"] == 0
 
 
+async def test_reporter_flushes_status_changes_before_next_heartbeat(settings, monkeypatch):
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "qq", interval_seconds=60)
+    loop = asyncio.get_running_loop()
+    flushed = asyncio.Event()
+    original = reporter.flush
+
+    def notify():
+        original()
+        loop.call_soon_threadsafe(flushed.set)
+
+    async def check_status(status, connected):
+        await asyncio.wait_for(flushed.wait(), timeout=3)
+        flushed.clear()
+        report = runtime_file(reporter)
+        assert (report["status"], report["connected"]) == (status, connected)
+
+    monkeypatch.setattr(reporter, "flush", notify)
+    task = asyncio.create_task(reporter.run_forever())
+    try:
+        await check_status("starting", False)
+        reporter.mark_connecting()
+        await check_status("connecting", False)
+        await asyncio.to_thread(reporter.mark_connected)
+        await check_status("online", True)
+        await asyncio.to_thread(reporter.mark_disconnected, "gateway closed")
+        await check_status("degraded", False)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
 def test_read_bot_runtimes(settings):
     settings.feishu_app_id = "fixture"
     settings.feishu_app_secret = uuid4().hex
@@ -1087,6 +1119,22 @@ async def test_service_reports_activity_errors_and_trace_channel(
     assert {row["channel"]: row["traces"]["calls_24h"] for row in rows} == {
         name: int(name == channel) for name in runtime.CHANNELS
     }
+
+
+@pytest.mark.parametrize(("seq", "payload"), [(5, ""), (6, None), (7, {})])
+def test_qq_resumed_resets_retry_delay_and_reports_online(settings, seq, payload):
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "qq")
+    reporter.mark_connecting()
+    client = QQWebSocketClient(Mock(), Mock(), Mock(), reporter=reporter)
+    client._retry_delay = 8
+
+    client._dispatch({"op": 0, "s": seq, "t": "RESUMED", "d": payload})
+
+    assert client._retry_delay == 1
+    assert client._last_seq == seq
+    reporter.flush()
+    report = runtime_file(reporter)
+    assert report["status"] == "online" and report["connected"] is True
 
 
 @pytest.mark.parametrize("channel", ["qq", "onebot"])

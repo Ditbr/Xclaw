@@ -790,6 +790,12 @@ class QQWebSocketClient:
         if type(seq) is int:
             self._last_seq = seq
         event_type, payload = frame.get("t"), frame.get("d")
+        if event_type == "RESUMED":
+            self._retry_delay = 1
+            if self._reporter is not None:
+                self._reporter.mark_connected()
+            logger.info("QQ gateway resumed")
+            return
         if not isinstance(payload, dict):
             return
         if event_type == "READY":
@@ -798,11 +804,6 @@ class QQWebSocketClient:
             if self._reporter is not None:
                 self._reporter.mark_connected()
             logger.info("QQ gateway ready")
-        elif event_type == "RESUMED":
-            self._retry_delay = 1
-            if self._reporter is not None:
-                self._reporter.mark_connected()
-            logger.info("QQ gateway resumed")
         elif isinstance(event_type, str) and event_type in _MESSAGE_TYPES:
             task = asyncio.create_task(self._handle_event(event_type, payload))
             self._event_tasks.add(task)
