@@ -282,15 +282,18 @@ def render_card_as_qq_text(card: dict[str, Any], *, sanitize_urls: bool = True) 
 def split_qq_message(
     text: str, *, max_chars: int = 1800, max_chunks: int = _MESSAGE_MAX_CHUNKS,
     preserve_mentions: bool = False,
+    protected_pattern: re.Pattern[str] | None = None,
 ) -> list[str]:
     if max_chars < 1 or max_chunks < 1:
         raise ValueError("QQ message limits must be positive")
     remaining = text.strip()
     chunks = []
+    if preserve_mentions:
+        protected_pattern = _VERIFIED_MENTION_RE
 
     def safe_boundary(boundary: int) -> int:
-        if preserve_mentions:
-            for match in _VERIFIED_MENTION_RE.finditer(remaining):
+        if protected_pattern is not None:
+            for match in protected_pattern.finditer(remaining):
                 if match.start() >= boundary:
                     break
                 if boundary < match.end():
@@ -896,6 +899,7 @@ class QQWebSocketClient:
 
 async def _run_heartbeat(
     heartbeat: Heartbeat, service: FeishuBotService, interval: int,
+    *, channel_name: str = "QQ",
 ) -> None:
     from xclaw.pipeline.heartbeat import HeartbeatBusy
 
@@ -906,7 +910,7 @@ async def _run_heartbeat(
             elif result.source_errors:
                 await asyncio.to_thread(service.push_source_alerts, result)
         except Exception:
-            logger.exception("QQ digest delivery failed for run %s", result.run_id)
+            logger.exception("%s digest delivery failed for run %s", channel_name, result.run_id)
 
     while True:
         try:
@@ -916,7 +920,9 @@ async def _run_heartbeat(
             )
             return
         except HeartbeatBusy:
-            logger.warning("QQ Heartbeat workspace is busy. Retrying in %s minute(s).", interval)
+            logger.warning(
+                "%s Heartbeat workspace is busy. Retrying in %s minute(s).", channel_name, interval
+            )
             await asyncio.sleep(interval * 60)
 
 

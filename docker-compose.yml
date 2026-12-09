@@ -52,3 +52,14 @@ services:
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-qq"]
     restart: unless-stopped
+
+  bot-onebot:
+    profiles: ["onebot"]
+    image: *image
+    pull_policy: never
+    depends_on: [dashboard]
+    volumes: *workspace
+    env_file: *env_file
+    extra_hosts: *extra_hosts
+    command: ["xclaw", "serve-onebot"]
+    restart: unless-stopped

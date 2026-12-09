@@ -17,8 +17,10 @@ if TYPE_CHECKING:
 PROFILE_OVERRIDE_KEY = "profile_override"
 FEISHU_DIGEST_CHAT_KEY = "feishu_digest_chat_id"
 QQ_DIGEST_CHAT_KEY = "qq_digest_chat_id"
+ONEBOT_DIGEST_CHAT_KEY = "onebot_digest_chat_id"
 FEISHU_REPLY_PREFIX_KEY = "feishu_reply_prefix"
 QQ_REPLY_PREFIX_KEY = "qq_reply_prefix"
+ONEBOT_REPLY_PREFIX_KEY = "onebot_reply_prefix"
 
 
 def has_api_key(value: str) -> bool:
@@ -116,6 +118,14 @@ class Settings(BaseSettings):
     qq_sanitize_urls: bool = True
     qq_progress_notice_seconds: float = Field(default=12.0, ge=0.0, allow_inf_nan=False)
 
+    # OneBot v11 (personal QQ)
+    onebot_ws_url: str = ""
+    onebot_access_token: str = Field(default="", repr=False)
+    onebot_admin_user_ids: str = ""
+    onebot_allowed_groups: str = ""
+    onebot_allowed_users: str = ""
+    onebot_sanitize_urls: bool = False
+
     @property
     def tavily_api_keys(self) -> tuple[str, ...]:
         keys = map(str.strip, self.tavily_api_key.split(","))
@@ -128,6 +138,18 @@ class Settings(BaseSettings):
     @property
     def qq_admin_open_id_set(self) -> frozenset[str]:
         return frozenset(filter(None, map(str.strip, self.qq_admin_open_ids.split(","))))
+
+    @property
+    def onebot_admin_user_id_set(self) -> frozenset[str]:
+        return frozenset(filter(None, map(str.strip, self.onebot_admin_user_ids.split(","))))
+
+    @property
+    def onebot_allowed_group_set(self) -> frozenset[str]:
+        return frozenset(filter(None, map(str.strip, self.onebot_allowed_groups.split(","))))
+
+    @property
+    def onebot_allowed_user_set(self) -> frozenset[str]:
+        return frozenset(filter(None, map(str.strip, self.onebot_allowed_users.split(","))))
 
     @property
     def db_path(self) -> Path:

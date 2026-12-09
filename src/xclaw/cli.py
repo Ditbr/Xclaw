@@ -485,6 +485,27 @@ def serve_qq(
         run_qq_bot(settings, db, vault, with_heartbeat=with_heartbeat, interval_minutes=interval)
 
 
+@app.command()
+def serve_onebot(
+    with_heartbeat: Annotated[
+        bool, typer.Option("--with-heartbeat", help="Run scheduled collection and digest pushes.")
+    ] = False,
+    interval: Annotated[
+        int | None, typer.Option(min=1, metavar="MINUTES", help="Minutes between heartbeat runs.")
+    ] = None,
+) -> None:
+    """Run personal QQ via a OneBot v11 forward WebSocket."""
+    if interval is not None and not with_heartbeat:
+        raise typer.BadParameter("--interval requires --with-heartbeat.", param_hint="--interval")
+    with _pipeline_errors():
+        from xclaw.channels.onebot import run_onebot_bot
+
+        settings, db, vault = _load_runtime()
+        run_onebot_bot(
+            settings, db, vault, with_heartbeat=with_heartbeat, interval_minutes=interval,
+        )
+
+
 @contextmanager
 def _pipeline_errors() -> Iterator[None]:
     try:

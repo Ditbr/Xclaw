@@ -232,6 +232,7 @@ CREATE TABLE IF NOT EXISTS qq_group_members (
     group_openid TEXT NOT NULL,
     member_openid TEXT NOT NULL,
     display_name TEXT NOT NULL DEFAULT '',
+    observed_name TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (group_openid, member_openid)
 );
@@ -384,6 +385,13 @@ class Database:
                 if name not in raw_columns:
                     conn.execute(f"ALTER TABLE raw_items ADD COLUMN {name} {kind}")
             self._migrate_raw_embeddings(conn)
+            member_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(qq_group_members)")
+            }
+            if "observed_name" not in member_columns:
+                conn.execute(
+                    "ALTER TABLE qq_group_members ADD COLUMN observed_name TEXT NOT NULL DEFAULT ''"
+                )
             feedback_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(feedback_events)")
             }
@@ -1533,21 +1541,26 @@ class Database:
         with self.connect() as conn:
             return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
 
-    def touch_qq_group_member(self, group_openid: str, member_openid: str) -> None:
+    def touch_qq_group_member(
+        self, group_openid: str, member_openid: str, *, observed_name: str = "",
+    ) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO qq_group_members (group_openid, member_openid, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO qq_group_members
+                    (group_openid, member_openid, observed_name, updated_at)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT (group_openid, member_openid) DO UPDATE
-                SET updated_at = excluded.updated_at
+                SET updated_at = excluded.updated_at,
+                    observed_name = COALESCE(NULLIF(excluded.observed_name, ''),
+                                             qq_group_members.observed_name)
                 """,
-                (group_openid, member_openid, _iso(datetime.now(UTC))),
+                (group_openid, member_openid, self._clean_qq_member_name(observed_name),
+                 _iso(datetime.now(UTC))),
             )
 
-    def set_qq_group_member_name(
-        self, group_openid: str, member_openid: str, display_name: str,
-    ) -> str:
+    @staticmethod
+    def _clean_qq_member_name(display_name: str) -> str:
         printable = "".join(
             char for char in display_name
             if not (
@@ -1555,7 +1568,12 @@ class Database:
                 or char == "\u034f"  # Combining grapheme joiner, also zero-width.
             )
         )
-        name = " ".join(printable.split()).lstrip("@ ")[:20].rstrip()
+        return " ".join(printable.split()).lstrip("@ ")[:20].rstrip()
+
+    def set_qq_group_member_name(
+        self, group_openid: str, member_openid: str, display_name: str,
+    ) -> str:
+        name = self._clean_qq_member_name(display_name)
         key = name.lower()
         if not name or key in {"all", "everyone", "全体", "全体成员", "me", "我"}:
             raise ValueError("Choose a non-empty nickname that is not a reserved mention")
@@ -1565,7 +1583,8 @@ class Database:
             if conn.execute(
                 """
                 SELECT 1 FROM qq_group_members
-                WHERE group_openid = ? AND member_openid != ? AND qq_name_key(display_name) = ?
+                WHERE group_openid = ? AND member_openid != ?
+                  AND qq_name_key(COALESCE(NULLIF(display_name, ''), observed_name)) = ?
                 """,
                 (group_openid, member_openid, key),
             ).fetchone():
@@ -1585,9 +1604,13 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT group_openid, member_openid, display_name, updated_at FROM qq_group_members
+                SELECT group_openid, member_openid, updated_at,
+                       COALESCE(NULLIF(display_name, ''), observed_name) AS display_name
+                FROM qq_group_members
                 WHERE group_openid = ?
-                ORDER BY display_name = '', qq_name_key(display_name), updated_at DESC
+                ORDER BY COALESCE(NULLIF(display_name, ''), observed_name) = '',
+                         qq_name_key(COALESCE(NULLIF(display_name, ''), observed_name)),
+                         updated_at DESC
                 LIMIT ?
                 """,
                 (group_openid, limit),
@@ -1597,7 +1620,8 @@ class Database:
     def get_qq_group_member_name(self, group_openid: str, member_openid: str) -> str:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT display_name FROM qq_group_members "
+                "SELECT COALESCE(NULLIF(display_name, ''), observed_name) AS display_name "
+                "FROM qq_group_members "
                 "WHERE group_openid = ? AND member_openid = ?",
                 (group_openid, member_openid),
             ).fetchone()
@@ -1608,14 +1632,21 @@ class Database:
         if not key:
             return None
         with self.connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT member_openid, display_name FROM qq_group_members
-                WHERE group_openid = ? AND qq_name_key(display_name) = ?
+                SELECT member_openid, COALESCE(NULLIF(display_name, ''), observed_name) AS name,
+                       display_name != '' AS has_alias
+                FROM qq_group_members
+                WHERE group_openid = ?
+                  AND qq_name_key(COALESCE(NULLIF(display_name, ''), observed_name)) = ?
+                ORDER BY has_alias DESC
+                LIMIT 2
                 """,
                 (group_openid, key),
-            ).fetchone()
-        return dict(row) if row else None
+            ).fetchall()
+        if not rows or (len(rows) > 1 and not rows[0]["has_alias"]):
+            return None
+        return {"member_openid": rows[0]["member_openid"], "display_name": rows[0]["name"]}
 
     def add_user_memory(self, scope_key: str, content: str) -> dict[str, Any]:
         content = content.strip()
