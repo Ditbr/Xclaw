@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import yaml
 from pydantic import Field
@@ -119,6 +119,7 @@ class Settings(BaseSettings):
     qq_progress_notice_seconds: float = Field(default=12.0, ge=0.0, allow_inf_nan=False)
 
     # OneBot v11 (personal QQ)
+    onebot_mode: Literal["casual", "full"] = "casual"
     onebot_ws_url: str = ""
     onebot_access_token: str = Field(default="", repr=False)
     onebot_admin_user_ids: str = ""

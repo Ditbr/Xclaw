@@ -3,13 +3,17 @@
 import asyncio
 import json
 import socket
+from base64 import b64decode
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import httpx
 import pytest
-from test_agent import ScriptedRouter, choice
+from pypdf import PdfReader
+from test_agent import ScriptedRouter, call_chunks, choice
 from test_ingest_web import SynthesisRouter
 from typer.testing import CliRunner
 
@@ -18,9 +22,10 @@ from xclaw.channels import feishu, onebot
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.image_gen import GeneratedImage
 from xclaw.pipeline.errors import IngestError
-from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
+from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, MAX_ARTIFACT_BYTES
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
+from xclaw.tools import media
 
 BOT, USER, GROUP = 9001, 1001, 2001
 
@@ -42,7 +47,8 @@ class ActionSocket:
 
 
 @pytest.fixture
-def workspace(tmp_path):
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.delenv("XCLAW_ONEBOT_MODE", raising=False)
     settings = Settings(
         _env_file=None, data_dir=tmp_path / "data", vault_dir=tmp_path / "vault",
         profile_path=tmp_path / "profile.md", embed_api_key="", vision_api_key="test",
@@ -87,9 +93,97 @@ def replies(socket):
     ]
 
 
+def test_onebot_mode_defaults_to_casual(monkeypatch):
+    monkeypatch.delenv("XCLAW_ONEBOT_MODE", raising=False)
+    assert Settings(_env_file=None).onebot_mode == "casual"
+    monkeypatch.setenv("XCLAW_ONEBOT_MODE", "full")
+    assert Settings(_env_file=None).onebot_mode == "full"
+
+
+async def test_casual_chat_uses_only_media_tools(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_admin_user_ids = str(USER)
+    db.add_user_memory(str(USER), "private memory fixture")
+    router = ScriptedRouter([[choice({"content": "你好呀！"}, "stop")]])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event(message(1, "[CQ:at,qq=9001] 你好", group=GROUP))
+
+    messages, options = router.requests[0]
+    assert {tool["function"]["name"] for tool in options["tools"]} == {
+        "generate_image", "edit_image", "generate_file",
+    }
+    prompt = messages[0]["content"]
+    for guidance in ("像朋友", "简短直接", "一到三句", "Markdown 标题", "Unicode", "[[at:me]]"):
+        assert guidance in prompt
+    for disabled in (
+        "实时搜索后端", "知识库", "manage_sources", "update_profile", "private memory fixture",
+        "remember_fact", "定时提醒",
+    ):
+        assert disabled not in prompt
+    assert replies(socket) == ["你好呀！"]
+
+
+async def test_casual_urls_and_documents_are_not_archived(workspace, wire, monkeypatch):
+    db, settings, vault = workspace
+    messenger, socket = wire
+    router = ScriptedRouter([[choice({"content": "收到。"}, "stop")] for _ in range(2)])
+    ingest = AsyncMock()
+    monkeypatch.setattr(feishu, "ingest_url", ingest)
+    service = onebot.OneBotService(db, settings, messenger, router=router, vault=vault)
+    url = "https://example.com/page"
+    file = segment("file", file_id="123", name="notes.md")
+    initial_stats = db.get_stats()
+    initial_files = list(settings.vault_dir.rglob("*.md"))
+
+    assert await service.handle_event(message(1, url))
+    assert await service.handle_event(message(2, [file]))
+    assert not await service.handle_event(message(2, [file]))
+    assert await service.handle_event(message(3, [file, segment("text", text="这是我的笔记")]))
+    await service.drain()
+
+    assert [messages[-1]["content"] for messages, _ in router.requests] == [url, "这是我的笔记"]
+    assert [action for action, _ in socket.requests] == ["send_private_msg"] * 3
+    assert replies(socket) == [
+        "收到。", "我这边只支持聊天、生图、改图和生成文件，暂不接收文档归档哦~", "收到。",
+    ]
+    ingest.assert_not_awaited()
+    assert db.get_stats()["documents_count"] == initial_stats["documents_count"]
+    assert list(settings.vault_dir.rglob("*.md")) == initial_files
+
+
+async def test_casual_help_clear_and_disabled_commands(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger, router=ScriptedRouter([]))
+    chat_id = f"onebot:private:{USER}"
+    db.append_chat_turn(chat_id, "你好", "你好呀！")
+    latest_image_key = f"{LATEST_IMAGE_PREFIX}{chat_id}"
+    db.set_app_setting(latest_image_key, "previous.png")
+
+    assert await service.handle_event(message(1, "/help"))
+    assert replies(socket)[-1] == onebot._ONEBOT_CASUAL_HELP
+    disabled = [
+        "/collect", "/weekly", "/sources add rss test https://example.com", "/profile new",
+        "/bind", "/unbind", "/ask 问题", "/prefix test", "/digest", "/status", "/recent",
+        "/search 问题", "/like note", "/dislike note", "/dive note", "/web 问题", "/jobs",
+        "/remind", "/watch", "/runjob 1", "/unjob 1", "/memory", "/ingest https://example.com",
+    ]
+    for message_id, command in enumerate(disabled, start=2):
+        assert await service.handle_event(message(message_id, command))
+        assert replies(socket)[-1] == "未知命令，请用 /help 查看可用命令。"
+    assert db.get_app_setting(ONEBOT_DIGEST_CHAT_KEY) is None
+    assert await service.handle_event(message(100, "/clear"))
+    assert "已清空" in replies(socket)[-1]
+    assert not db.list_recent_chat_messages(chat_id)
+    assert db.get_app_setting(latest_image_key) is None
+
+
 async def test_private_text_admin_and_channel_settings(workspace, wire):
     db, settings, _ = workspace
     messenger, socket = wire
+    settings.onebot_mode = "full"
     settings.onebot_admin_user_ids = " , 1002, 1003 , "
     settings.onebot_access_token = "mock-token"
     assert settings.onebot_admin_user_id_set == frozenset({"1002", "1003"})
@@ -99,7 +193,13 @@ async def test_private_text_admin_and_channel_settings(workspace, wire):
     service = onebot.OneBotService(db, settings, messenger, router=router)
 
     assert await service.handle_event(message(1, [segment("text", text="你好")]))
-    assert router.requests[0][0][-1] == {"role": "user", "content": "你好"}
+    messages, options = router.requests[0]
+    assert messages[-1] == {"role": "user", "content": "你好"}
+    assert "实时搜索后端" in messages[0]["content"]
+    tool_names = {tool["function"]["name"] for tool in options["tools"]}
+    assert {
+        "search_knowledge", "web_search", "create_watch_job", "remember_fact", "ingest_url",
+    } <= tool_names
     assert socket.requests[0][0] == "send_private_msg"
     assert socket.requests[0][1]["user_id"] == USER
     assert replies(socket)[0] == "QQ：\n\n看 https://example.com。"
@@ -109,7 +209,7 @@ async def test_private_text_admin_and_channel_settings(workspace, wire):
     assert db.get_app_setting(ONEBOT_DIGEST_CHAT_KEY) == "onebot:private:1002"
 
 
-@pytest.mark.parametrize("caption", ["这是什么？", "/edit 给车换个颜色"])
+@pytest.mark.parametrize("caption", ["", "这是什么？", "/edit 给车换个颜色"])
 async def test_private_image_qa_and_edit(workspace, wire, monkeypatch, caption):
     db, settings, vault = workspace
     messenger, socket = wire
@@ -134,15 +234,89 @@ async def test_private_image_qa_and_edit(workspace, wire, monkeypatch, caption):
     else:
         edit.assert_not_awaited()
         assert analyze.await_args.args == (b"upload",)
-        assert analyze.await_args.kwargs["prompt"] == caption
+        expected_prompt = onebot._ONEBOT_CASUAL_IMAGE_PROMPT
+        if caption:
+            expected_prompt += f"\n{caption}"
+        assert analyze.await_args.kwargs["prompt"] == expected_prompt
         assert replies(socket) == ["一辆车。"]
     history = db.list_recent_chat_messages(f"onebot:private:{USER}")
-    assert history[0]["content"] == f"[图片] {caption}"
+    assert history[0]["content"] == f"[图片] {caption or '分析这张图片'}"
+
+
+async def test_casual_generates_images_and_files(workspace, wire, monkeypatch):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    generate = AsyncMock(return_value=GeneratedImage(b"drawn", "image/png", "cat.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    router = ScriptedRouter([
+        call_chunks("generate_image", '{"prompt":"画一只猫"}', "image"),
+        [choice({"content": "画好啦。"}, "stop")],
+        call_chunks("generate_file", '{"filename":"cat.txt","content":"A cat"}', "text"),
+        [choice({"content": "文本发给你啦。"}, "stop")],
+        call_chunks("generate_file", '{"filename":"cat.pdf","content":"A cat"}', "pdf"),
+        [choice({"content": "PDF 发给你啦。"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event(message(1, "画一只猫"))
+    assert await service.handle_event(message(2, "把 A cat 导出为 TXT"))
+    assert await service.handle_event(message(3, "再导出为 PDF"))
+
+    assert generate.await_args.args == ("画一只猫",)
+    assert socket.requests[0] == ("send_private_msg", {
+        "user_id": USER, "message": [segment("image", file="base64://ZHJhd24=")],
+    })
+    files = {
+        params["name"]: b64decode(params["file"].removeprefix("base64://"))
+        for action, params in socket.requests if action == "upload_private_file"
+    }
+    assert files.keys() == {"cat.txt", "cat.pdf"}
+    assert files["cat.txt"] == b"A cat"
+    assert "A cat" in PdfReader(BytesIO(files["cat.pdf"])).pages[0].extract_text()
+
+
+async def test_casual_edits_uploaded_image_and_uses_latest_edit(workspace, wire, monkeypatch):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    socket.respond = lambda action, params: {"base64": "dXBsb2Fk"}
+    direct_edit = AsyncMock(side_effect=[
+        GeneratedImage(b"first", "image/png", "first.png"),
+        GeneratedImage(b"second", "image/png", "second.png"),
+    ])
+    tool_edit = AsyncMock(return_value=GeneratedImage(b"third", "image/png", "third.png"))
+    monkeypatch.setattr(feishu, "edit_image_bytes", direct_edit)
+    monkeypatch.setattr(media, "edit_image_bytes", tool_edit)
+    router = ScriptedRouter([
+        call_chunks("edit_image", '{"prompt":"再加一只猫"}', "edit"),
+        [choice({"content": "加好啦。"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event(message(
+        1, [segment("image", file="image.jpg"), segment("text", text="/edit 换背景")],
+    ))
+    assert await service.handle_event(message(2, "/改图 调亮一点"))
+    assert await service.handle_event(message(3, "再加一只猫"))
+    assert await service.handle_event(message(4, "/clear"))
+    assert await service.handle_event(message(5, "/edit 换背景"))
+
+    assert [call.args for call in direct_edit.await_args_list] == [
+        (b"upload", "换背景"), (b"first", "调亮一点"),
+    ]
+    assert tool_edit.await_args.args == (b"second", "再加一只猫")
+    images = [
+        b64decode(part["data"]["file"].removeprefix("base64://"))
+        for action, params in socket.requests if action == "send_private_msg"
+        for part in params["message"] if part["type"] == "image"
+    ]
+    assert images == [b"first", b"second", b"third"]
+    assert "还没有可修改的图片" in replies(socket)[-1]
 
 
 async def test_private_cq_file_ingest_and_deduplication(workspace, wire):
     db, settings, vault = workspace
     messenger, socket = wire
+    settings.onebot_mode = "full"
     socket.respond = lambda action, params: {"file": "base64://VGhlIG1lZGlhIHBpcGVsaW5lLg=="}
     service = onebot.OneBotService(db, settings, messenger, router=SynthesisRouter(), vault=vault)
     event = message(5, "[CQ:file,file_id=file://123,name=notes&#44;v1.md]")
@@ -154,6 +328,30 @@ async def test_private_cq_file_ingest_and_deduplication(workspace, wire):
     assert "文本文档" in replies(socket)[0]
     history = db.list_recent_chat_messages(f"onebot:private:{USER}")
     assert history[0]["content"] == "[文档] notes,v1.md"
+
+
+@pytest.mark.parametrize(("mode", "delivered"), [("casual", 0), ("full", 1)])
+async def test_watch_scheduler_delivers_only_in_full_mode(
+    workspace, wire, monkeypatch, mode, delivered,
+):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_mode = mode
+    cleanup = Mock()
+    monkeypatch.setattr("xclaw.pipeline.watchlist.cleanup_chat_artifacts", cleanup)
+    now = datetime.now(UTC)
+    chat_id = f"onebot:private:{USER}"
+    due = (now - timedelta(minutes=1)).isoformat()
+    job = db.create_watch_job(
+        chat_id=chat_id, kind="reminder", title="开会", query_or_message="记得开会",
+        schedule_kind="once", schedule_value=due, next_run_at=due,
+    )
+    service = onebot.OneBotService(db, settings, messenger)
+
+    assert await service._service._watch_scheduler.tick(now=now) == delivered
+    assert db.get_watch_job(job["id"])["enabled"] == (not delivered)
+    assert any("记得开会" in reply for reply in replies(socket)) == bool(delivered)
+    cleanup.assert_called_once()
 
 
 async def test_group_gating_arrays_cq_and_allowlists(workspace, wire):

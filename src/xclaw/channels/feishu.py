@@ -138,6 +138,11 @@ _IMAGE_PATCH_INTERVAL = 1.0
 _IMAGE_PATCH_MIN_GROWTH = 40
 _DOC_REFERENCE_RE = re.compile(r"\[([\w-]{1,128})\]|`([\w-]{1,128})`")
 _JOB_COMMANDS = {"/jobs", "/remind", "/watch", "/runjob", "/unjob"}
+_KNOWLEDGE_COMMANDS = {
+    "/prefix", "/bind", "/unbind", "/digest", "/profile", "/sources", "/ask",
+    "/status", "/recent", "/search", "/like", "/dislike", "/dive",
+}
+_UNKNOWN_COMMAND_REPLY = "未知命令，请用 /help 查看可用命令。"
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"[0-9]{1,19}")
 _MEMORY_MAX_LENGTH = 300
@@ -886,9 +891,16 @@ class FeishuBotService:
         default_reply_prefix: str | None = None,
         assistant_prompt: str | None = None,
         image_prompt: str | None = None,
+        image_prompt_with_caption: bool = False,
         prompt_context_provider: Callable[[str, str], str] | None = None,
         speaker_label_provider: Callable[[str, str], str] | None = None,
         delayed_progress_seconds: float | None = None,
+        enable_knowledge_tools: bool = True,
+        enable_web_tools: bool = True,
+        enable_watchlist: bool = True,
+        enable_memory: bool = True,
+        enable_ingest: bool = True,
+        help_text: str | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -907,9 +919,16 @@ class FeishuBotService:
             if assistant_prompt is None else assistant_prompt
         )
         self._image_prompt = _IMAGE_PROMPT if image_prompt is None else image_prompt
+        self._image_prompt_with_caption = image_prompt_with_caption
         self._prompt_context_provider = prompt_context_provider
         self._speaker_label_provider = speaker_label_provider
         self._delayed_progress_seconds = delayed_progress_seconds
+        self._enable_knowledge_tools = enable_knowledge_tools
+        self._enable_web_tools = enable_web_tools
+        self._enable_watchlist = enable_watchlist
+        self._enable_memory = enable_memory
+        self._enable_ingest = enable_ingest
+        self._help_text = help_text
         self._vault = vault if vault is not None else MarkdownVault(settings.vault_dir)
         self._retriever = HybridRetriever(db, settings)
         self._watch_scheduler = WatchScheduler(
@@ -1295,9 +1314,12 @@ class FeishuBotService:
         try:
             if len(data) > _MAX_IMAGE_BYTES:
                 raise IngestError("图片超过 5 MiB 的图片理解大小限制。")
+            vision_prompt = prompt or self._image_prompt
+            if prompt and self._image_prompt_with_caption:
+                vision_prompt = f"{self._image_prompt}\n{prompt}"
             analysis = await analyze_image(
                 data, prompt=self._speaker_question(
-                    chat_id, sender_open_id, prompt or self._image_prompt,
+                    chat_id, sender_open_id, vision_prompt,
                 ), settings=self._settings, db=self._db,
                 run_id=f"vision-{uuid4().hex[:12]}", on_partial=on_partial,
             )
@@ -1343,21 +1365,21 @@ class FeishuBotService:
                 and argument.split(maxsplit=1)[0] in {"enable", "disable", "reset", "add", "remove"}
             )
         )
-        if admin_command and not self._is_admin(sender_open_id):
+        if self._enable_knowledge_tools and admin_command and not self._is_admin(sender_open_id):
             await self._send_text(message_id, "该操作仅限管理员执行。")
-        elif cmd == "/collect":
+        elif self._enable_knowledge_tools and cmd == "/collect":
             await self._send_text(message_id, "正在触发采集与情报漏斗，完成后自动推送结果...")
             self._schedule(self._collect(chat_id, message_id))
-        elif cmd == "/weekly":
+        elif self._enable_knowledge_tools and cmd == "/weekly":
             await self._schedule_weekly(chat_id, message_id, argument)
-        elif cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned):
+        elif self._enable_ingest and (cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned)):
             url = argument if cmd == "/ingest" else cleaned
             if not url:
                 await self._send_text(message_id, "用法：/ingest <URL>")
             else:
                 await self._send_text(message_id, "正在抓取并研读该链接，完成后自动推送知识卡片...")
                 self._schedule(self._ingest(chat_id, message_id, url))
-        elif cmd in _JOB_COMMANDS:
+        elif self._enable_watchlist and cmd in _JOB_COMMANDS:
             await self._handle_watch_command(chat_id, message_id, cmd, argument)
         elif chat_id:
             async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
@@ -1421,7 +1443,14 @@ class FeishuBotService:
         argument = tail[0] if tail else ""
 
         if cmd == "/help":
-            await self._send_reply_card(message_id, build_help_card())
+            if self._help_text is None:
+                await self._send_reply_card(message_id, build_help_card())
+            else:
+                await self._send_text(message_id, self._help_text)
+            return
+
+        if not self._enable_knowledge_tools and cmd in _KNOWLEDGE_COMMANDS:
+            await self._send_text(message_id, _UNKNOWN_COMMAND_REPLY)
             return
 
         if cmd == "/prefix":
@@ -1438,7 +1467,7 @@ class FeishuBotService:
             await self._send_text(message_id, reply)
             return
 
-        if cmd == "/web":
+        if self._enable_web_tools and cmd == "/web":
             if not argument:
                 await self._send_text(message_id, "用法：/web <关键词>")
             else:
@@ -1475,7 +1504,7 @@ class FeishuBotService:
             )
             return
 
-        if cmd == "/memory":
+        if self._enable_memory and cmd == "/memory":
             await self._reply_memory(message_id, sender_open_id.strip() or chat_id, argument)
             return
 
@@ -1590,7 +1619,7 @@ class FeishuBotService:
             return
 
         if cmd.startswith("/"):
-            await self._send_text(message_id, "未知命令，请用 /help 查看可用命令。")
+            await self._send_text(message_id, _UNKNOWN_COMMAND_REPLY)
             return
 
         await self._reply_agent(chat_id, message_id, cleaned, sender_open_id=sender_open_id)
@@ -1910,15 +1939,16 @@ class FeishuBotService:
             return
 
         cited_docs = []
-        refs = dict.fromkeys(
-            bracketed or inline_code
-            for bracketed, inline_code in _DOC_REFERENCE_RE.findall(_card_markdown(text))
-        )
-        for doc_id in refs:
-            if (doc := self._db.get_document_record(doc_id)) is not None:
-                cited_docs.append(doc)
-                if len(cited_docs) == 5:
-                    break
+        if self._enable_knowledge_tools:
+            refs = dict.fromkeys(
+                bracketed or inline_code
+                for bracketed, inline_code in _DOC_REFERENCE_RE.findall(_card_markdown(text))
+            )
+            for doc_id in refs:
+                if (doc := self._db.get_document_record(doc_id)) is not None:
+                    cited_docs.append(doc)
+                    if len(cited_docs) == 5:
+                        break
         await self._finish_thinking_card(
             message_id, placeholder_id, patch_card, build_agent_reply_card(text, cited_docs), text
         )
@@ -1967,8 +1997,8 @@ class FeishuBotService:
                         ]
                     )
 
-        is_admin = self._is_admin(sender_open_id)
-        memory_scope = sender_open_id.strip() or chat_id.strip()
+        is_admin = self._enable_knowledge_tools and self._is_admin(sender_open_id)
+        memory_scope = (sender_open_id.strip() or chat_id.strip()) if self._enable_memory else ""
         run_id = f"chat-{uuid4().hex[:12]}"
 
         async def get_latest_image() -> bytes | None:
@@ -1979,30 +2009,33 @@ class FeishuBotService:
                 self._settings.data_dir / "tool_outputs", output_limit=8000
             ) as context:
                 registry = ToolRegistry(timeout=max(20.0, self._settings.llm_timeout_seconds))
-                register_knowledge_tools(
-                    registry,
-                    self._db,
-                    self._settings.sources_config,
-                    settings=self._settings,
-                    provider=self._embed_provider,
-                    channel="feishu",
-                    retriever=self._retriever,
-                    allow_source_writes=is_admin,
-                )
-                register_assistant_tools(
-                    registry,
-                    self._db,
-                    self._settings,
-                    router,
-                    retriever=self._retriever,
-                    provider=self._embed_provider,
-                    allow_profile_updates=is_admin,
-                )
-                register_web_tools(
-                    registry, db=self._db, settings=self._settings, router=router,
-                    embed_provider=self._embed_provider, vault=self._vault,
-                )
-                register_watchlist_tools(registry, db=self._db, chat_id=chat_id)
+                if self._enable_knowledge_tools:
+                    register_knowledge_tools(
+                        registry,
+                        self._db,
+                        self._settings.sources_config,
+                        settings=self._settings,
+                        provider=self._embed_provider,
+                        channel="feishu",
+                        retriever=self._retriever,
+                        allow_source_writes=is_admin,
+                    )
+                    register_assistant_tools(
+                        registry,
+                        self._db,
+                        self._settings,
+                        router,
+                        retriever=self._retriever,
+                        provider=self._embed_provider,
+                        allow_profile_updates=is_admin,
+                    )
+                if self._enable_web_tools:
+                    register_web_tools(
+                        registry, db=self._db, settings=self._settings, router=router,
+                        embed_provider=self._embed_provider, vault=self._vault,
+                    )
+                if self._enable_watchlist:
+                    register_watchlist_tools(registry, db=self._db, chat_id=chat_id)
                 on_send_image = self._media_sender(message_id, "reply_image")
                 on_send_file = self._media_sender(message_id, "reply_file")
                 if on_send_image or on_send_file:
@@ -2014,11 +2047,14 @@ class FeishuBotService:
                     )
                 if memory_scope:
                     _register_memory_tools(registry, self._db, memory_scope)
-                context.register_tool(registry)
+                if (
+                    self._enable_knowledge_tools or self._enable_web_tools
+                    or self._enable_watchlist or self._enable_memory
+                ):
+                    context.register_tool(registry)
                 now = datetime.now(resolve_timezone(DEFAULT_TIMEZONE))
                 weekday = "一二三四五六日"[now.weekday()]
                 current_time = f"当前北京时间：{now:%Y-%m-%d %H:%M} (周{weekday})"
-                search_status = _search_backend_status(self._settings)
                 prompt = self._assistant_prompt
                 if on_send_image and await asyncio.to_thread(self._has_chat_latest_image, chat_id):
                     prompt += (
@@ -2048,13 +2084,16 @@ class FeishuBotService:
                     extra_context = self._prompt_context_provider(chat_id, sender_open_id)
                     if extra_context:
                         prompt += "\n" + extra_context
+                prompt += f"\n{current_time}"
+                if self._enable_web_tools:
+                    prompt += f"\n{_search_backend_status(self._settings)}"
                 agent = AgentLoop(
                     router,
                     context,
                     tier="fast",
                     max_steps=_FEISHU_AGENT_MAX_STEPS,
                     token_budget=_FEISHU_AGENT_TOKEN_BUDGET,
-                    system_prompt=f"{prompt}\n{current_time}\n{search_status}",
+                    system_prompt=prompt,
                     initial_history=history,
                     finalize_on_last_step=True,
                     step_timeout_seconds=max(120.0, self._settings.llm_timeout_seconds * 2),

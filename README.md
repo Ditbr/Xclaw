@@ -108,11 +108,16 @@ docker compose up -d
 
 The dashboard is published at `127.0.0.1:8000`. To include the Feishu bot and/or QQ Official Bot (`q.qq.com` WebSocket v2), run `docker compose --profile feishu up -d` or `docker compose --profile feishu --profile qq up -d` (CLI: `xclaw serve-qq`). The [deployment guide](docs/deploy.md) covers Aliyun Shanghai, QQ bot setup, 宝塔面板, proxy access and backups.
 
-For personal QQ, enable the combined OneBot v11 forward WebSocket in NapCatQQ, LLOneBot, or Lagrange. Set `XCLAW_ONEBOT_WS_URL` and, if configured on the server, `XCLAW_ONEBOT_ACCESS_TOKEN` in `.env`. Run `uv sync --extra llm --extra qq && uv run xclaw serve-onebot` locally, or `docker compose --profile onebot up -d` with an endpoint reachable from the container. Group replies require an @mention. Use `XCLAW_ONEBOT_ALLOWED_GROUPS` and `XCLAW_ONEBOT_ALLOWED_USERS` to restrict incoming chats, and `XCLAW_ONEBOT_ADMIN_USER_IDS` to restrict admin commands. Add `--with-heartbeat` to schedule collections and digest pushes. [OneBot v11 forward WebSocket specification](https://github.com/botuniverse/onebot-11/blob/master/communication/ws.md)
+For personal QQ, enable the combined OneBot v11 forward WebSocket in NapCatQQ, LLOneBot, or Lagrange. Set `XCLAW_ONEBOT_WS_URL` and, if configured on the server, `XCLAW_ONEBOT_ACCESS_TOKEN` in `.env`. Run `uv sync --extra llm --extra qq && uv run xclaw serve-onebot` locally, or `docker compose --profile onebot up -d` with an endpoint reachable from the container. Group replies require an @mention. Use `XCLAW_ONEBOT_ALLOWED_GROUPS` and `XCLAW_ONEBOT_ALLOWED_USERS` to restrict incoming chats. [OneBot v11 forward WebSocket specification](https://github.com/botuniverse/onebot-11/blob/master/communication/ws.md)
 
-File uploads require a OneBot backend that accepts `base64://` in its upload APIs. The Lagrange v1 documentation specifies server-local file paths for those APIs. Incoming files require a message attachment with a downloadable URL or data returned by the backend. [Lagrange v1 file API](https://lagrangedev.github.io/Lagrange.Doc/v1/Lagrange.OneBot/API/Extend/)
+Set `XCLAW_ONEBOT_MODE=casual|full` in `.env` by choosing one of these values.
 
-In QQ groups, @ the bot and send `叫我 昵称` to register your nickname or `群成员名单` to see registered members. Group replies and scheduled reminders can @ registered members. If QQ rejects Markdown delivery, the bot sends plain-text mentions.
+- `casual` (default) offers brief everyday chat, image generation and editing, and file export, including PDF. Send `/help` for commands, `/edit <要求>` to edit the latest image, or `/clear` to clear the chat history and latest image. Bare links are handled as chat text.
+- `full` enables the knowledge base, web tools, persistent user memory, watch jobs, and link and document ingestion. Use `XCLAW_ONEBOT_ADMIN_USER_IDS` to restrict admin commands. Add `--with-heartbeat` to schedule collections and digest pushes.
+
+File exports require a OneBot backend that accepts `base64://` in its upload APIs. The Lagrange v1 documentation specifies server-local file paths for those APIs. In full mode, incoming files require a message attachment with a downloadable URL or data returned by the backend. [Lagrange v1 file API](https://lagrangedev.github.io/Lagrange.Doc/v1/Lagrange.OneBot/API/Extend/)
+
+In QQ groups, @ the bot and send `叫我 昵称` to register your nickname or `群成员名单` to see registered members. Group replies can @ registered members, as can scheduled reminders in full mode and on Official QQ Bot. If QQ rejects Markdown delivery, the bot sends plain-text mentions.
 
 QQ group conversation history identifies speakers by registered nickname (for example, `[小明]`) or a masked label (for example, `[群友-1234]`). QQ sends one progress notice when an assistant turn or direct image edit is still running after 12 seconds. Set `XCLAW_QQ_PROGRESS_NOTICE_SECONDS` to adjust the delay, or set it to `0` to disable notices.
 
@@ -167,7 +172,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **738 passed**. Ruff is clean.
+The offline suite reports **747 passed**. Ruff is clean.
 
 ```bash
 uv run pytest -q
