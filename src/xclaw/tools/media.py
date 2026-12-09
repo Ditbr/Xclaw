@@ -16,7 +16,7 @@ from xclaw.llm.image_gen import edit_image_bytes, generate_image_bytes, validate
 from xclaw.pipeline.export import (
     build_export_bytes,
     sanitize_export_filename,
-    save_generated_artifact,
+    save_chat_artifact,
 )
 from xclaw.tools.registry import ToolError, ToolRegistry
 
@@ -97,6 +97,7 @@ def register_media_tools(
     run_id: str = "",
     get_latest_image: Callable[[], Awaitable[bytes | None]] | None = None,
     on_image_saved: Callable[[Path], Awaitable[None] | None] | None = None,
+    latest_image_chat_id: str = "",
 ) -> None:
     async def save_and_send(
         data: bytes,
@@ -105,7 +106,7 @@ def register_media_tools(
     ) -> Path:
         try:
             path = await asyncio.to_thread(
-                save_generated_artifact, settings.data_dir, filename, data,
+                save_chat_artifact, settings, db, filename, data,
             )
         except ValueError as error:
             raise ToolError(str(error)) from None
@@ -153,15 +154,20 @@ def register_media_tools(
                     raise ToolError(str(error)) from None
                 async with image_delivery_lock:
                     path = await save_and_send(result.data, result.filename, send_image)
-                    if on_image_saved is not None:
-                        try:
+                    try:
+                        if latest_image_chat_id and db is not None:
+                            path = await asyncio.to_thread(
+                                save_chat_artifact, settings, db, result.filename, result.data,
+                                latest_image_chat_id=latest_image_chat_id, existing_path=path,
+                            )
+                        if on_image_saved is not None:
                             saved = on_image_saved(path)
                             if isawaitable(saved):
                                 await saved
-                        except Exception as error:
-                            logger.warning(
-                                "Could not remember latest image (%s)", type(error).__name__,
-                            )
+                    except Exception as error:
+                        logger.warning(
+                            "Could not remember latest image (%s)", type(error).__name__,
+                        )
             return {
                 "status": "sent",
                 "filename": result.filename,
@@ -218,8 +224,8 @@ def register_media_tools(
 
         registry.register(
             "generate_file",
-            "Build and send a .md, .txt, .csv, .json, .docx, .xlsx, or .pptx attachment. "
-            "Use Markdown for Word, CSV or a Markdown table for Excel, and ## headings "
+            "Build and send a .md, .txt, .csv, .json, .docx, .xlsx, .pptx, or .pdf attachment. "
+            "Use Markdown for Word and PDF, CSV or a Markdown table for Excel, and ## headings "
             "or --- to separate slides.",
             FileArguments,
             file,

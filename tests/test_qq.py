@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -668,9 +669,11 @@ async def test_qq_group_agent_prompt_and_raw_tag_neutralization(workspace, trans
     prompt = messages[0]["content"]
     assert "本群已登记可 @ 的成员：小明、小红" in prompt
     assert "当前发言者的昵称：小红" in prompt
+    assert "用户消息开头的 [称呼] 表示群内发言者" in prompt
     assert "[[at:称呼]]" in prompt and "[[at:me]]" in prompt and "[[at:all]]" in prompt
     assert "叫我 昵称" in prompt
     assert "private-id" not in prompt and "隔壁成员" not in prompt
+    assert messages[-1] == {"role": "user", "content": "[小红] 请通知小明。"}
 
     [request] = requests
     payload = json.loads(request.content)
@@ -683,6 +686,48 @@ async def test_qq_group_agent_prompt_and_raw_tag_neutralization(workspace, trans
         assert payload["msg_type"] == 0
         output = payload["content"]
     assert raw_tag not in output
+
+
+async def test_qq_speaker_labels_are_shared_in_group_history(workspace, transport, monkeypatch):
+    db, settings, _ = workspace
+    tokens, client, _ = transport
+    db.set_qq_group_member_name("team", "member-one", "小明")
+    router = ScriptedRouter([[choice({"content": "收到"}, "stop")] for _ in range(3)])
+    service = qq.QQBotService(
+        db, settings, qq.QQAPIMessenger(tokens, client, client), router=router,
+    )
+    rag = AsyncMock()
+    monkeypatch.setattr(service._service, "_reply_rag_answer", rag)
+
+    async def group(message_id, sender, content):
+        assert await service.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": message_id, "author": {"member_openid": sender}, "group_openid": "team",
+            "content": f"<@!app> {content}",
+        })
+
+    await group("one", "member-one", "第一个问题")
+    await group("two", "private-openid-1234", "第二个问题")
+    assert await service.handle_event("C2C_MESSAGE_CREATE", {
+        "id": "three", "author": {"user_openid": "member-one"}, "content": "私聊问题",
+    })
+    assert [
+        message["content"] for message in router.requests[1][0] if message["role"] == "user"
+    ] == ["[小明] 第一个问题", "[群友-1234] 第二个问题"]
+    assert router.requests[2][0][-1] == {"role": "user", "content": "私聊问题"}
+    assert [
+        row["content"] for row in db.list_recent_chat_messages("qq:group:team")
+        if row["role"] == "user"
+    ] == ["[小明] 第一个问题", "[群友-1234] 第二个问题"]
+    assert db.list_recent_chat_messages("qq:c2c:member-one")[0]["content"] == "私聊问题"
+    assert service._group_speaker_label("qq:group:team", "A") == "群友-*"
+    assert service._group_speaker_label("qq:group:team", "") == ""
+
+    await group("help", "member-one", "/help")
+    await group("ask", "member-one", "/ask 原始检索词")
+    rag.assert_awaited_once_with("原始检索词", "qq:ask")
+    await group("clear", "member-one", "/clear")
+    assert db.list_recent_chat_messages("qq:group:team") == []
+    assert len(router.requests) == 3
 
 
 async def test_qq_group_scheduled_reminder_resolves_mentions(workspace, transport):
@@ -730,7 +775,7 @@ async def test_service_uses_shared_vision_pipeline_with_qq_prompt(
     analyze.assert_awaited_once()
     assert analyze.call_args.args == (b"mock jpeg",)
     prompt = analyze.call_args.kwargs["prompt"]
-    assert prompt == (question or qq._QQ_IMAGE_PROMPT)
+    assert prompt == f"[群友-NDER] {question or qq._QQ_IMAGE_PROMPT}"
     if not question:
         for instruction in (
             "在 QQ 上给朋友讲截图或照片", "150–400 字", "不套用「核心结论」「要点分析」",
@@ -742,7 +787,7 @@ async def test_service_uses_shared_vision_pipeline_with_qq_prompt(
     assert reply["msg_seq"] == 1
     assert reply["content"] == "The image contains a table and x² ≥ 0."
     assert db.list_recent_chat_messages("qq:group:group")[0]["content"] == (
-        f"[图片] {question or '分析这张图片'}"
+        f"[群友-NDER] [图片] {question or '分析这张图片'}"
     )
 
 
@@ -962,6 +1007,151 @@ async def test_qq_agent_sends_native_image_and_file(workspace, transport, monkey
     assert all(reply["msg_id"] == "media-turn" for reply in (reply1, reply2, answer))
     assert "generate_image" in router.requests[0][0][0]["content"]
     assert "generate_file" in router.requests[0][0][0]["content"]
+
+
+@pytest.mark.parametrize("turn", ["agent", "media_tool", "edit_command", "edit_attachment"])
+@pytest.mark.parametrize("slow", [False, True])
+async def test_qq_delayed_progress_precedes_final_reply(
+    workspace, transport, monkeypatch, turn, slow,
+):
+    db, settings, _ = workspace
+    settings.qq_progress_notice_seconds = 0.01 if slow else 60
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    service = qq.QQBotService(db, settings, messenger)
+    db.set_qq_group_member_name("team", "member-one", "小明")
+    chat_id = "qq:group:team"
+    notice_started = asyncio.Event()
+    operation_released = asyncio.Event()
+    operation_finished = asyncio.Event()
+    allow_delivery = Event()
+    loop = asyncio.get_running_loop()
+
+    original_reply = messenger.reply_text
+
+    def reply(message_id, text):
+        if text.startswith("正在"):
+            loop.call_soon_threadsafe(notice_started.set)
+            if not allow_delivery.wait(timeout=3):
+                pytest.fail("notice delivery was never released")
+        original_reply(message_id, text)
+
+    monkeypatch.setattr(messenger, "reply_text", reply)
+
+    async def finish():
+        if slow:
+            await operation_released.wait()
+        operation_finished.set()
+
+    async def run_agent(*args, on_tool, **kwargs):
+        if turn == "media_tool":
+            on_tool("generate_image", "running")
+        await finish()
+        if turn == "media_tool":
+            on_tool("generate_image", "ok")
+        return "任务已完成"
+
+    async def edit(data, prompt, **kwargs):
+        assert data == b"source"
+        assert prompt == "加字"
+        await finish()
+        return GeneratedImage(b"edited", "image/png", "edited.png")
+
+    monkeypatch.setattr(service._service, "_run_agent", run_agent)
+    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    payload = {"id": "slow-turn", "group_openid": "team", "author": {"member_openid": "member-one"}}
+    if turn == "edit_command":
+        assert service._service._save_chat_latest_image(chat_id, b"source", "source.png")
+        payload["content"] = "/edit 加字"
+    elif turn == "edit_attachment":
+        monkeypatch.setattr(messenger, "download_message_resource", Mock(return_value=b"source"))
+        payload["content"] = "/edit 加字"
+        payload["attachments"] = [
+            {"url": "https://example.test/image.png", "filename": "image.png"},
+        ]
+    else:
+        payload["content"] = "开始任务"
+
+    async with asyncio.timeout(4):
+        task = asyncio.create_task(service.handle_event("GROUP_AT_MESSAGE_CREATE", payload))
+        try:
+            if slow:
+                await notice_started.wait()
+                operation_released.set()
+                await operation_finished.wait()
+                assert not task.done()
+                assert not requests
+        finally:
+            allow_delivery.set()
+            operation_released.set()
+        assert await task
+
+    replies = [
+        json.loads(request.content)
+        for request in requests if request.url.path.endswith("/messages")
+    ]
+    if slow:
+        assert replies.pop(0)["content"] == {
+            "agent": "正在处理中，内容较长稍微等我一下…",
+            "media_tool": "正在生成中，稍微等我一下…",
+            "edit_command": "正在修改图片中，稍微等我一下…",
+            "edit_attachment": "正在修改图片中，稍微等我一下…",
+        }[turn]
+    if turn.startswith("edit"):
+        attached = "[图片] " if turn == "edit_attachment" else ""
+        assert db.list_recent_chat_messages(chat_id)[0]["content"] == f"[小明] {attached}/edit 加字"
+        assert [reply["msg_type"] for reply in replies] == [7, 0]
+        assert "图片已按你的要求修改好啦" in replies[-1]["content"]
+    else:
+        assert [reply["content"] for reply in replies] == ["任务已完成"]
+
+
+async def test_qq_delayed_progress_delivery_failure_does_not_break_turn(
+    workspace, transport, monkeypatch,
+):
+    db, settings, _ = workspace
+    settings.qq_progress_notice_seconds = 0.01
+    tokens, client, requests = transport
+    messenger = qq.QQAPIMessenger(tokens, client, client)
+    service = qq.QQBotService(db, settings, messenger)
+    failed = asyncio.Event()
+    original_reply = messenger.reply_text
+    loop = asyncio.get_running_loop()
+
+    def reply(message_id, text):
+        if text.startswith("正在"):
+            loop.call_soon_threadsafe(failed.set)
+            raise RuntimeError("QQ request failed")
+        original_reply(message_id, text)
+
+    async def run_agent(*args, **kwargs):
+        await asyncio.wait_for(failed.wait(), timeout=2)
+        return "完成"
+
+    monkeypatch.setattr(messenger, "reply_text", reply)
+    monkeypatch.setattr(service._service, "_run_agent", run_agent)
+    assert await service.handle_event("C2C_MESSAGE_CREATE", {
+        "id": "progress-failure", "author": {"user_openid": "user"}, "content": "开始任务",
+    })
+    assert [json.loads(request.content)["content"] for request in requests] == ["完成"]
+
+
+async def test_qq_zero_disables_the_delayed_progress_notice(workspace, transport, monkeypatch):
+    db, settings, _ = workspace
+    settings.qq_progress_notice_seconds = 0
+    tokens, client, requests = transport
+    service = qq.QQBotService(db, settings, qq.QQAPIMessenger(tokens, client, client))
+
+    async def run_agent(*args, on_tool, **kwargs):
+        assert on_tool is None
+        await asyncio.sleep(0)
+        return "完成"
+
+    monkeypatch.setattr(service._service, "_run_agent", run_agent)
+    assert await service.handle_event("C2C_MESSAGE_CREATE", {
+        "id": "progress-disabled", "author": {"user_openid": "user"}, "content": "开始任务",
+    })
+    assert [json.loads(request.content)["content"] for request in requests] == ["完成"]
 
 
 @pytest.mark.parametrize(("event_type", "target", "endpoint", "identity"), [

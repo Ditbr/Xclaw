@@ -5,7 +5,7 @@ Xclaw is a local-first Python agent that turns recurring technical feeds into a 
 - **Proactive intelligence.** Heartbeat deduplicates, scores, and synthesizes RSS, arXiv, and GitHub feeds through an L0/L1/L2 funnel. SQLite-backed custom feeds, topic watches, reminders, collector alerts, and weekly cross-note reports support ongoing research.
 - **Local knowledge base.** An Obsidian-compatible Markdown Vault and SQLite share document IDs. FTS5 and vector retrieval feed bounded multi-hop RAG with citation checks.
 - **Multi-turn Feishu assistant.** The WebSocket bot's async `AgentLoop` persists chat history in `chat_messages` and cross-session preferences in `user_memories`. It patches a single thinking card with tool progress and the final answer via `im.v1.message.patch`. An `open_id` allowlist gates admin actions when configured. CLI chat supports streaming, tool-result folding, and MCP discovery.
-- **Multimodal intake, generation, and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive PDFs (with Vision OCR fallback for scans/mind maps), Office documents (`.docx`, `.pptx`, `.xlsx` via pure-Python zip-bomb-safe OOXML + Vision OCR fallback), and `.txt`/`.md`/`.csv` files (SHA-256 dedup). Feishu and QQ bots stream Qwen3-VL image QA, generate images (`generate_image`), edit images (`edit_image`), and export native `.md`/`.txt`/`.csv`/`.json`/`.docx`/`.xlsx`/`.pptx` files (`generate_file`). `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
+- **Multimodal intake, generation, and live research.** Import URLs, arXiv papers, and GitHub repos with SSRF guardrails, or archive PDFs (with Vision OCR fallback for scans/mind maps), Office documents (`.docx`, `.pptx`, `.xlsx` via pure-Python zip-bomb-safe OOXML + Vision OCR fallback), and `.txt`/`.md`/`.csv` files (SHA-256 dedup). Feishu and QQ bots stream Qwen3-VL image QA, generate images (`generate_image`), edit images (`edit_image`), and export native `.md`/`.txt`/`.csv`/`.json`/`.docx`/`.xlsx`/`.pptx`/`.pdf` files (`generate_file`). PDF export renders CJK and English Markdown on paginated A4 pages using pure Python. `web_search` supports `time_range` and tries Tavily, Bocha, then a zero-key arXiv, GitHub, and Hacker News fallback. `read_url` and `github_repo_updates` are read-only.
 - **Operations.** Resume from SQLite checkpoints, back up the live WAL database and Vault, and sync the Vault via Git. The read-only dashboard shows pipeline traces, costs, assistant activity, and a masked `/api/jobs` view protected when a dashboard token is configured.
 
 ## System architecture
@@ -106,6 +106,10 @@ The dashboard is published at `127.0.0.1:8000`. To include the Feishu bot and/or
 
 In QQ groups, @ the bot and send `叫我 昵称` to register your nickname or `群成员名单` to see registered members. Group replies and scheduled reminders can @ registered members. If QQ rejects Markdown delivery, the bot sends plain-text mentions.
 
+QQ group conversation history identifies speakers by registered nickname (for example, `[小明]`) or a masked label (for example, `[群友-1234]`). QQ sends one progress notice when an assistant turn or direct image edit is still running after 12 seconds. Set `XCLAW_QQ_PROGRESS_NOTICE_SECONDS` to adjust the delay, or set it to `0` to disable notices.
+
+The bots prune generated attachments under `data/generated` when saving and during the scheduler’s six-hour cleanup checks. The defaults retain files for up to 14 days, with limits of 50 files and 100 MiB. A chat's latest image stays available for follow-up edits even if it exceeds those limits. The optional `XCLAW_GENERATED_ARTIFACT_MAX_AGE_DAYS`, `XCLAW_GENERATED_ARTIFACT_MAX_FILES`, and `XCLAW_GENERATED_ARTIFACT_MAX_TOTAL_MB` settings are listed in `.env.example`.
+
 ### Feishu
 
 Enable bot capability for a Feishu custom app with permissions to send and receive messages. Select long-connection delivery and subscribe to `im.message.receive_v1` and `card.action.trigger`. Set `XCLAW_FEISHU_APP_ID` and `XCLAW_FEISHU_APP_SECRET` in `.env`. Start the bot when the console asks for a connection, then publish the app. For scheduled digests, send `/bind` in the target chat or set `XCLAW_FEISHU_DEFAULT_CHAT_ID`, which takes precedence. [Feishu event setup](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
@@ -155,7 +159,7 @@ Run `eval triage`, `eval rag`, or `eval trajectory` to isolate a track. Each acc
 
 ## Development
 
-The offline suite reports **664 passed**. Ruff is clean.
+The offline suite reports **691 passed**. Ruff is clean.
 
 ```bash
 uv run pytest -q

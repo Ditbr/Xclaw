@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,6 +12,7 @@ import pytest
 
 from xclaw.config import Settings
 from xclaw.pipeline import watchlist
+from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_generated_artifact
 from xclaw.pipeline.watchlist import WatchScheduler, compute_next_run, format_local_time
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import RetrievalHit
@@ -42,6 +44,45 @@ def add_job(db, **overrides):
             **overrides,
         }
     )
+
+
+async def test_idle_scheduler_cleans_artifacts_every_six_hours(workspace):
+    db, settings = workspace
+    settings.generated_artifact_max_age_days = 1
+    scheduler = WatchScheduler(db, settings, SimpleNamespace())
+    active = save_generated_artifact(settings.data_dir, "current.jpg", b"active")
+    expired = save_generated_artifact(settings.data_dir, "expired.txt", b"expired")
+    soon = save_generated_artifact(settings.data_dir, "soon.txt", b"soon")
+    for path, age in [(active, 25), (expired, 25), (soon, 22)]:
+        modified = (NOW - timedelta(hours=age)).timestamp()
+        os.utime(path, (modified, modified))
+    db.set_app_setting(f"{LATEST_IMAGE_PREFIX}chat", active.name)
+
+    assert await scheduler.tick(now=NOW) == 0
+    assert not expired.exists()
+    assert await scheduler.tick(now=NOW + timedelta(hours=5)) == 0
+    assert soon.exists()
+    assert await scheduler.tick(now=NOW + timedelta(hours=6)) == 0
+    assert not soon.exists()
+    assert active.read_bytes() == b"active"
+
+
+async def test_scheduler_delivers_due_jobs_when_artifact_cleanup_fails(
+    workspace, monkeypatch, caplog,
+):
+    db, settings = workspace
+    add_job(db)
+    cards = []
+    messenger = SimpleNamespace(send_card=lambda *args: cards.append(args))
+    scheduler = WatchScheduler(db, settings, messenger)
+
+    def fail(*args, **kwargs):
+        raise PermissionError("artifact directory is read-only")
+
+    monkeypatch.setattr(watchlist, "cleanup_chat_artifacts", fail)
+    assert await scheduler.tick(now=NOW) == 1
+    assert len(cards) == 1
+    assert "Could not clean up generated artifacts" in caplog.text
 
 
 @pytest.mark.parametrize(

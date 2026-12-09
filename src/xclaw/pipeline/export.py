@@ -1,4 +1,4 @@
-"""Build and retain generated text and Office artifacts using the standard library."""
+"""Build and retain generated documents using the standard library."""
 
 from __future__ import annotations
 
@@ -7,18 +7,26 @@ import json
 import os
 import re
 from io import BytesIO, StringIO
+from itertools import zip_longest
+from stat import S_ISDIR, S_ISREG
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import RLock
+from time import time
 from typing import TYPE_CHECKING
-from unicodedata import category
+from unicodedata import category, east_asian_width
 from uuid import uuid4
 from xml.sax.saxutils import escape, quoteattr
 from zipfile import ZIP_DEFLATED, ZipFile
+from zlib import compress
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
 
-EXPORT_FORMATS = frozenset({".md", ".txt", ".csv", ".json", ".docx", ".xlsx", ".pptx"})
+    from xclaw.config import Settings
+    from xclaw.storage.db import Database
+
+EXPORT_FORMATS = frozenset({".md", ".txt", ".csv", ".json", ".docx", ".xlsx", ".pptx", ".pdf"})
 MAX_ARTIFACT_BYTES = 3_500_000
 _STEM_LIMIT = 60  # Leave room for the suffix and collision handling within 255 UTF-8 bytes.
 _RESERVED_NAME = re.compile(r"(?i)(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)")
@@ -26,7 +34,8 @@ _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff
 _TABLE_RULE = re.compile(r":?-{3,}:?")
 _HEADING = re.compile(r"^(#{1,3})[ \t]+(.+)$")
 _BULLET = re.compile(r"^[-*+][ \t]+(.+)$")
-_ARTIFACT_LOCK = Lock()
+_ARTIFACT_LOCK = RLock()
+LATEST_IMAGE_PREFIX = "chat_latest_image:"
 
 _PACKAGE = "http://schemas.openxmlformats.org/package/2006"
 _OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006"
@@ -441,6 +450,241 @@ def _pptx(content: str, title: str) -> bytes:
     return _office_package(main, title, parts, relationships)
 
 
+_PDF_WIDTH, _PDF_HEIGHT, _PDF_MARGIN = 595, 842, 50
+_PDF_BODY_WIDTH = _PDF_WIDTH - 2 * _PDF_MARGIN
+_PDF_UNSUPPORTED = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\ud800-\udfff"
+    r"\ufe00-\ufe0f\ufffe\uffff\U00010000-\U0010ffff]"
+)
+_PDF_RULE = re.compile(r"(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}")
+_PDF_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
+# The first 95 Adobe-GB1 CIDs are the proportional Latin glyphs in STSong-Light.
+_PDF_ASCII_WIDTHS = (
+    207, 270, 342, 467, 462, 797, 710, 239, 374, 374, 423, 605, 238, 375, 238, 334,
+    462, 462, 462, 462, 462, 462, 462, 462, 462, 462, 238, 238, 605, 605, 605, 344,
+    748, 684, 560, 695, 739, 563, 511, 729, 793, 318, 312, 666, 526, 896, 758, 772,
+    544, 772, 628, 465, 607, 753, 711, 972, 647, 620, 607, 374, 333, 374, 606, 500,
+    239, 417, 503, 427, 529, 415, 264, 444, 518, 241, 230, 495, 228, 793, 527, 524,
+    524, 504, 338, 336, 277, 517, 450, 652, 466, 452, 407, 370, 258, 370, 605,
+)
+_PDF_FALLBACK_RUN = re.compile(r"([•¹²³]+)")
+_PDF_FALLBACK_WIDTHS = {"•": 350, "¹": 333, "²": 333, "³": 333}
+
+
+def _pdf_glyph_width(char: str) -> int:
+    if " " <= char <= "~":
+        return _PDF_ASCII_WIDTHS[ord(char) - 32]
+    if char in _PDF_FALLBACK_WIDTHS:
+        return _PDF_FALLBACK_WIDTHS[char]
+    return 500 if east_asian_width(char) in {"Na", "H"} else 1000
+
+
+def _pdf_text_width(text: str, size: int) -> float:
+    return sum(map(_pdf_glyph_width, text)) * size / 1000
+
+
+def _pdf_wrap(text: str, width: float, size: int, *, code: bool = False) -> list[str]:
+    lines = []
+    start = 0
+    while start < len(text):
+        end = start
+        last_space = start
+        used = 0.0
+        while end < len(text):
+            advance = _pdf_glyph_width(text[end]) * size / 1000
+            if used + advance > width and end > start:
+                break
+            used += advance
+            end += 1
+            if not code and text[end - 1] == " ":
+                last_space = end
+        if end < len(text) and last_space > start:
+            end = last_space
+        lines.append(text[start:end] if code else text[start:end].rstrip())
+        start = end
+        while not code and start < len(text) and text[start] == " ":
+            start += 1
+    return lines or [""]
+
+
+def _pdf_text(text: str, size: int, x: float, y: float) -> str:
+    commands = [f"BT 1 0 0 1 {x:.2f} {y:.2f} Tm"]
+    # Helvetica supplies these marks when the CJK viewer's substitute lacks them.
+    for index, run in enumerate(_PDF_FALLBACK_RUN.split(text)):
+        if run:
+            font, encoding = ("F2", "cp1252") if index % 2 else ("F1", "utf-16-be")
+            commands.append(f"/{font} {size} Tf <{run.encode(encoding).hex()}> Tj")
+    return " ".join([*commands, "ET"])
+
+
+class _PDFLayout:
+    def __init__(self) -> None:
+        self.pages: list[list[str]] = [[]]
+        self.y = _PDF_HEIGHT - _PDF_MARGIN
+
+    def _reserve(self, height: int) -> list[str]:
+        if self.y - height < _PDF_MARGIN:
+            self.pages.append([])
+            self.y = _PDF_HEIGHT - _PDF_MARGIN
+        return self.pages[-1]
+
+    def paragraph(self, text: str, size: int = 11, *, indent: int = 0, code: bool = False) -> None:
+        height = size + 5
+        x = _PDF_MARGIN + indent
+        width = _PDF_BODY_WIDTH - indent
+        for line in _pdf_wrap(text, width, size, code=code):
+            page = self._reserve(height)
+            if code:
+                page.append(
+                    f"0.96 g {_PDF_MARGIN} {self.y - height} {_PDF_BODY_WIDTH} {height} re f 0 g"
+                )
+            if line:
+                page.append(_pdf_text(line, size, x, self.y - size))
+            self.y -= height
+
+    def rule(self) -> None:
+        page = self._reserve(12)
+        y = self.y - 4
+        page.append(f"0.65 G 0.5 w 50 {y} m 545 {y} l S")
+        self.y -= 12
+
+    def table(self, rows: list[list[str]]) -> None:
+        width = _PDF_BODY_WIDTH / len(rows[0])
+        if width < 18:
+            for row in rows:
+                self.paragraph(" | ".join(row), size=10)
+            return
+        for index, row in enumerate(rows):
+            columns = [_pdf_wrap(cell, width - 8, 10) for cell in row]
+            for offset, cells in enumerate(zip_longest(*columns, fillvalue="")):
+                page = self._reserve(16)
+                bottom = self.y - 16
+                if index == 0:
+                    page.append(f"0.94 g 50 {bottom} {_PDF_BODY_WIDTH} 16 re f 0 g")
+                for col, cell in enumerate(cells):
+                    x = _PDF_MARGIN + width * col
+                    page.append(f"0.75 G 0.4 w {x:.2f} {bottom} m {x:.2f} {self.y} l S")
+                    if cell:
+                        page.append(_pdf_text(cell, 10, x + 4, self.y - 11))
+                page.append(f"545 {bottom} m 545 {self.y} l S 50 {bottom} m 545 {bottom} l S")
+                if offset == 0 or self.y == _PDF_HEIGHT - _PDF_MARGIN:
+                    page.append(f"50 {self.y} m 545 {self.y} l S")
+                self.y = bottom
+
+    def markdown(self, content: str) -> None:
+        lines = content.splitlines()
+        fence = ""
+        index = 0
+        while index < len(lines):
+            line = lines[index].strip()
+            marker = _PDF_FENCE.fullmatch(line)
+            if fence:
+                if marker and marker[1].startswith(fence) and not marker[2]:
+                    fence = ""
+                else:
+                    self.paragraph(lines[index], size=10, indent=8, code=True)
+            elif marker:
+                fence = marker[1]
+            elif not line:
+                self.y = max(_PDF_MARGIN, self.y - 7)
+            elif _PDF_RULE.fullmatch(line):
+                self.rule()
+            elif heading := _HEADING.fullmatch(line):
+                self.paragraph(heading[2], size=(19, 16, 13)[len(heading[1]) - 1])
+            elif bullet := _BULLET.fullmatch(line):
+                self.paragraph(f"• {bullet[1]}", indent=12)
+            else:
+                rows, end = _markdown_table(lines, index)
+                if rows:
+                    self.table(rows)
+                    index = end
+                    continue
+                self.paragraph(line)
+            index += 1
+
+
+def _pdf_stream(data: bytes) -> bytes:
+    body = compress(data)
+    header = f"<< /Length {len(body)} /Filter /FlateDecode >>\nstream\n".encode()
+    return header + body + b"\nendstream"
+
+
+def _pdf_unicode_map() -> bytes:
+    # Map two-byte character codes (before CID lookup) directly back to Unicode.
+    ranges = [
+        f"<{high:02X}00> <{high:02X}FF> <{high:02X}00>"
+        for high in range(256) if not 0xD8 <= high <= 0xDF
+    ]
+    cmap = [
+        "/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+        "/CMapName /Xclaw-UCS def", "/CMapType 2 def",
+        "2 begincodespacerange", "<0000> <D7FF>", "<E000> <FFFF>", "endcodespacerange",
+    ]
+    for start in range(0, len(ranges), 100):
+        batch = ranges[start:start + 100]
+        cmap.extend([f"{len(batch)} beginbfrange", *batch, "endbfrange"])
+    cmap.extend(["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"])
+    return _pdf_stream("\n".join(cmap).encode())
+
+
+def _pdf(content: str, title: str) -> bytes:
+    # The channels package also imports this exporter.
+    from xclaw.channels.math_format import format_math_for_chat
+
+    layout = _PDFLayout()
+    if title := " ".join(_PDF_UNSUPPORTED.sub("", title).split()):
+        layout.paragraph(title, size=23)
+        layout.rule()
+    content = _PDF_UNSUPPORTED.sub("", format_math_for_chat(content)).expandtabs(4)
+    layout.markdown(content)
+    count = len(layout.pages)
+    kids = " ".join(f"{number} 0 R" for number in range(8, 8 + 2 * count, 2))
+    latin_widths = " ".join(map(str, _PDF_ASCII_WIDTHS))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Count {count} /Kids [{kids}] >>".encode(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light"
+        b" /Encoding /UniGB-UTF16-H /DescendantFonts [4 0 R] /ToUnicode 6 0 R >>",
+        b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light"
+        b" /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >>"
+        + f" /FontDescriptor 5 0 R /DW 1000 /W [1 [{latin_widths}]] >>".encode(),
+        b"<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6"
+        b" /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120"
+        b" /CapHeight 880 /StemV 80 >>",
+        _pdf_unicode_map(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    ]
+    for number, page in enumerate(layout.pages, 1):
+        footer = f"{number} / {count}"
+        x = (_PDF_WIDTH - _pdf_text_width(footer, 9)) / 2
+        page.append(_pdf_text(footer, 9, x, 30))
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {_PDF_WIDTH} {_PDF_HEIGHT}]"
+            f" /Resources << /Font << /F1 3 0 R /F2 7 0 R >> >>"
+            f" /Contents {len(objects) + 2} 0 R >>"
+            .encode()
+        )
+        objects.append(_pdf_stream("\n".join(page).encode()))
+
+    output = BytesIO()
+    output.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(output.tell())
+        output.write(f"{number} 0 obj\n".encode() + body + b"\nendobj\n")
+    xref = output.tell()
+    output.write(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
+    for offset in offsets:
+        output.write(f"{offset:010d} 00000 n \n".encode())
+    output.write(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
+    if output.tell() > MAX_ARTIFACT_BYTES:
+        raise ValueError(f"Generated artifact exceeds the {MAX_ARTIFACT_BYTES:,}-byte size limit")
+    return output.getvalue()
+
+
 def build_export_bytes(content: str, fmt: str, *, title: str = "") -> bytes:
     extension = _extension(fmt)
     if extension == ".md":
@@ -463,6 +707,8 @@ def build_export_bytes(content: str, fmt: str, *, title: str = "") -> bytes:
         return _docx(content, title)
     if extension == ".pptx":
         return _pptx(content, title)
+    if extension == ".pdf":
+        return _pdf(content, title)
 
     content = content.removeprefix("\ufeff")
     lines = content.strip().splitlines()
@@ -485,6 +731,9 @@ def save_generated_artifact(
     *,
     max_files: int = 50,
     max_bytes: int = MAX_ARTIFACT_BYTES,
+    max_age_days: int | None = None,
+    max_total_bytes: int | None = None,
+    protected_names: Collection[str] = (),
 ) -> Path:
     if len(data) > max_bytes:
         raise ValueError(f"Generated artifact exceeds the {max_bytes:,}-byte size limit")
@@ -501,25 +750,123 @@ def save_generated_artifact(
         raise ValueError("Invalid generated artifact filename")
 
     directory = data_dir / "generated"
-    directory.mkdir(parents=True, exist_ok=True)
     path = directory / filename
-    with _ARTIFACT_LOCK, NamedTemporaryFile(dir=data_dir) as temporary:
-        temporary.write(data)
-        temporary.flush()
+    with _ARTIFACT_LOCK:
+        directory.mkdir(parents=True, exist_ok=True)
+        if not S_ISDIR(directory.lstat().st_mode):
+            raise OSError("Generated artifact directory is not a regular directory")
+        with NamedTemporaryFile(dir=data_dir) as temporary:
+            temporary.write(data)
+            temporary.flush()
+            try:
+                os.link(temporary.name, path)
+            except FileExistsError:
+                path = path.with_stem(f"{path.stem}-{uuid4().hex[:8]}")
+                os.link(temporary.name, path)
+        cleanup_generated_artifacts(
+            data_dir, max_files=max_files, max_age_days=max_age_days,
+            max_total_bytes=max_total_bytes, protected_names={*protected_names, path.name},
+        )
+    return path
+
+
+def cleanup_generated_artifacts(
+    data_dir: Path,
+    *,
+    max_age_days: int | None = 14,
+    max_files: int = 50,
+    max_total_bytes: int | None = 100 * 1024 * 1024,
+    protected_names: Collection[str] = (),
+    now: float | None = None,
+) -> int:
+    """Prune by age, then retain the newest files that fit alongside protected files."""
+    directory = data_dir / "generated"
+    protected = set(protected_names)
+    with _ARTIFACT_LOCK:
         try:
-            os.link(temporary.name, path)
-        except FileExistsError:
-            path = path.with_stem(f"{path.stem}-{uuid4().hex[:8]}")
-            os.link(temporary.name, path)
+            if not S_ISDIR(directory.lstat().st_mode):
+                return 0
+        except FileNotFoundError:
+            return 0
+
+        cutoff = None if max_age_days is None else (
+            (time() if now is None else now) - max_age_days * 86400
+        )
+        kept_count = kept_bytes = deleted = 0
         files = []
         for candidate in directory.iterdir():
-            if candidate == path or candidate.is_symlink():
-                continue
             try:
-                if candidate.is_file():
-                    files.append((candidate.stat().st_mtime_ns, candidate))
+                info = candidate.lstat()
             except FileNotFoundError:
                 continue
-        for _, old in sorted(files, reverse=True)[max_files - 1 :]:
-            old.unlink(missing_ok=True)
-    return path
+            if not S_ISREG(info.st_mode):
+                continue
+            if candidate.name in protected:
+                kept_count += 1
+                kept_bytes += info.st_size
+            elif cutoff is not None and info.st_mtime < cutoff:
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:
+                    continue
+                deleted += 1
+            else:
+                files.append((info.st_mtime_ns, candidate, info.st_size))
+
+        over_budget = False
+        for _, candidate, size in sorted(files, reverse=True):
+            over_budget = (
+                over_budget or kept_count >= max_files
+                or (max_total_bytes is not None and kept_bytes + size > max_total_bytes)
+            )
+            if over_budget:
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:
+                    continue
+                deleted += 1
+            else:
+                kept_count += 1
+                kept_bytes += size
+        return deleted
+
+
+def _retention_limits(settings: Settings) -> dict[str, int]:
+    return {
+        "max_age_days": settings.generated_artifact_max_age_days,
+        "max_files": settings.generated_artifact_max_files,
+        "max_total_bytes": settings.generated_artifact_max_total_mb * 1024 * 1024,
+    }
+
+
+def cleanup_chat_artifacts(settings: Settings, db: Database, *, now: float) -> int:
+    with _ARTIFACT_LOCK:
+        return cleanup_generated_artifacts(
+            settings.data_dir, **_retention_limits(settings), now=now,
+            protected_names=db.list_app_setting_values_by_prefix(LATEST_IMAGE_PREFIX),
+        )
+
+
+def save_chat_artifact(
+    settings: Settings,
+    db: Database | None,
+    filename: str,
+    data: bytes,
+    *,
+    max_bytes: int = MAX_ARTIFACT_BYTES,
+    latest_image_chat_id: str = "",
+    existing_path: Path | None = None,
+) -> Path:
+    with _ARTIFACT_LOCK:
+        path = existing_path
+        # An in-flight delivery can outlive its saved copy when another chat is pruning.
+        if path is None or path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+            path = save_generated_artifact(
+                settings.data_dir, filename, data, max_bytes=max_bytes,
+                **_retention_limits(settings),
+                protected_names=db.list_app_setting_values_by_prefix(LATEST_IMAGE_PREFIX)
+                if db is not None else (),
+            )
+        if db is not None and latest_image_chat_id:
+            db.set_app_setting(f"{LATEST_IMAGE_PREFIX}{latest_image_chat_id}", path.name)
+        return path

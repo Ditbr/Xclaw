@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None
     dashboard_token: str = ""
+    generated_artifact_max_age_days: int = Field(default=14, ge=1)
+    generated_artifact_max_files: int = Field(default=50, ge=1)
+    generated_artifact_max_total_mb: int = Field(default=100, ge=1)
 
     # LLM routing (OpenAI-compatible)
     llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
@@ -110,6 +113,7 @@ class Settings(BaseSettings):
     qq_sandbox: bool = False
     qq_admin_open_ids: str = ""
     qq_sanitize_urls: bool = True
+    qq_progress_notice_seconds: float = Field(default=12.0, ge=0.0, allow_inf_nan=False)
 
     @property
     def admin_open_id_set(self) -> frozenset[str]:

@@ -1762,6 +1762,14 @@ class Database:
             row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
         return row["value"] if row is not None else None
 
+    def list_app_setting_values_by_prefix(self, prefix: str) -> set[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT value FROM app_settings WHERE instr(key, ?) = 1 AND value <> ''",
+                (prefix,),
+            )
+            return {row["value"] for row in rows}
+
     def set_app_setting(self, key: str, value: str) -> None:
         with self.connect() as conn:
             conn.execute(

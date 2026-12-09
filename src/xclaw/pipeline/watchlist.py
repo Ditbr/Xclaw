@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xclaw.channels.math_format import format_math_for_chat
 from xclaw.config import has_api_key
+from xclaw.pipeline.export import cleanup_chat_artifacts
 from xclaw.storage.retrieval import HybridRetriever
 from xclaw.tools.web import web_search
 
@@ -208,6 +209,7 @@ class WatchScheduler:
         self._chat_filter = chat_filter
         self._retriever = HybridRetriever(db, settings)
         self._tick_lock = asyncio.Lock()
+        self._last_artifact_cleanup: datetime | None = None
 
     async def execute_job(self, job: dict[str, Any]) -> dict[str, Any]:
         if job["kind"] == "reminder":
@@ -285,6 +287,17 @@ class WatchScheduler:
         """Deliver due jobs and return the number of cards sent."""
         async with self._tick_lock:
             reference = _as_utc(now or datetime.now(UTC))
+            if (
+                self._last_artifact_cleanup is None
+                or reference - self._last_artifact_cleanup >= timedelta(hours=6)
+            ):
+                self._last_artifact_cleanup = reference
+                try:
+                    await asyncio.to_thread(
+                        cleanup_chat_artifacts, self._settings, self._db, now=reference.timestamp(),
+                    )
+                except OSError:
+                    logger.warning("Could not clean up generated artifacts", exc_info=True)
             timestamp = reference.isoformat()
             jobs = await asyncio.to_thread(self._db.list_due_watch_jobs, timestamp)
             sent = 0

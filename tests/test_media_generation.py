@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import random
 import socket
 import traceback
@@ -15,6 +16,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
 from xclaw.config import Settings
 from xclaw.llm.image_gen import (
@@ -26,9 +28,12 @@ from xclaw.llm.image_gen import (
     generate_image_bytes,
 )
 from xclaw.pipeline.export import (
+    LATEST_IMAGE_PREFIX,
     MAX_ARTIFACT_BYTES,
     build_export_bytes,
+    cleanup_generated_artifacts,
     sanitize_export_filename,
+    save_chat_artifact,
     save_generated_artifact,
 )
 from xclaw.pipeline.office import extract_office_text
@@ -37,6 +42,164 @@ from xclaw.tools import media
 from xclaw.tools.registry import ToolRegistry
 
 TABLE = "| 名称 | 都市 |\n| --- | :---: |\n| 小王 | 上海 |"
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("generated_artifact_max_age_days", 0),
+    ("generated_artifact_max_files", 0),
+    ("generated_artifact_max_total_mb", 0),
+    ("qq_progress_notice_seconds", -1),
+    ("qq_progress_notice_seconds", float("inf")),
+    ("qq_progress_notice_seconds", float("nan")),
+])
+def test_invalid_artifact_retention_and_progress_settings(setting, value):
+    with pytest.raises(ValidationError, match=setting):
+        Settings(_env_file=None, **{setting: value})
+
+
+@pytest.mark.parametrize(("max_files", "max_total_bytes"), [(2, 100), (50, 12)])
+def test_cleanup_generated_artifacts_counts_protected_files(tmp_path, max_files, max_total_bytes):
+    now = 2_000_000
+    directory = tmp_path / "generated"
+    assert cleanup_generated_artifacts(tmp_path, now=now) == 0
+    directory.mkdir()
+    for name, age in [
+        ("latest.png", 30 * 86400), ("expired.txt", 15 * 86400),
+        ("old.md", 2), ("new.txt", 1),
+    ]:
+        file = directory / name
+        file.write_bytes(b"report")
+        os.utime(file, (now - age, now - age))
+    (directory / "subdir").mkdir()
+    (directory / "symlink.txt").symlink_to(directory / "new.txt")
+    (directory / "broken.txt").symlink_to(directory / "missing.txt")
+
+    assert cleanup_generated_artifacts(
+        tmp_path, protected_names={"latest.png", "missing.png"}, now=now,
+        max_files=max_files, max_total_bytes=max_total_bytes,
+    ) == 2
+    assert {file.name for file in directory.iterdir()} == {
+        "latest.png", "new.txt", "subdir", "symlink.txt", "broken.txt",
+    }
+    assert cleanup_generated_artifacts(
+        tmp_path, protected_names={"latest.png"}, now=now, max_files=1, max_total_bytes=1,
+    ) == 1
+    assert (directory / "latest.png").read_bytes() == b"report"
+
+
+def test_cleanup_skips_symlinked_generated_directory(tmp_path):
+    target = tmp_path / "other"
+    target.mkdir()
+    outside = target / "outside.txt"
+    outside.write_bytes(b"keep")
+    (tmp_path / "generated").symlink_to(target, target_is_directory=True)
+    assert cleanup_generated_artifacts(tmp_path, max_total_bytes=1) == 0
+    assert outside.read_bytes() == b"keep"
+
+
+def test_app_settings_prefix_is_literal_and_ignores_empty_values(settings):
+    db = Database(settings.db_path)
+    db.init_schema()
+    for key, value in [
+        ("chat_latest_image:qq:group:g", "one.jpg"),
+        ("chat_latest_image:qq:c2c:u", "two.jpg"),
+        ("chat_latest_image:feishu", "one.jpg"),
+        ("chat_latest_image:empty", ""),
+        ("chatXlatest_image:other", "no.jpg"),
+    ]:
+        db.set_app_setting(key, value)
+    assert db.list_app_setting_values_by_prefix(LATEST_IMAGE_PREFIX) == {"one.jpg", "two.jpg"}
+
+
+def test_pdf_export_wraps_and_extracts_paginated_markdown():
+    from pypdf import PdfReader
+
+    content = (
+        "# 中文 Heading\n## 第二节 Section\n### 详情 Details\n"
+        "- 项目 Bullet\n---\n"
+        "| 名称 | City |\n| --- | --- |\n| 小王 | Shanghai |\n\n"
+        "```python\n    print('中文')\n# remains code\n```\n"
+        "公式 $x^2 \\geq 0$ 😀 after\ud800\n"
+        + ("长" * 75) + "\n"
+        + "".join(f"正文 Paragraph {number}\n" for number in range(100))
+    )
+    data = build_export_bytes(content, ".pdf", title="研究报告 Research")
+    assert data.startswith(b"%PDF-1.4")
+    reader = PdfReader(BytesIO(data), strict=True)
+    assert len(reader.pages) >= 3
+    pages = [page.extract_text() for page in reader.pages]
+    assert "研究报告 Research\n中文 Heading\n第二节 Section\n详情 Details" in pages[0]
+    assert "• 项目 Bullet" in pages[0]
+    assert "名称 City\n小王 Shanghai" in pages[0]
+    assert "    print('中文')\n# remains code" in pages[0]
+    assert "公式 x² ≥ 0 after" in pages[0].replace("  ", " ")
+    assert "😀" not in pages[0]
+    assert "长" * 45 + "\n" + "长" * 30 in pages[0]
+    assert "正文 Paragraph 99" in pages[-1]
+    for number, (page, text) in enumerate(zip(reader.pages, pages, strict=True), 1):
+        assert (page.mediabox.width, page.mediabox.height) == (595, 842)
+        assert page["/Contents"]["/Filter"] == "/FlateDecode"
+        assert page["/Resources"]["/Font"]["/F1"]["/Encoding"] == "/UniGB-UTF16-H"
+        assert text.splitlines()[-1] == f"{number} / {len(pages)}"
+
+
+def test_pdf_export_checks_size_limit(monkeypatch):
+    monkeypatch.setattr("xclaw.pipeline.export.MAX_ARTIFACT_BYTES", 100)
+    with pytest.raises(ValueError, match="100-byte size limit"):
+        build_export_bytes("中文", "pdf")
+
+
+async def test_generate_file_delivers_pdf_and_prunes_unprotected_artifacts(settings):
+    from pypdf import PdfReader
+
+    settings.generated_artifact_max_files = 2
+    db = Database(settings.db_path)
+    db.init_schema()
+    latest = save_generated_artifact(settings.data_dir, "active.png", b"active")
+    inactive = save_generated_artifact(settings.data_dir, "old.txt", b"inactive")
+    os.utime(latest, (0, 0))
+    db.set_app_setting(f"{LATEST_IMAGE_PREFIX}qq:c2c:user", latest.name)
+    send = AsyncMock()
+    registry = ToolRegistry()
+    media.register_media_tools(
+        registry, settings=settings, db=db, on_send_image=None, on_send_file=send,
+    )
+
+    result = await registry.call(
+        "generate_file", {"filename": "中文.pdf", "content": "中文 English"},
+    )
+    data, filename = send.await_args.args
+    assert result == {"ok": True, "result": {
+        "status": "sent", "format": ".pdf", "filename": "中文.pdf", "bytes": len(data),
+    }}
+    assert "中文 English" in PdfReader(BytesIO(data)).pages[0].extract_text()
+    assert (settings.data_dir / "generated" / filename).read_bytes() == data
+    assert latest.read_bytes() == b"active"
+    assert not inactive.exists()
+
+
+async def test_generated_image_remains_editable_if_pruned_during_delivery(settings, monkeypatch):
+    settings.generated_artifact_max_files = 1
+    db = Database(settings.db_path)
+    db.init_schema()
+    monkeypatch.setattr(media, "generate_image_bytes", AsyncMock(return_value=GeneratedImage(
+        b"the delivered image", "image/png", "image.png",
+    )))
+
+    async def send_image(data, filename):
+        assert data == b"the delivered image"
+        save_chat_artifact(settings, db, "report.txt", b"report")
+        save_chat_artifact(settings, db, filename, b"another chat's image")
+
+    registry = ToolRegistry()
+    media.register_media_tools(
+        registry, settings=settings, db=db, on_send_image=send_image, on_send_file=None,
+        latest_image_chat_id="qq:group:team",
+    )
+    assert (await registry.call("generate_image", {"prompt": "Draw a cat"}))["ok"]
+    latest = db.get_app_setting(f"{LATEST_IMAGE_PREFIX}qq:group:team")
+    assert latest
+    assert (settings.data_dir / "generated" / latest).read_bytes() == b"the delivered image"
 
 
 @pytest.fixture
