@@ -1,0 +1,1182 @@
+"""Offline coverage for dashboard telemetry, analytics, and channel reporting."""
+
+import asyncio
+import json
+import os
+import socket
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from xclaw.channels.feishu import FeishuBotService
+from xclaw.channels.onebot import OneBotActionClient, OneBotWebSocketClient
+from xclaw.channels.qq import QQWebSocketClient
+from xclaw.config import Settings
+from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
+from xclaw.observability import hardware, queries, runtime
+from xclaw.observability.app import create_dashboard_app
+from xclaw.observability.diagnostics import evaluate_diagnostics, probe_configured_endpoints
+from xclaw.storage.db import Database
+
+NOW = datetime(2026, 1, 17, 12, tzinfo=UTC)
+MIB = 1024**2
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        vault_dir=tmp_path / "vault",
+        sources_config=tmp_path / "sources.yaml",
+        profile_path=tmp_path / "profile.md",
+        dashboard_token="",
+        feishu_app_id="",
+        feishu_app_secret="",
+        qq_app_id="",
+        qq_app_secret="",
+        onebot_ws_url="",
+        llm_proxy_url="",
+        image_gen_proxy_url="",
+        heartbeat_interval_minutes=60,
+        generated_artifact_max_files=4,
+        generated_artifact_max_total_mb=4,
+    )
+
+
+@pytest.fixture
+def db(settings):
+    database = Database(settings.db_path)
+    database.init_schema()
+    return database
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "channel", "kind", "masked"),
+    [
+        ("oc_abcdefgh", "feishu", "feishu", "...cdefgh"),
+        ("qq:group:abcdefgh", "qq", "group", "qq:group:...cdefgh"),
+        ("qq:c2c:abcdef", "qq", "private", "qq:c2c:***"),
+        ("onebot:group:abcdefgh", "onebot", "group", "onebot:group:...cdefgh"),
+        ("onebot:private:abc", "onebot", "private", "onebot:private:***"),
+        ("", "feishu", "feishu", "***"),
+    ],
+)
+def test_chat_identity(chat_id, channel, kind, masked):
+    assert runtime.classify_channel(chat_id) == channel
+    assert runtime.classify_chat_type(chat_id) == kind
+    assert runtime.mask_chat_id(chat_id) == masked
+
+
+def test_sanitize_error():
+    values = [uuid4().hex for _ in range(6)]
+    message = (
+        f"Bearer {values[0]}\n token={values[1]} & secret='{values[2]}' "
+        f'api_key="{values[3]}" wss://user:{values[4]}@example.test/path?q={values[5]}'
+    )
+    cleaned = runtime.sanitize_error(RuntimeError(message))
+    assert cleaned == (
+        "Bearer [redacted] token=[redacted] & secret=[redacted] api_key=[redacted] [url redacted]"
+    )
+    assert all(value not in cleaned for value in values)
+    assert runtime.sanitize_error("abcdefghijklmnopqrstuvwxyz", 8) == "abcdefg…"
+    assert runtime.sanitize_error(" abc  def ", 1) == "a"
+    assert runtime.sanitize_error("abc", 0) is None
+    assert runtime.sanitize_error("   ") is None
+    assert runtime.sanitize_error(None) is None
+
+
+def runtime_file(reporter):
+    return json.loads(reporter.path.read_text(encoding="utf-8"))
+
+
+def test_reporter_transitions_and_atomic_flush(settings, monkeypatch):
+    monkeypatch.setattr(runtime, "utc_now", lambda: NOW)
+    monkeypatch.setattr(runtime, "process_rss_mb", lambda: 12.5)
+    reporter = runtime.BotRuntimeReporter(
+        settings.data_dir,
+        "feishu",
+        mode="full",
+        with_heartbeat=True,
+    )
+    assert not reporter.path.exists()
+    reporter.flush()
+    initial = runtime_file(reporter)
+    assert initial["status"] == "starting"
+    assert initial["started_at"] == initial["updated_at"] == NOW.isoformat()
+    assert (initial["mode"], initial["pid"], initial["rss_mb"]) == ("full", os.getpid(), 12.5)
+    assert initial["uptime_seconds"] >= 0 and initial["with_heartbeat"]
+    assert not initial["connected"]
+    assert initial["reconnect_count"] == initial["errors_count"] == initial["active_tasks"] == 0
+    replace = os.replace
+
+    def check_replace(source, target):
+        assert source.parent == target.parent and source != target
+        assert runtime_file(reporter) == initial
+        assert json.loads(source.read_text())["status"] == "connecting"
+        replace(source, target)
+
+    reporter.mark_connecting()
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.os, "replace", check_replace)
+        reporter.flush()
+    assert runtime_file(reporter)["reconnect_count"] == 0
+    reporter.mark_connected()
+    reporter.flush()
+    online = runtime_file(reporter)
+    assert online["status"] == "online" and online["connected"]
+    assert online["last_connected_at"] == NOW.isoformat()
+
+    reporter.mark_disconnected("token=" + uuid4().hex)
+    reporter.flush()
+    degraded = runtime_file(reporter)
+    assert degraded["status"] == "degraded" and not degraded["connected"]
+    assert degraded["errors_count"] == 1
+    assert degraded["last_error"] == "token=[redacted]"
+    assert degraded["last_disconnected_at"] == NOW.isoformat()
+
+    reporter.mark_connecting()
+    reporter.record_message_received()
+    reporter.record_message_replied()
+    reporter.record_error(RuntimeError("Bearer " + uuid4().hex))
+    reporter.set_active_tasks(4)
+    reporter.mark_offline()
+    reporter.flush()
+    final = runtime_file(reporter)
+    assert final["status"] == "offline" and not final["connected"]
+    assert final["reconnect_count"] == 1
+    assert final["messages_received"] == final["messages_replied"] == 1
+    assert final["last_message_at"] == final["last_error_at"] == NOW.isoformat()
+    assert final["active_tasks"] == 4
+    assert final["errors_count"] == 2 and final["last_error"] == "Bearer [redacted]"
+
+    def reject_replace(*args):
+        raise OSError("read-only directory")
+
+    monkeypatch.setattr(runtime.os, "replace", reject_replace)
+    reporter.mark_connected()
+    reporter.flush()
+    assert runtime_file(reporter) == final
+    assert list(reporter.path.parent.iterdir()) == [reporter.path]
+
+
+async def test_reporter_cancellation_publishes_offline(settings, monkeypatch):
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "qq", interval_seconds=60)
+    reporter.mark_connected()
+    loop = asyncio.get_running_loop()
+    flushed = asyncio.Event()
+    original = reporter.flush
+
+    def notify():
+        original()
+        loop.call_soon_threadsafe(flushed.set)
+
+    monkeypatch.setattr(reporter, "flush", notify)
+    task = asyncio.create_task(reporter.run_forever(lambda: 3))
+    try:
+        await asyncio.wait_for(flushed.wait(), timeout=3)
+        assert runtime_file(reporter)["active_tasks"] == 3
+        assert runtime_file(reporter)["status"] == "online"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    result = runtime_file(reporter)
+    assert result["status"] == "offline" and result["active_tasks"] == 0
+
+
+def test_read_bot_runtimes(settings):
+    settings.feishu_app_id = "fixture"
+    settings.feishu_app_secret = uuid4().hex
+    settings.qq_app_id = "incomplete"
+    settings.onebot_ws_url = "ws://example.test"
+    reporters = {
+        name: runtime.BotRuntimeReporter(settings.data_dir, name)
+        for name in (
+            "feishu",
+            "qq",
+            "onebot",
+        )
+    }
+    reporters["feishu"].path.parent.mkdir(parents=True)
+    for name, status, ago in (
+        ("feishu", "online", 120),
+        ("qq", "online", 121),
+        ("onebot", "offline", 240),
+    ):
+        reporters[name].path.write_text(
+            json.dumps(
+                {
+                    "status": status,
+                    "updated_at": (NOW - timedelta(seconds=ago)).isoformat(),
+                    "last_error": f"secret={uuid4().hex}",
+                }
+            )
+        )
+    data = runtime.read_bot_runtimes(settings.data_dir, settings, now=NOW, stale_seconds=120)
+    assert [data[name]["effective_status"] for name in reporters] == ["online", "stale", "offline"]
+    assert [data[name]["alive"] for name in reporters] == [True, False, False]
+    assert [data[name]["heartbeat_age_seconds"] for name in reporters] == [120, 121, 240]
+    assert [data[name]["configured"] for name in reporters] == [True, False, True]
+    assert data["qq"]["last_error"] == "secret=[redacted]"
+    reporters["feishu"].path.write_text("{corrupt")
+    reporters["qq"].path.unlink()
+    data = runtime.read_bot_runtimes(settings.data_dir, settings, now=NOW)
+    for name in ("feishu", "qq"):
+        assert data[name]["effective_status"] == "not_reported"
+        assert data[name]["heartbeat_age_seconds"] is None and not data[name]["alive"]
+    assert data["feishu"]["configured"] and not data["qq"]["configured"]
+    assert runtime.read_bot_runtimes(settings.data_dir)["onebot"]["configured"] is None
+
+
+def test_parse_meminfo_with_available_and_swap():
+    result = hardware.parse_proc_meminfo(
+        "MemTotal: 4096 kB\nMemAvailable: 1024 kB\nMemFree: 512 kB\n"
+        "SwapTotal: 2048 kB\nSwapFree: 1536 kB\nBroken: bad kB"
+    )
+    assert result == {
+        "ram_total_mb": 4,
+        "ram_used_mb": 3,
+        "ram_available_mb": 1,
+        "ram_percent": 75,
+        "swap_total_mb": 2,
+        "swap_free_mb": 1.5,
+        "swap_used_mb": 0.5,
+        "swap_percent": 25,
+    }
+
+
+def test_parse_meminfo_fallback_and_no_swap():
+    result = hardware.parse_proc_meminfo(
+        "MemTotal: 4096 kB\nMemFree: 1024 kB\nBuffers: 512 kB\nCached: 512 kB"
+    )
+    assert result["ram_available_mb"] == 2 and result["ram_percent"] == 50
+    assert result["swap_total_mb"] is result["swap_percent"] is None
+    no_swap = hardware.parse_proc_meminfo("SwapTotal: 0 kB\nSwapFree: 0 kB")
+    assert no_swap["swap_percent"] == 0 and no_swap["ram_percent"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("cpu  14 2 3 30 5 7 11 13 100 200\ncpu0 0 0 0 0", (35, 85)),
+        ("\ncpu  3 2 1 30\n", (30, 36)),
+        ("cpu 1 2 broken 4", None),
+        ("cpu 1 2 3", None),
+        ("cpu0 1 2 3 4", None),
+    ],
+)
+def test_parse_proc_stat_cpu(text, expected):
+    assert hardware.parse_proc_stat_cpu(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "limit", "expected_limit"),
+    [
+        (2, str(4 * MIB), 4),
+        (2, "max", None),
+        (1, str(4 * MIB), 4),
+        (1, str(1 << 60), None),
+        (None, "", None),
+    ],
+)
+def test_cgroup_memory(tmp_path, version, limit, expected_limit):
+    v2, v1 = tmp_path / "v2", tmp_path / "v1"
+    if version == 2:
+        v2.mkdir()
+        (v2 / "memory.current").write_text(str(MIB))
+        (v2 / "memory.max").write_text(limit)
+    if version == 1:
+        v1.mkdir()
+        (v1 / "memory.usage_in_bytes").write_text(str(MIB))
+        (v1 / "memory.limit_in_bytes").write_text(limit)
+    assert hardware.read_cgroup_memory(v2, v1) == {
+        "container_usage_mb": 1 if version else None,
+        "container_limit_mb": expected_limit,
+        "container_percent": 25 if expected_limit else None,
+    }
+
+
+def test_collect_workspace_storage(settings):
+    settings.ensure_directories()
+    for path, size in [
+        (settings.db_path, 2),
+        (settings.data_dir / "xclaw.db-wal", 1),
+        (settings.data_dir / "xclaw.db-shm", 0.5),
+        (settings.vault_dir / "notes/a.md", 0.5),
+        (settings.vault_dir / "notes/sub/b.MD", 0.5),
+        (settings.vault_dir / "notes/sub/c.txt", 0.25),
+        (settings.data_dir / "generated/a.txt", 1),
+        (settings.data_dir / "generated/b.txt", 2),
+        (settings.data_dir / "backups/xclaw-backup-z.tar.gz", 1),
+        (settings.data_dir / "backups/xclaw-backup-a.tar.gz", 2),
+        (settings.data_dir / "backups/unrelated.tar.gz", 1),
+        (settings.data_dir / "tool_outputs/sub/result.txt", 0.5),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as file:
+            file.truncate(int(size * MIB))
+    backups = settings.data_dir / "backups"
+    for name, hours in (("z", 5), ("a", 2)):
+        timestamp = (NOW - timedelta(hours=hours)).timestamp()
+        os.utime(backups / f"xclaw-backup-{name}.tar.gz", (timestamp, timestamp))
+    result = hardware.collect_workspace_storage(settings, NOW)
+    assert result == {
+        "db_size_mb": 2,
+        "db_wal_size_mb": 1,
+        "db_shm_size_mb": 0.5,
+        "vault_size_mb": 1.25,
+        "vault_md_count": 2,
+        "generated_size_mb": 3,
+        "generated_file_count": 2,
+        "generated_max_files": 4,
+        "generated_max_total_mb": 4,
+        "generated_quota_percent": 75,
+        "backups_size_mb": 3,
+        "backups_count": 2,
+        "latest_backup_name": "xclaw-backup-a.tar.gz",
+        "latest_backup_at": (NOW - timedelta(hours=2)).isoformat(),
+        "latest_backup_age_hours": 2,
+        "tool_outputs_size_mb": 0.5,
+        "tool_outputs_count": 1,
+    }
+    settings.generated_artifact_max_files = 2
+    assert hardware.collect_workspace_storage(settings, NOW)["generated_quota_percent"] == 100
+
+
+def test_hardware_sampling_cpu_delta_and_bounded_history(settings, monkeypatch):
+    ticks = iter(["cpu 20 0 0 80", "cpu 50 0 0 90"])
+
+    def read_text(path):
+        return {
+            "stat": lambda: next(ticks, "cpu 50 0 0 90"),
+            "meminfo": lambda: "MemTotal: 4096 kB\nMemAvailable: 2048 kB",
+            "uptime": lambda: "123 0",
+        }.get(path.name, lambda: "")()
+
+    monkeypatch.setattr(hardware, "_read_text", read_text)
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(hardware.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(hardware.os, "getloadavg", lambda: (4, 2, 1))
+    monitor = hardware.HardwareMonitor()
+    first = monitor.sample(settings, now=NOW)
+    assert first["cpu"]["cpu_percent"] is None
+    assert first["host"]["uptime_seconds"] == 123 and first["cpu"]["load_ratio"] == 2
+    assert first["history"][0]["ram_percent"] == 50
+    second = monitor.sample(settings, now=NOW + timedelta(seconds=14))
+    assert second["cpu"]["cpu_percent"] == 75
+    assert len(second["history"]) == 1
+    third = monitor.sample(settings, now=NOW + timedelta(seconds=15))
+    assert [point["cpu_percent"] for point in third["history"]] == [None, 75]
+    skipped = monitor.sample(settings, now=NOW + timedelta(seconds=30), record_history=False)
+    assert skipped["history"] == third["history"]
+    for index in range(2, 121):
+        result = monitor.sample(settings, now=NOW + timedelta(seconds=15 * index))
+    assert len(result["history"]) == 120
+    assert result["history"][0]["ts"] == (NOW + timedelta(seconds=15)).isoformat()
+    assert len(first["history"]) == 1
+
+
+@pytest.fixture
+def diagnostic_inputs():
+    return {
+        "hardware": {
+            "cpu": {"load_ratio": 0.25},
+            "disk": {"percent": 30},
+            "memory": {
+                "ram_available_mb": 1500,
+                "ram_percent": 45,
+                "swap_total_mb": 1024,
+                "swap_percent": 5,
+            },
+            "storage": {
+                "backups_count": 1,
+                "latest_backup_age_hours": 2,
+                "db_wal_size_mb": 5,
+                "generated_quota_percent": 40,
+            },
+        },
+        "bots": {
+            "bots": [
+                {
+                    "configured": True,
+                    "channel": "feishu",
+                    "display_name": "飞书",
+                    "runtime": {"effective_status": "online"},
+                    "traces": {"calls_24h": 5, "error_rate_24h": 0},
+                }
+            ]
+        },
+        "llm": {"summary": {"calls_24h": 20, "error_rate_24h": 0, "p95_latency_ms_24h": 1000}},
+        "pipeline": {
+            "enabled_sources": [{"name": "feed", "stale": False}],
+            "latest_completed_run": {"age_minutes": 5},
+            "searchable_chunks": 10,
+            "vector_coverage": 1,
+        },
+    }
+
+
+def diagnostic_result(db, settings, inputs):
+    result = evaluate_diagnostics(db, settings, **inputs, now=NOW)
+    for check in result["checks"]:
+        assert {"id", "category", "severity", "message", "details", "title", "suggestion"} == (
+            check.keys()
+        )
+        assert check["message"] and check["title"] and isinstance(check["details"], dict)
+        assert any("\u4e00" <= char <= "\u9fff" for char in check["title"])
+        if check["severity"] in {"passed", "skipped"}:
+            assert check["suggestion"] is None
+        else:
+            assert isinstance(check["suggestion"], str)
+            assert any("\u4e00" <= char <= "\u9fff" for char in check["suggestion"])
+    return result
+
+
+def test_healthy_diagnostics(db, settings, diagnostic_inputs):
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    assert result["score"] == 100 and result["status"] == "healthy" and result["issues"] == []
+    assert result["checked_at"] == NOW.isoformat()
+    assert set(result["categories"]) == {"hardware", "bots", "pipeline", "storage"}
+    assert all(category["status"] == "healthy" for category in result["categories"].values())
+    assert result["summary"]["passed"] == len(result["checks"])
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "check_id", "severity"),
+    [
+        (("hardware", "memory", "ram_percent"), 85, "ram", "warning"),
+        (("hardware", "memory", "ram_percent"), 92, "ram", "critical"),
+        (("hardware", "memory", "ram_available_mb"), 499, "ram", "warning"),
+        (("hardware", "memory", "ram_available_mb"), 299, "ram", "critical"),
+        (("hardware", "memory", "swap_percent"), 50, "swap", "warning"),
+        (("hardware", "memory", "swap_percent"), 80, "swap", "critical"),
+        (("hardware", "memory", "swap_total_mb"), 0, "swap", "skipped"),
+        (("hardware", "disk", "percent"), 80, "disk", "warning"),
+        (("hardware", "disk", "percent"), 90, "disk", "critical"),
+        (("hardware", "cpu", "load_ratio"), 1.5, "cpu_load", "warning"),
+        (("hardware", "cpu", "load_ratio"), 2.5, "cpu_load", "critical"),
+        (
+            ("bots", "bots", 0, "runtime", "effective_status"),
+            "offline",
+            "feishu_runtime",
+            "critical",
+        ),
+        (("bots", "bots", 0, "runtime", "effective_status"), "stale", "feishu_runtime", "critical"),
+        (
+            ("bots", "bots", 0, "runtime", "effective_status"),
+            "degraded",
+            "feishu_runtime",
+            "warning",
+        ),
+        (
+            ("bots", "bots", 0, "runtime", "effective_status"),
+            "connecting",
+            "feishu_runtime",
+            "warning",
+        ),
+        (
+            ("bots", "bots", 0, "runtime", "effective_status"),
+            "not_reported",
+            "feishu_runtime",
+            "info",
+        ),
+        (("bots", "bots", 0, "runtime", "reconnect_count"), 5, "feishu_reconnects", "warning"),
+        (("bots", "bots", 0, "runtime", "errors_count"), 1, "feishu_errors", "warning"),
+        (("bots", "bots", 0, "traces", "error_rate_24h"), 0.25, "feishu_llm_errors", "critical"),
+        (("bots", "bots", 0, "traces", "calls_24h"), 2, "feishu_llm_errors", "skipped"),
+        (("llm", "summary", "error_rate_24h"), 0.1, "llm_errors", "warning"),
+        (("llm", "summary", "error_rate_24h"), 0.25, "llm_errors", "critical"),
+        (("llm", "summary", "p95_latency_ms_24h"), 30001, "llm_latency", "warning"),
+        (("llm", "summary", "p95_latency_ms_24h"), 30000, "llm_latency", "passed"),
+        (("pipeline", "stuck_runs"), [{"run_id": "stuck"}], "stuck_runs", "warning"),
+        (("pipeline", "latest_completed_run"), None, "heartbeat_freshness", "info"),
+        (
+            ("pipeline", "latest_completed_run", "age_minutes"),
+            121,
+            "heartbeat_freshness",
+            "warning",
+        ),
+        (("pipeline", "enabled_sources", 0, "stale"), True, "stale_sources", "warning"),
+        (("pipeline", "failed_raw_items"), 1, "failed_raw_items", "warning"),
+        (("pipeline", "overdue_watch_jobs"), 1, "overdue_watch_jobs", "warning"),
+        (("hardware", "storage", "backups_count"), 0, "backup_freshness", "warning"),
+        (("hardware", "storage", "latest_backup_age_hours"), 36.1, "backup_freshness", "warning"),
+        (("hardware", "storage", "latest_backup_age_hours"), 72.1, "backup_freshness", "critical"),
+        (("hardware", "storage", "db_wal_size_mb"), 50.1, "sqlite_wal", "warning"),
+        (("pipeline", "vector_coverage"), 0.89, "vector_coverage", "warning"),
+        (("pipeline", "vector_coverage"), 0.9, "vector_coverage", "passed"),
+        (("hardware", "storage", "generated_quota_percent"), 85, "generated_quota", "warning"),
+    ],
+)
+def test_diagnostic_thresholds(db, settings, diagnostic_inputs, path, value, check_id, severity):
+    target = diagnostic_inputs
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    checks = {check["id"]: check for check in result["checks"]}
+    assert checks[check_id]["severity"] == severity
+    penalty = {"critical": 20, "warning": 8, "info": 2}.get(severity, 0)
+    assert result["score"] == 100 - penalty
+    assert result["issues"] == ([checks[check_id]] if penalty else [])
+    assert result["status"] == (severity if severity in {"critical", "warning"} else "healthy")
+
+
+async def accept_probe(reader, writer):
+    writer.close()
+    await writer.wait_closed()
+
+
+async def test_probe_configured_endpoints(db, settings, diagnostic_inputs):
+    server = await asyncio.start_server(accept_probe, "localhost", 0, family=socket.AF_INET)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        with closing(socket.socket()) as closed:
+            closed.bind(("localhost", 0))
+            closed_port = closed.getsockname()[1]
+            credential = uuid4().hex
+            settings.llm_proxy_url = f"http://userinfo:{credential}@localhost:{port}/path?query=yes"
+            settings.image_gen_proxy_url = f"socks5://localhost:{closed_port}"
+            settings.onebot_ws_url = "not a URL"
+            probes = await probe_configured_endpoints(settings, timeout=2)
+    online, offline, invalid = probes
+    assert online["ok"] and online["latency_ms"] >= 0 and online["error"] is None
+    assert online["target_masked"] == f"http://localhost:{port}"
+    assert all(
+        value not in json.dumps(probes) for value in (credential, "userinfo", "path", "query")
+    )
+    assert not offline["ok"] and offline["error"] and offline["latency_ms"] is None
+    assert not invalid["ok"] and invalid["target_masked"] is None
+    assert invalid["error"] == "Invalid endpoint URL"
+    diagnostic_inputs["probes"] = probes
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    assert [issue["id"] for issue in result["issues"]] == [
+        "endpoint_image_gen_proxy",
+        "endpoint_onebot_ws",
+    ]
+    assert result["probes"] == probes
+
+
+def trace(
+    db,
+    run_id,
+    created_at,
+    latency,
+    *,
+    model="model-a",
+    span="llm.complete",
+    status="ok",
+    error=None,
+):
+    timestamp = created_at if isinstance(created_at, str) else created_at.isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO traces (run_id, span_name, model, prompt_tokens, completion_tokens,
+                                cost_usd, latency_ms, status, meta_json, created_at)
+            VALUES (?, ?, ?, 10, 2, .01, ?, ?, ?, ?)
+        """,
+            (run_id, span, model, latency, status, json.dumps({"error": error}), timestamp),
+        )
+
+
+def job(db, chat_id, next_run_at, *, enabled=True):
+    row = db.create_watch_job(
+        chat_id=chat_id,
+        kind="watch",
+        title="Briefing",
+        query_or_message="topic",
+        schedule_kind="daily",
+        schedule_value="09:00",
+        next_run_at=next_run_at.isoformat(),
+    )
+    if not enabled:
+        db.set_watch_job_enabled(row["id"], False)
+
+
+def document(db, doc_id, tier=DocumentTier.NOTE):
+    db.upsert_document_with_chunks(
+        DocumentRecord(
+            doc_id=doc_id,
+            doc_tier=tier,
+            title=doc_id,
+            source_type="rss",
+            source_url="https://example.test/feed",
+            summary="Sample",
+            body_markdown="Sample",
+            vault_path=f"{tier}/{doc_id}.md",
+        ),
+        ["Sample"],
+    )
+
+
+def test_bot_analytics_attribution_windows_and_privacy(db, settings):
+    ids = {
+        "feishu": f"oc_{uuid4().hex}",
+        "qq": f"qq:group:{uuid4().hex}",
+        "onebot": f"onebot:private:{uuid4().hex}",
+    }
+    body = uuid4().hex
+    document(db, "note")
+    for index, (channel, chat_id) in enumerate(ids.items(), start=1):
+        with db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO chat_messages (chat_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                [
+                    (chat_id, role, body, (NOW - age).isoformat())
+                    for role, age in (
+                        ("user", timedelta(hours=index)),
+                        ("assistant", timedelta(hours=index)),
+                        ("user", timedelta(days=index)),
+                        ("user", timedelta(days=8)),
+                    )
+                ],
+            )
+        job(db, chat_id, NOW)
+        job(db, chat_id, NOW, enabled=False)
+        for _ in range(index):
+            db.record_feedback(action="like", channel=channel, doc_id="note")
+    db.record_feedback(action="like", channel="other", doc_id="note")
+    for member in ("member-a", "member-b"):
+        db.touch_qq_group_member("official-group", member)
+    db.touch_qq_group_member("onebot:group:example", "member-c")
+    for run_id, latency in (
+        ("chat-feishu-demo", 10),
+        ("edit-qq-demo", 20),
+        ("vision-onebot-demo", 30),
+        ("heartbeat-demo", 40),
+    ):
+        trace(db, run_id, NOW, latency, status="error" if latency == 30 else "ok")
+    data = queries.bot_analytics(db, settings, now=NOW)
+    bots = {row["channel"]: row for row in data["bots"]}
+    assert set(bots) == set(ids)
+    assert [bots[name]["group_members_count"] for name in ids] == [0, 2, 1]
+    assert [bots[name]["feedback_count"] for name in ids] == [1, 2, 3]
+    assert [bots[name]["watch_jobs_active"] for name in ids] == [1, 1, 1]
+    assert [bots[name]["traces"]["p95_latency_ms_24h"] for name in ids] == [10, 20, 30]
+    assert bots["onebot"]["traces"]["error_rate_24h"] == 1
+    assert bots["onebot"]["traces"]["tokens_24h"] == 12
+    assert bots["qq"]["sessions"]["group_count"] == bots["onebot"]["sessions"]["private_count"] == 1
+    assert data["summary"]["sessions"] == {
+        "total": 3,
+        "active_24h": 3,
+        "active_7d": 3,
+        "group_count": 1,
+        "private_count": 1,
+    }
+    assert data["summary"]["unattributed_traces_24h"] == 1
+    assert data["summary"]["traces"]["calls_24h"] == 3
+    assert data["summary"]["messages"]["total"] == 12
+    assert data["summary"]["messages"]["last_24h"] == 7  # Inclusive 24h boundary.
+    assert data["summary"]["messages"]["last_7d"] == 9
+    assert data["summary"]["messages"]["reply_ratio"] == pytest.approx(1 / 3)
+    assert len(data["hourly_24h"]) == 24 and len(data["daily_7d"]) == 7
+    assert sum(row["total"] for row in data["hourly_24h"]) == 6
+    assert sum(row["total"] for row in data["daily_7d"]) == 9
+    assert data["daily_7d"][-1] == {
+        "date": "2026-01-17",
+        "feishu": 2,
+        "qq": 2,
+        "onebot": 2,
+        "total": 6,
+    }
+    assert [row["chat_id_masked"] for row in data["recent_sessions"]] == [
+        runtime.mask_chat_id(value) for value in ids.values()
+    ]
+    assert all(
+        row["message_count"] == 4 and row["user_messages"] == 3 and row["assistant_messages"] == 1
+        for row in data["recent_sessions"]
+    )
+    serialized = json.dumps(data)
+    assert body not in serialized and all(chat not in serialized for chat in ids.values())
+
+
+def test_monitoring_queries_on_older_database(db, settings):
+    with db.connect() as conn:
+        for table in (
+            "chat_messages",
+            "watch_jobs",
+            "feedback_events",
+            "qq_group_members",
+            "traces",
+        ):
+            conn.execute(f"DROP TABLE {table}")
+    bots = queries.bot_analytics(db, settings, now=NOW)
+    assert all(
+        bot["messages"]["total"]
+        == bot["traces"]["total_calls"]
+        == bot["watch_jobs_active"]
+        == bot["feedback_count"]
+        == bot["group_members_count"]
+        == 0
+        for bot in bots["bots"]
+    )
+    assert bots["recent_sessions"] == []
+    assert all(entry["total"] == 0 for entry in bots["hourly_24h"] + bots["daily_7d"])
+    llm = queries.llm_analytics(db, now=NOW)
+    assert llm["summary"]["calls_total"] == 0 and llm["by_model"] == llm["recent_errors"] == []
+    assert len(llm["daily_7d"]) == 7
+
+
+def test_llm_analytics_rollups_percentiles_and_redacted_errors(db):
+    credential = uuid4().hex
+    for latency in range(1, 21):
+        trace(
+            db,
+            "chat-feishu-demo",
+            NOW,
+            latency,
+            status="error" if latency == 20 else "ok",
+            error={"message": f"Bearer {credential} at https://example.test/path"},
+        )
+    trace(db, "edit-qq-old", NOW - timedelta(days=2), 100, model="model-b", span="llm.embed")
+    trace(db, "outside-week", NOW - timedelta(days=8), 200)
+    trace(db, "outside-date-bucket", "2026-01-10 24:00:00", 90)
+    data = queries.llm_analytics(db, now=NOW)
+    summary = data["summary"]
+    assert summary["calls_24h"] == 20 and summary["calls_total"] == 23
+    assert summary["errors_24h"] == summary["errors_total"] == 1
+    assert summary["error_rate_24h"] == 0.05
+    assert summary["avg_latency_ms_24h"] == 10.5
+    assert summary["p95_latency_ms_24h"] == 19
+    assert summary["p95_latency_ms_total"] == 100
+    assert (summary["tokens_24h"], summary["tokens_total"]) == (240, 276)
+    assert summary["cost_usd_24h"] == pytest.approx(0.20)
+    assert summary["cost_usd_total"] == pytest.approx(0.23)
+    assert [day["date"] for day in data["daily_7d"]] == [f"2026-01-{day}" for day in range(11, 18)]
+    assert data["daily_7d"][-1]["calls"] == 20 and data["daily_7d"][-1]["errors"] == 1
+    assert data["daily_7d"][-1]["tokens"] == 240
+    assert data["daily_7d"][-3]["calls"] == 1
+    main, embed = data["by_model"]
+    assert (main["model"], main["span_name"], main["calls"], main["calls_24h"]) == (
+        "model-a",
+        "llm.complete",
+        22,
+        20,
+    )
+    assert (
+        main["errors"],
+        main["prompt_tokens"],
+        main["completion_tokens"],
+        main["total_tokens"],
+    ) == (
+        1,
+        220,
+        44,
+        264,
+    )
+    assert (main["p95_latency_ms"], main["max_latency_ms"]) == (90, 200)
+    assert (embed["model"], embed["span_name"], embed["calls_24h"]) == ("model-b", "llm.embed", 0)
+    [error] = data["recent_errors"]
+    assert error["channel"] == "feishu" and error["error_summary"] == (
+        "Bearer [redacted] at [url redacted]"
+    )
+    assert "meta_json" not in error and credential not in json.dumps(data)
+
+
+def test_pipeline_health_with_database_records(db, settings):
+    credential = uuid4().hex
+    db.record_pipeline_run("complete", "digest", "completed")
+    db.record_pipeline_run("old", "heartbeat", "running")
+    db.record_pipeline_run(
+        "new",
+        "heartbeat",
+        "running",
+        {
+            "source_errors": [
+                {
+                    "name": "Fresh feed",
+                    "error": f"token={credential}",
+                    "repo_errors": {"repo": "failure"},
+                }
+            ],
+        },
+    )
+    for source_id, name, enabled in [
+        ("stale", "Stale feed", True),
+        ("fresh", "Fresh feed", True),
+        ("disabled", "Disabled", False),
+    ]:
+        db.upsert_source(SourceConfig(id=source_id, name=name, type="rss", enabled=enabled))
+    db.insert_raw_item(
+        RawItem(
+            source_id="fresh",
+            source_type="rss",
+            external_id="failed-item",
+            url="https://example.test/raw",
+            title="Sample",
+        )
+    )
+    job(db, "chat", NOW - timedelta(minutes=16))
+    job(db, "chat", NOW - timedelta(minutes=15))
+    job(db, "chat", NOW - timedelta(hours=3), enabled=False)
+    document(db, "indexed")
+    document(db, "unindexed")
+    document(db, "inbox", DocumentTier.INBOX)
+    with db.connect() as conn:
+        for run_id, minutes in (("complete", 120), ("old", 31), ("new", 30)):
+            timestamp = (NOW - timedelta(minutes=minutes)).isoformat()
+            conn.execute(
+                "UPDATE pipeline_runs SET started_at=? WHERE run_id=?", (timestamp, run_id)
+            )
+            if run_id == "complete":
+                conn.execute(
+                    "UPDATE pipeline_runs SET finished_at=? WHERE run_id=?",
+                    (
+                        (NOW - timedelta(minutes=115)).isoformat(),
+                        run_id,
+                    ),
+                )
+        conn.execute("UPDATE raw_items SET status='failed' WHERE external_id='failed-item'")
+        conn.execute("UPDATE sources SET last_fetched_at=? WHERE id='fresh'", (NOW.isoformat(),))
+        chunks = dict(conn.execute("SELECT doc_id, id FROM chunks"))
+    db.save_chunk_embeddings(
+        settings.embed_model, {chunks["indexed"]: [1.0, 0], chunks["inbox"]: [1.0, 0]}
+    )
+    db.save_chunk_embeddings("old-model", {chunks["unindexed"]: [1.0, 0]})
+    data = queries.pipeline_health(db, settings, now=NOW)
+    assert data["latest_completed_run"]["run_id"] == "complete"
+    assert data["latest_completed_run"]["age_minutes"] == 115
+    assert [row["run_id"] for row in data["stuck_runs"]] == ["old"]
+    assert {row["id"]: row["stale"] for row in data["enabled_sources"]} == {
+        "fresh": False,
+        "stale": True,
+    }
+    assert data["failed_raw_items"] == data["overdue_watch_jobs"] == 1
+    assert (data["searchable_chunks"], data["embedded_chunks"], data["vector_coverage"]) == (
+        2,
+        1,
+        0.5,
+    )
+    assert data["recent_source_errors"][0]["error"] == "token=[redacted]"
+    assert data["recent_source_errors"][0]["repo_errors_count"] == 1
+    assert credential not in json.dumps(data)
+
+
+MONITORING_SCHEMAS = {
+    "bots": {"bots", "summary", "recent_sessions", "hourly_24h", "daily_7d"},
+    "hardware": {"collected_at", "host", "cpu", "memory", "disk", "storage", "history"},
+    "analytics": {"summary", "by_model", "daily_7d", "recent_errors"},
+    "diagnostics": {
+        "checked_at",
+        "status",
+        "score",
+        "summary",
+        "categories",
+        "issues",
+        "checks",
+        "probes",
+    },
+    "snapshot": {"generated_at", "overview", "bots", "hardware", "analytics", "diagnostics"},
+}
+
+
+@pytest.mark.parametrize("route", MONITORING_SCHEMAS)
+def test_monitoring_endpoints_auth_schema_and_read_only(db, settings, route):
+    settings.dashboard_token = uuid4().hex
+    db.append_chat_turn("sample-chat", "Question", "Answer")
+    contents = db.db_path.read_bytes()
+    url = f"/api/{route}"
+    headers = {"Authorization": f"Bearer {settings.dashboard_token}"}
+    with (
+        closing(sqlite3.connect(db.db_path)) as reader,
+        TestClient(create_dashboard_app(settings, db)) as client,
+    ):
+        before = reader.execute("PRAGMA data_version").fetchone()
+        assert client.get(url).status_code == 401
+        assert client.post(url, headers=headers).status_code == 405
+        response = client.get(url, headers=headers)
+        assert response.status_code == 200
+        assert set(response.json()) == MONITORING_SCHEMAS[route]
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["referrer-policy"] == "no-referrer"
+        assert reader.execute("PRAGMA data_version").fetchone() == before
+    assert db.db_path.read_bytes() == contents
+
+
+@pytest.mark.parametrize("drop_enabled_override", [False, True])
+def test_overview_and_snapshot_without_chunk_embeddings(db, settings, drop_enabled_override):
+    db.upsert_source(SourceConfig(id="feed", name="Feed", type="rss", enabled=True))
+    document(db, "note")
+    document(db, "inbox", DocumentTier.INBOX)
+    with db.connect() as conn:
+        conn.execute("DROP TABLE chunk_embeddings")
+        if drop_enabled_override:
+            conn.execute("ALTER TABLE sources DROP COLUMN enabled_override")
+        else:
+            conn.execute("UPDATE sources SET enabled_override = 0 WHERE id = 'feed'")
+
+    with TestClient(create_dashboard_app(settings, db)) as client:
+        overview = client.get("/api/overview")
+        snapshot = client.get("/api/snapshot")
+
+    assert overview.status_code == snapshot.status_code == 200
+    data = overview.json()
+    assert snapshot.json()["overview"] == data
+    assert data["chunks_count"] == 2
+    assert data["searchable_chunks"] == 1
+    assert data["embedded_chunks"] == 0
+    assert data["vector_coverage"] == 0.0
+    assert data["by_source"][0]["enabled"] == int(drop_enabled_override)
+
+
+@pytest.mark.parametrize("route", ["diagnostics", "snapshot"])
+async def test_endpoint_probe_flag(db, settings, route):
+    from httpx import ASGITransport, AsyncClient
+
+    stats = []
+    server = await asyncio.start_server(
+        lambda reader, writer: (stats.append(True), writer.close()),
+        "localhost",
+        0,
+        family=socket.AF_INET,
+    )
+    async with (
+        server,
+        AsyncClient(
+            transport=ASGITransport(app=create_dashboard_app(settings, db)),
+            base_url="http://localhost",
+        ) as client,
+    ):
+        port = server.sockets[0].getsockname()[1]
+        settings.onebot_ws_url = f"ws://localhost:{port}/callback"
+
+        def diagnostics(response):
+            assert response.status_code == 200
+            payload = response.json()
+            return payload["diagnostics"] if route == "snapshot" else payload
+
+        assert diagnostics(await client.get(f"/api/{route}"))["probes"] == []
+        assert not stats
+        result = diagnostics(await client.get(f"/api/{route}", params={"probe": "true"}))
+        assert stats == [True]
+        [probe] = result["probes"]
+        assert probe["ok"] and probe["target_masked"] == f"ws://localhost:{port}"
+        assert (
+            next(check for check in result["checks"] if check["id"] == "endpoint_onebot_ws")[
+                "severity"
+            ]
+            == "passed"
+        )
+
+
+class DashboardMarkup(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.views = []
+        self.ids = set()
+        self.refresh_intervals = []
+        self.external = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if "id" in attributes:
+            self.ids.add(attributes["id"])
+        if tag == "button" and "data-view" in attributes:
+            self.views.append(attributes["data-view"])
+        if tag == "option":
+            self.refresh_intervals.append(attributes.get("value"))
+        if tag in {"link", "iframe"} or "src" in attributes:
+            self.external.append((tag, attrs))
+
+
+def test_offline_dashboard_markup(db, settings):
+    page = TestClient(create_dashboard_app(settings, db)).get("/")
+    assert page.status_code == 200
+    shell = DashboardMarkup()
+    shell.feed(page.text)
+    assert shell.views == [
+        "monitor",
+        "bots",
+        "diagnostics",
+        "hardware",
+        "analytics",
+        "overview",
+        "runs",
+        "traces",
+        "documents",
+        "jobs",
+    ]
+    assert {"health-pill", "interval", "refresh", "updated", "export", "auth", "token"} <= shell.ids
+    assert "sidebar-collapse" in shell.ids
+    assert "xclaw-sidebar-collapsed" in page.text
+    assert "container-type: inline-size" in page.text
+    assert "sidebar-collapsed" in page.text
+    assert "max-width: 640px" in page.text
+    assert shell.refresh_intervals == ["0", "10", "30", "60"]
+    assert not shell.external
+    for label in (
+        "Xclaw Dashboard",
+        "Scheduled Jobs",
+        "Manual Ingests",
+        "探测外部连通性",
+        "导出诊断 JSON",
+        "Dashboard token",
+    ):
+        assert label in page.text
+    assert "<script src=" not in page.text and "<link rel=" not in page.text
+    assert "innerHTML" not in page.text
+    assert "document.createElementNS" in page.text and "history.replaceState" in page.text
+
+
+@pytest.mark.parametrize(
+    ("channel", "chat_id"),
+    [("feishu", "oc_example"), ("qq", "qq:c2c:example"), ("onebot", "onebot:private:example")],
+)
+async def test_service_reports_activity_errors_and_trace_channel(
+    settings,
+    db,
+    monkeypatch,
+    channel,
+    chat_id,
+):
+    from xclaw.channels import feishu
+
+    messenger = SimpleNamespace(reply_text=Mock(), reply_card=Mock())
+    service = FeishuBotService(
+        db,
+        settings,
+        messenger,
+        router=object(),
+        enable_knowledge_tools=False,
+        enable_web_tools=False,
+        enable_memory=False,
+    )
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, channel)
+    service.attach_reporter(reporter)
+    credential = uuid4().hex
+    run_ids = []
+
+    async def run(self, question, registry, *, on_tool, run_id):
+        run_ids.append(run_id)
+        if len(run_ids) == 2:
+            raise RuntimeError(f"api_key={credential}")
+        db.record_trace(
+            run_id=run_id,
+            span_name="llm.complete",
+            model="test",
+            latency_ms=1,
+            metadata={},
+        )
+        return SimpleNamespace(text="Answer")
+
+    monkeypatch.setattr(feishu.AgentLoop, "run", run)
+    for message_id in ("first", "second"):
+        assert await service.handle_text_message(
+            chat_id=chat_id, message_id=message_id, text="Question"
+        )
+    assert not await service.handle_text_message(chat_id=chat_id, message_id="first", text="Again")
+    reporter.flush()
+    report = runtime_file(reporter)
+    assert report["messages_received"] == report["messages_replied"] == 2
+    assert report["errors_count"] == 1 and report["last_error"] == "api_key=[redacted]"
+    assert (messenger.reply_card.call_count, messenger.reply_text.call_count) == (1, 1)
+    assert len(set(run_ids)) == 2 and all(
+        run_id.startswith(f"chat-{channel}-") and chat_id not in run_id for run_id in run_ids
+    )
+    rows = queries.bot_analytics(db, settings)["bots"]
+    assert {row["channel"]: row["traces"]["calls_24h"] for row in rows} == {
+        name: int(name == channel) for name in runtime.CHANNELS
+    }
+
+
+@pytest.mark.parametrize("channel", ["qq", "onebot"])
+async def test_websocket_clients_report_connect_disconnect_and_reconnect(
+    settings,
+    monkeypatch,
+    channel,
+):
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, channel)
+    states = []
+    reconnected = asyncio.Event()
+    for event in ("mark_connecting", "mark_connected", "mark_disconnected"):
+        action = getattr(reporter, event)
+
+        def capture(*args, action=action):
+            action(*args)
+            reporter.flush()
+            state = runtime_file(reporter)
+            states.append(state)
+            if state["connected"] and state["reconnect_count"] == 1:
+                reconnected.set()
+
+        monkeypatch.setattr(reporter, event, capture)
+
+    drained = AsyncMock()
+    service = SimpleNamespace(drain=drained)
+    hold = asyncio.Event()
+    attempts = 0
+
+    class GatewaySocket:
+        def __init__(self, attempt):
+            self.attempt = attempt
+            self.frames = iter(
+                [
+                    {"op": 10, "d": {"heartbeat_interval": 60000}},
+                    {"op": 0, "t": "READY", "d": {"session_id": "session"}, "s": 1},
+                ]
+            )
+            self.send = AsyncMock()
+
+        async def recv(self):
+            frame = next(self.frames, None)
+            if frame is not None:
+                return json.dumps(frame)
+            await self.__anext__()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.attempt == 1:
+                raise OSError("disconnected")
+            await hold.wait()
+            raise StopAsyncIteration
+
+    @asynccontextmanager
+    async def connect(url, **options):
+        nonlocal attempts
+        attempts += 1
+        yield GatewaySocket(attempts)
+
+    if channel == "qq":
+        client = QQWebSocketClient(
+            SimpleNamespace(get_token=lambda: uuid4().hex),
+            Mock(),
+            service,
+            api_base="https://example.test",
+            reporter=reporter,
+        )
+        monkeypatch.setattr(client, "_get_gateway", lambda token: "wss://example.test/gateway")
+    else:
+        settings.onebot_ws_url = "ws://example.test/gateway"
+        actions = OneBotActionClient(asyncio.get_running_loop())
+        client = OneBotWebSocketClient(settings, actions, service, reporter=reporter)
+    task = asyncio.create_task(client.run_forever(connect=connect))
+    try:
+        await asyncio.wait_for(reconnected.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert attempts == 2
+    assert [(state["status"], state["reconnect_count"]) for state in states] == [
+        ("connecting", 0),
+        ("online", 0),
+        ("degraded", 0),
+        ("connecting", 1),
+        ("online", 1),
+    ]
+    assert states[2]["last_error"] == "OSError"
+    assert states[2]["last_disconnected_at"] and states[-1]["last_connected_at"]
+    assert states[-1]["errors_count"] == 1
+    drained.assert_awaited_once()

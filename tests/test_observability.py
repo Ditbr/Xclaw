@@ -11,6 +11,7 @@ from xclaw.cli import app
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
 from xclaw.observability.app import create_dashboard_app
+from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.storage.db import Database
 
 
@@ -292,6 +293,11 @@ def test_documents_and_search(workspace, monkeypatch):
         "/api/documents",
         "/api/documents/doc-note",
         "/api/search?q=durable",
+        "/api/bots",
+        "/api/hardware",
+        "/api/analytics",
+        "/api/diagnostics",
+        "/api/snapshot",
     ],
 )
 def test_auth_guard(workspace, path):
@@ -314,6 +320,43 @@ def test_auth_guard(workspace, path):
     assert client.get(path, headers={"Authorization": "Basic " + secret}).status_code == 401
     assert client.get(path, headers={"Authorization": "Bearer " + secret}).status_code == 200
     assert client.get(path, params={"token": secret, "q": "durable"}).status_code == 200
+
+
+def test_snapshot_masks_activity_and_preserves_database(workspace):
+    settings, db = workspace
+    chat_id = f"onebot:group:{uuid4().hex}"
+    private_message, credential = uuid4().hex, uuid4().hex
+    db.append_chat_turn(chat_id, private_message, "Answer")
+    db.record_trace(
+        run_id="chat-onebot-example", span_name="llm.complete", model="test",
+        latency_ms=123, status="error", metadata={"error": f"token={credential}"},
+    )
+    reporter = BotRuntimeReporter(settings.data_dir, "onebot")
+    reporter.mark_connected()
+    reporter.record_error(f"Bearer {credential}")
+    reporter.flush()
+    db_contents = db.db_path.read_bytes()
+
+    client = TestClient(create_dashboard_app(settings, db))
+    response = client.get("/api/snapshot")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["overview"] == client.get("/api/overview").json()
+    assert payload["generated_at"] == payload["diagnostics"]["checked_at"]
+    assert not payload["diagnostics"]["probes"]
+    assert chat_id not in response.text
+    assert private_message not in response.text
+    assert credential not in response.text
+    assert payload["bots"]["recent_sessions"][0]["chat_id_masked"] == (
+        f"onebot:group:...{chat_id[-6:]}"
+    )
+    onebot = next(bot for bot in payload["bots"]["bots"] if bot["channel"] == "onebot")
+    assert onebot["runtime"]["effective_status"] == "online"
+    assert onebot["traces"]["errors_24h"] == 1
+    assert onebot["traces"]["p95_latency_ms_24h"] == 123
+    assert payload["bots"]["summary"]["unattributed_traces_24h"] == 3
+    assert payload["analytics"]["recent_errors"][0]["error_summary"] == "token=[redacted]"
+    assert db.db_path.read_bytes() == db_contents
 
 
 def test_dashboard_cli(monkeypatch, tmp_path):

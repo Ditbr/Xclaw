@@ -5,12 +5,16 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 
 from xclaw.config import Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
+from xclaw.observability.diagnostics import evaluate_diagnostics, probe_configured_endpoints
+from xclaw.observability.hardware import HardwareMonitor
+from xclaw.observability.runtime import utc_now
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 
@@ -20,6 +24,7 @@ Limit = Annotated[int, Query(ge=1, le=500)]
 def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
     db = Database(db.db_path, read_only=True)
     retriever = HybridRetriever(db, settings)
+    hardware_monitor = HardwareMonitor()
     app = FastAPI(title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     page = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
 
@@ -120,6 +125,49 @@ def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
         async with configured_embeddings(settings, None) as provider:
             hits = await retriever.search(q, mode=mode, limit=limit, provider=provider)
         return [hit.as_dict() for hit in hits]
+
+    @api.get("/bots")
+    def bots():
+        return queries.bot_analytics(db, settings)
+
+    @api.get("/hardware")
+    def hardware():
+        return hardware_monitor.sample(settings)
+
+    @api.get("/analytics")
+    def analytics():
+        return queries.llm_analytics(db)
+
+    def collect_snapshot(include_overview, probes):
+        now = utc_now()
+        hardware_data = hardware_monitor.sample(settings, now=now)
+        bot_data = queries.bot_analytics(db, settings, now=now)
+        llm_data = queries.llm_analytics(db, now=now)
+        pipeline = queries.pipeline_health(db, settings, now=now)
+        diagnostics_data = evaluate_diagnostics(
+            db, settings, hardware=hardware_data, bots=bot_data, llm=llm_data,
+            pipeline=pipeline, probes=probes, now=now,
+        )
+        if not include_overview:
+            return diagnostics_data
+        return {
+            "generated_at": now.isoformat(),
+            "overview": queries.overview(db, settings.embed_model),
+            "bots": bot_data,
+            "hardware": hardware_data,
+            "analytics": llm_data,
+            "diagnostics": diagnostics_data,
+        }
+
+    @api.get("/diagnostics")
+    async def diagnostics(probe: bool = False):
+        probes = await probe_configured_endpoints(settings) if probe else None
+        return await run_in_threadpool(collect_snapshot, False, probes)
+
+    @api.get("/snapshot")
+    async def snapshot(probe: bool = False):
+        probes = await probe_configured_endpoints(settings) if probe else None
+        return await run_in_threadpool(collect_snapshot, True, probes)
 
     app.include_router(api)
     return app

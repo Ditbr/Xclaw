@@ -38,6 +38,7 @@ from xclaw.llm.embeddings import configured_embeddings
 from xclaw.llm.image_gen import MAX_IMAGE_EDIT_BYTES, ImageTimeoutError, edit_image_bytes
 from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image
 from xclaw.models import DocumentRecord
+from xclaw.observability.runtime import BotRuntimeReporter, classify_channel
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_chat_artifact
 from xclaw.pipeline.ingest import (
     _MAX_PDF_BYTES,
@@ -938,6 +939,18 @@ class FeishuBotService:
         self._chat_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._seen_messages: OrderedDict[str, None] = OrderedDict()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._reporter: BotRuntimeReporter | None = None
+
+    def attach_reporter(self, reporter: BotRuntimeReporter | None) -> None:
+        self._reporter = reporter
+
+    def _record_error(self, error: str | Exception) -> None:
+        if self._reporter is not None:
+            self._reporter.record_error(error)
+
+    def _record_reply(self) -> None:
+        if self._reporter is not None:
+            self._reporter.record_message_replied()
 
     def _mark_seen(self, message_id: str) -> bool:
         """Return True if this message_id was already processed."""
@@ -1021,6 +1034,7 @@ class FeishuBotService:
     async def _send_text(self, message_id: str, text: str) -> None:
         text = self._apply_reply_prefix(text, self._effective_reply_prefix())
         await asyncio.to_thread(self._messenger.reply_text, message_id, format_math_for_chat(text))
+        self._record_reply()
 
     @asynccontextmanager
     async def _delayed_progress(
@@ -1039,7 +1053,8 @@ class FeishuBotService:
             sending = True
             try:
                 await self._send_text(message_id, notice())
-            except Exception:
+            except Exception as error:
+                self._record_error(error)
                 logger.debug("Could not send delayed progress notice", exc_info=True)
 
         task = asyncio.create_task(send_later())
@@ -1063,6 +1078,7 @@ class FeishuBotService:
 
     async def _send_reply_card(self, message_id: str, card: dict[str, Any]) -> None:
         await asyncio.to_thread(self._messenger.reply_card, message_id, self._prepare_card(card))
+        self._record_reply()
 
     def _is_admin(self, open_id: str) -> bool:
         allowed = self._admin_open_ids
@@ -1076,6 +1092,8 @@ class FeishuBotService:
     ) -> bool:
         if not message_id or self._mark_seen(message_id):
             return False
+        if self._reporter is not None:
+            self._reporter.record_message_received()
         name = file_name.strip().lower()
         if name.endswith(".pdf"):
             await self._send_text(
@@ -1126,6 +1144,7 @@ class FeishuBotService:
                 latest_image_chat_id=chat_id,
             )
         except (OSError, ValueError, SQLiteError) as error:
+            self._record_error(error)
             logger.warning("Could not save latest chat image (%s)", type(error).__name__)
             return None
 
@@ -1168,6 +1187,7 @@ class FeishuBotService:
 
         async def send(data: bytes, filename: str) -> None:
             await asyncio.to_thread(reply, message_id, data, filename=filename)
+            self._record_reply()
 
         return send
 
@@ -1189,12 +1209,14 @@ class FeishuBotService:
             async with self._delayed_progress(message_id, lambda: "正在修改图片中，稍微等我一下…"):
                 result = await edit_image_bytes(
                     data, prompt, settings=self._settings, db=self._db,
-                    run_id=f"edit-{uuid4().hex[:12]}",
+                    run_id=f"edit-{classify_channel(chat_id)}-{uuid4().hex[:10]}",
                 )
-        except (ImageTimeoutError, TimeoutError):
+        except (ImageTimeoutError, TimeoutError) as error:
+            self._record_error(error)
             await self._send_text(message_id, "图片修改超时，请稍后重试。")
             return
-        except ValueError:
+        except ValueError as error:
+            self._record_error(error)
             logger.warning("Image edit request failed")
             await self._send_text(
                 message_id, "图片修改失败，请检查图片格式、大小和修改要求后重试。",
@@ -1203,6 +1225,7 @@ class FeishuBotService:
         try:
             await send_image(result.data, result.filename)
         except Exception as error:
+            self._record_error(error)
             logger.warning("Could not deliver edited image (%s)", type(error).__name__)
             await self._send_text(message_id, "图片已修改，但发送失败，请稍后重试。")
             return
@@ -1223,6 +1246,8 @@ class FeishuBotService:
     ) -> bool:
         if not message_id or not image_key or self._mark_seen(message_id):
             return False
+        if self._reporter is not None:
+            self._reporter.record_message_received()
         chat_id = chat_id.strip()
         prompt = _MENTION_RE.sub(" ", prompt).strip()
         edit_prompt = _extract_image_edit_prompt(prompt)
@@ -1240,14 +1265,17 @@ class FeishuBotService:
                         self._messenger.reply_card, message_id,
                         build_thinking_card("正在下载并解析图片..."),
                     )
-                except Exception:
+                except Exception as error:
+                    self._record_error(error)
                     logger.warning("Could not send image thinking card", exc_info=True)
 
             try:
                 data = await self._download_chat_image(chat_id, message_id, image_key)
             except IngestError as error:
+                self._record_error(error)
                 download_error = f"图片下载失败：{error}"
             except Exception as error:
+                self._record_error(error)
                 logger.warning("Could not download chat image (%s)", type(error).__name__)
                 download_error = "图片下载失败，请重新发送图片。"
             else:
@@ -1292,7 +1320,8 @@ class FeishuBotService:
                 await asyncio.to_thread(
                     patch_card, placeholder, build_thinking_card(partial + " ▌")
                 )
-            except Exception:
+            except Exception as error:
+                self._record_error(error)
                 logger.debug("Could not update Feishu image preview", exc_info=True)
 
         def on_partial(partial: str) -> None:
@@ -1321,14 +1350,18 @@ class FeishuBotService:
                 data, prompt=self._speaker_question(
                     chat_id, sender_open_id, vision_prompt,
                 ), settings=self._settings, db=self._db,
-                run_id=f"vision-{uuid4().hex[:12]}", on_partial=on_partial,
+                run_id=f"vision-{classify_channel(chat_id)}-{uuid4().hex[:10]}",
+                on_partial=on_partial,
             )
         except IngestError as error:
+            self._record_error(error)
             text = f"图片下载失败：{error}"
-        except (TimeoutError, APITimeoutError):
+        except (TimeoutError, APITimeoutError) as error:
+            self._record_error(error)
             logger.warning("Feishu image analysis timed out")
             text = "图片解析超时，视觉模型服务当前响应较慢，请稍后重试或发送更小的截图。"
         except Exception as error:
+            self._record_error(error)
             logger.warning("Feishu image analysis failed (%s)", type(error).__name__)
             text = "暂时无法分析这张图片，请确认格式和大小后重试。"
         else:
@@ -1354,6 +1387,8 @@ class FeishuBotService:
         if not message_id or not cleaned or self._mark_seen(message_id):
             return False
 
+        if self._reporter is not None:
+            self._reporter.record_message_received()
         chat_id = chat_id.strip()
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
@@ -1609,7 +1644,9 @@ class FeishuBotService:
             if self._db.get_document(doc_id, include_inbox=True) is None:
                 await self._send_text(message_id, f"未找到文档 ID：{doc_id}")
                 return
-            self._db.record_feedback(doc_id=doc_id, action=action, channel="feishu")
+            self._db.record_feedback(
+                doc_id=doc_id, action=action, channel=classify_channel(chat_id),
+            )
             label = "👍 很赞" if action == "like" else "👎 降权"
             await self._send_text(message_id, f"已记录对 {doc_id} 的 {label} 反馈。")
             return
@@ -1698,6 +1735,7 @@ class FeishuBotService:
             if custom_action and isinstance(error, ToolError):
                 reply = str(error)
             else:
+                self._record_error(error)
                 logger.warning("Could not manage Feishu sources: %s", error)
                 reply = "无法管理信源，请检查信源 ID 和配置。"
         await self._send_text(message_id, reply)
@@ -1710,9 +1748,11 @@ class FeishuBotService:
                     vault=self._vault, embed_provider=self._embed_provider,
                 )
         except IngestError as error:
+            self._record_error(error)
             await self._send_text(message_id, f"链接归档失败：{error}")
             return
-        except Exception:
+        except Exception as error:
+            self._record_error(error)
             logger.exception("Feishu URL ingest failed")
             await self._send_text(message_id, "链接归档暂未完成，请稍后重试。")
             return
@@ -1758,10 +1798,12 @@ class FeishuBotService:
                     vault=self._vault, embed_provider=self._embed_provider,
                 )
         except IngestError as error:
+            self._record_error(error)
             logger.warning("Feishu %s ingest failed: %s", label, error)
             await self._send_text(message_id, f"{label} 归档失败：{error}")
             return
-        except Exception:
+        except Exception as error:
+            self._record_error(error)
             logger.exception("Feishu %s ingest failed", label)
             await self._send_text(message_id, f"{label} 归档暂未完成，请稍后重试。")
             return
@@ -1788,13 +1830,15 @@ class FeishuBotService:
     ) -> None:
         if chat_id and not self._prefer_passive_replies:
             await asyncio.to_thread(self._send_card, chat_id, card)
+            self._record_reply()
         else:
             await self._send_reply_card(message_id, card)
 
     async def _collect(self, chat_id: str, message_id: str) -> None:
         try:
             from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
-        except ImportError:
+        except ImportError as error:
+            self._record_error(error)
             logger.exception("Feishu collection dependencies unavailable")
             await self._send_text(message_id, "采集服务暂不可用。")
             return
@@ -1803,7 +1847,8 @@ class FeishuBotService:
             result = await heartbeat.run_once(limit=10, handle_signals=False)
         except HeartbeatBusy:
             await self._send_text(message_id, "已有采集或情报流程正在运行，请稍后再试。")
-        except Exception:
+        except Exception as error:
+            self._record_error(error)
             logger.exception("Feishu collection failed")
             await self._send_text(message_id, "采集失败，请查看服务日志后重试。")
         else:
@@ -1848,6 +1893,7 @@ class FeishuBotService:
                     ),
                 )
         except Exception as error:
+            self._record_error(error)
             logger.warning("Feishu weekly synthesis or delivery failed (%s)", type(error).__name__)
             await self._send_text(message_id, "趋势周报暂未送达，请查看服务日志后重试。")
 
@@ -1855,6 +1901,7 @@ class FeishuBotService:
         try:
             grounded = await self._run_rag_answer(question)
         except Exception as error:
+            self._record_error(error)
             logger.exception("Feishu RAG answer failed")
             detail = str(error) if isinstance(error, ValueError) else type(error).__name__
             await self._send_text(message_id, f"检索问答失败：{detail}")
@@ -1872,7 +1919,8 @@ class FeishuBotService:
                 placeholder_id = await asyncio.to_thread(
                     self._messenger.reply_card, message_id, build_thinking_card()
                 )
-            except Exception:
+            except Exception as error:
+                self._record_error(error)
                 logger.warning("Could not send Feishu thinking card", exc_info=True)
 
         progress_task: asyncio.Task[None] | None = None
@@ -1886,7 +1934,8 @@ class FeishuBotService:
                 await asyncio.to_thread(
                     patch_card, placeholder_id, build_thinking_card(f"正在调用 {tool_name}...")
                 )
-            except Exception:
+            except Exception as error:
+                self._record_error(error)
                 logger.debug("Could not update Feishu thinking card", exc_info=True)
 
         def on_tool(tool_name: str, status: str) -> None:
@@ -1920,6 +1969,7 @@ class FeishuBotService:
                 )
             answered = True
         except Exception as error:
+            self._record_error(error)
             logger.exception("%s assistant turn failed", self._channel_name)
             text = "暂时无法完成回答，请稍后重试。"
             if isinstance(error, AgentStop):
@@ -1964,15 +2014,19 @@ class FeishuBotService:
             card["config"]["update_multi"] = True
             try:
                 await asyncio.to_thread(patch_card, placeholder_id, card)
-            except Exception:
+            except Exception as error:
+                self._record_error(error)
                 logger.warning("Could not replace Feishu thinking card", exc_info=True)
                 try:
                     await asyncio.to_thread(self._messenger.reply_card, message_id, card)
-                except Exception:
+                except Exception as error:
+                    self._record_error(error)
                     logger.warning("Could not send Feishu answer card", exc_info=True)
                     await self._send_text(message_id, text)
+                    return
         else:
             await asyncio.to_thread(self._messenger.reply_card, message_id, card)
+        self._record_reply()
 
     async def _run_agent(
         self,
@@ -1999,7 +2053,8 @@ class FeishuBotService:
 
         is_admin = self._enable_knowledge_tools and self._is_admin(sender_open_id)
         memory_scope = (sender_open_id.strip() or chat_id.strip()) if self._enable_memory else ""
-        run_id = f"chat-{uuid4().hex[:12]}"
+        channel = classify_channel(chat_id)
+        run_id = f"chat-{channel}-{uuid4().hex[:10]}"
 
         async def get_latest_image() -> bytes | None:
             return await asyncio.to_thread(self._load_chat_latest_image, chat_id)
@@ -2016,7 +2071,7 @@ class FeishuBotService:
                         self._settings.sources_config,
                         settings=self._settings,
                         provider=self._embed_provider,
-                        channel="feishu",
+                        channel=channel,
                         retriever=self._retriever,
                         allow_source_writes=is_admin,
                     )
@@ -2131,7 +2186,8 @@ class FeishuBotService:
                 )
             except IntegrityError:
                 return CardToast("warning", f"未找到对应知识文档：{doc_id}")
-            except SQLiteError:
+            except SQLiteError as error:
+                self._record_error(error)
                 logger.warning("Could not record Feishu feedback for %s", doc_id, exc_info=True)
                 return CardToast("warning", "暂时无法保存反馈，请稍后重试。")
             label = "👍 很赞" if action == "like" else "👎 降权"
@@ -2167,7 +2223,8 @@ class FeishuBotService:
             )
         except ToolError as error:
             return CardToast("warning", str(error))
-        except SQLiteError:
+        except SQLiteError as error:
+            self._record_error(error)
             logger.warning("Feishu watch action could not access SQLite", exc_info=True)
             return CardToast("warning", "暂时无法更新任务，请稍后重试。")
         except RuntimeError:
@@ -2183,6 +2240,7 @@ class FeishuBotService:
     def _task_finished(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.discard(task)
         if not task.cancelled() and (error := task.exception()) is not None:
+            self._record_error(error)
             logger.error("Feishu background task failed", exc_info=error)
 
     async def drain(self) -> None:
@@ -2213,6 +2271,7 @@ class FeishuBotService:
         try:
             grounded = await self._run_deep_dive(doc_id)
         except Exception as error:
+            self._record_error(error)
             logger.exception("Feishu deep dive failed for %s", doc_id)
             detail = str(error) if isinstance(error, ValueError) else type(error).__name__
             await self._send_text(message_id, f"深挖 {doc_id} 失败：{detail}")
@@ -2222,7 +2281,8 @@ class FeishuBotService:
     async def _push_deep_dive(self, chat_id: str, doc_id: str) -> None:
         try:
             grounded = await self._run_deep_dive(doc_id)
-        except Exception:
+        except Exception as error:
+            self._record_error(error)
             logger.exception("Feishu background deep dive failed for %s", doc_id)
             card = {
                 "header": {
@@ -2318,13 +2378,18 @@ def _serve_on_loop(
     heartbeat: Heartbeat | None,
     interval_minutes: int | None,
 ) -> None:
+    reporter = BotRuntimeReporter(
+        settings.data_dir, "feishu", mode="full", with_heartbeat=heartbeat is not None,
+    )
+
     async def deliver_digest(result: DigestResult) -> None:
         try:
             if result.notes:
                 await asyncio.to_thread(service.push_digest, result)
             elif result.source_errors:
                 await asyncio.to_thread(service.push_source_alerts, result)
-        except Exception:
+        except Exception as error:
+            reporter.record_error(error)
             logger.exception("Feishu digest delivery failed for run %s", result.run_id)
 
     async def schedule_heartbeat() -> None:
@@ -2390,7 +2455,8 @@ def _serve_on_loop(
                 open_id=getattr(getattr(event, "operator", None), "open_id", None) or "",
                 event_id=getattr(getattr(data, "header", None), "event_id", None) or "",
             )
-        except SQLiteError:
+        except SQLiteError as error:
+            reporter.record_error(error)
             logger.warning("Feishu card callback could not access SQLite", exc_info=True)
             toast = CardToast("warning", "知识库暂不可用，请稍后重试。")
         return toast_response({"toast": {"type": toast.toast_type, "content": toast.content}})
@@ -2441,16 +2507,20 @@ def _serve_on_loop(
             db, settings, messenger, embed_provider=provider, vault=vault,
             chat_filter=lambda cid: not cid.startswith("qq:"),
         )
+        service.attach_reporter(reporter)
         for sig in (signal.SIGINT, signal.SIGTERM):
             signals[sig] = signal.getsignal(sig)
             loop.add_signal_handler(sig, stop, sig)
         loop.call_soon(lambda: service._schedule(service._watch_scheduler.run_forever()))
         if heartbeat is not None:
             loop.call_soon(lambda: service._schedule(schedule_heartbeat()))
+        reporter.mark_connected()
+        loop.create_task(reporter.run_forever(lambda: len(service._background_tasks)))
         try:
             ws_client.start()
         except Exception as error:
             if signum is None:
+                reporter.record_error(error)
                 raise RuntimeError(
                     f"Feishu WebSocket failed: {type(error).__name__}: {error}"
                 ) from error
@@ -2461,4 +2531,7 @@ def _serve_on_loop(
         try:
             loop.run_until_complete(shutdown())
         finally:
+            reporter.mark_offline()
+            reporter.set_active_tasks(0)
+            reporter.flush()
             loop.run_until_complete(stack.aclose())

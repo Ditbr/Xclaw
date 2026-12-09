@@ -1,214 +1,1660 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Xclaw Dashboard</title>
 <style>
-:root{color-scheme:light dark;font:16px system-ui;background:#10181c;color:#e4eef0}
-*{box-sizing:border-box}body{margin:0}header,main{max-width:76rem;margin:auto;padding:1.5rem}
-header{border-bottom:1px solid #39535b;display:flex;align-items:center;flex-wrap:wrap;gap:1rem}
-h1{font-size:1.45rem;margin:0 auto 0 0}h2{margin-top:0}h3{margin-bottom:.5rem}
-form,nav{display:flex;align-items:end;flex-wrap:wrap;gap:.65rem}
-label{display:grid;gap:.25rem;color:#b9cbd0;font-size:.85rem}
-input,select,button{font:inherit;padding:.45rem .7rem;border-radius:.35rem;border:1px solid #557078;
-background:#18272c;color:#e4eef0}button{cursor:pointer}button:hover,button[aria-current=true]{
-border-color:#85dec6;color:#85dec6}button:disabled{opacity:.5;cursor:default}
-nav{margin-bottom:1.4rem}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));
-gap:.65rem}.card,pre,.table{background:#18272c;border:1px solid #39535b;border-radius:.45rem}
-.card{padding:.75rem}.card strong{display:block;color:#85dec6;font-size:1.3rem}
-.table{overflow:auto;margin-top:.8rem}table{width:100%;border-collapse:collapse;text-align:left}
-th,td{padding:.55rem .75rem;border-bottom:1px solid #39535b;vertical-align:top}
-th{color:#b9cbd0}pre{padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere}
-#status{color:#ffd296}form{margin-bottom:.7rem}header form{margin:0}
+:root {
+  color-scheme: light;
+  --canvas: #F5F7FA;
+  --surface: #FFFFFF;
+  --surface-2: #F8FAFC;
+  --surface-3: #F1F5F9;
+  --border: #E5E7EB;
+  --border-strong: #D8DEE8;
+  --text: #0F172A;
+  --text-2: #334155;
+  --muted: #64748B;
+  --faint: #94A3B8;
+  --brand: #165DFF;
+  --brand-soft: #EFF6FF;
+  --good: #00B42A;
+  --good-soft: #ECFDF5;
+  --warn: #D97706;
+  --warn-soft: #FFFBEB;
+  --bad: #EF4444;
+  --bad-soft: #FEF2F2;
+  --info: #165DFF;
+  --info-soft: #EFF6FF;
+  --neutral: #64748B;
+  --neutral-soft: #F1F5F9;
+  --track: #EEF1F6;
+  --feishu: #165DFF;
+  --qq: #0EA5E9;
+  --onebot: #7C3AED;
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 6px 16px rgba(15, 23, 42, 0.06);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --sidebar: 236px;
+  --topbar: 60px;
+}
+* , *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--text-2);
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, h4, p, dl, dd, figure { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 6px; }
+.icon {
+  width: 18px; height: 18px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.good { --tone: var(--good); --tone-soft: var(--good-soft); }
+.warn { --tone: var(--warn); --tone-soft: var(--warn-soft); }
+.bad { --tone: var(--bad); --tone-soft: var(--bad-soft); }
+.info { --tone: var(--info); --tone-soft: var(--info-soft); }
+.neutral { --tone: var(--neutral); --tone-soft: var(--neutral-soft); }
+
+/* ---------- layout ---------- */
+.app {
+  display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); min-height: 100%;
+  transition: grid-template-columns .22s cubic-bezier(.2, 0, 0, 1);
+}
+.sidebar {
+  position: sticky; top: 0; height: 100vh; min-width: 0;
+  display: flex; flex-direction: column; gap: 18px;
+  padding: 18px 14px 16px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-x: hidden; overflow-y: auto;
+  z-index: 40;
+  transition: padding .22s cubic-bezier(.2, 0, 0, 1),
+    border-right-width .22s cubic-bezier(.2, 0, 0, 1);
+}
+.sidebar > * { transition: opacity .22s cubic-bezier(.2, 0, 0, 1); }
+.main-col {
+  display: flex; flex-direction: column; min-width: 0;
+  container-type: inline-size; container-name: main;
+}
+.content {
+  width: 100%; max-width: 1380px; margin: 0 auto; padding: 24px;
+  container-type: inline-size; container-name: content;
+}
+#view { display: grid; gap: 16px; min-width: 0; }
+
+/* push layout: the sidebar column animates to 0 and the main column takes over */
+@media (width > 640px) {
+  .app.sidebar-collapsed { --sidebar: 0px; }
+  .sidebar-collapsed .sidebar {
+    padding-inline: 0; gap: 0; border-right-width: 0; overflow: hidden;
+  }
+  .sidebar-collapsed .sidebar > * {
+    opacity: 0; visibility: hidden;
+    transition: opacity .16s cubic-bezier(.2, 0, 0, 1), visibility 0s linear .16s;
+  }
+}
+
+/* ---------- brand ---------- */
+.brand { display: flex; align-items: center; gap: 11px; padding: 2px 6px 0; }
+.brand-mark {
+  width: 36px; height: 36px; flex: none; border-radius: 10px;
+  display: grid; place-items: center;
+  background: linear-gradient(135deg, #165DFF 0%, #4C8DFF 100%);
+  box-shadow: 0 4px 10px rgba(22, 93, 255, 0.22);
+}
+.brand-mark svg { width: 20px; height: 20px; fill: none; stroke: #FFFFFF; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.brand-text { display: grid; gap: 1px; min-width: 0; }
+.brand-text strong { font-size: 15px; font-weight: 650; color: var(--text); letter-spacing: -.01em; }
+.brand-text span { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+
+/* ---------- menu ---------- */
+.menu { display: grid; gap: 14px; }
+.menu-label {
+  padding: 0 10px; font-size: 11px; font-weight: 600; letter-spacing: .04em;
+  color: var(--faint); margin-bottom: 4px;
+}
+.menu-group { display: grid; gap: 2px; }
+.menu-item {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; padding: 9px 10px; border: 0; border-radius: 9px;
+  background: transparent; color: var(--text-2); font-size: 13.5px; text-align: left;
+}
+.menu-item:hover { background: var(--surface-3); color: var(--text); }
+.menu-item[aria-current=true] {
+  background: var(--brand-soft); color: var(--brand); font-weight: 600;
+}
+.menu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-badge {
+  min-width: 20px; padding: 1px 6px; border-radius: 999px;
+  background: var(--bad); color: #FFFFFF; font-size: 11px; font-weight: 650; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.menu-badge[hidden] { display: none; }
+
+/* ---------- sidebar health ---------- */
+.side-health {
+  margin-top: auto; padding: 12px; border-radius: 11px;
+  border: 1px solid var(--border); background: var(--surface-2);
+  display: grid; gap: 6px; text-align: left;
+}
+.side-health:hover { border-color: var(--border-strong); }
+.side-health-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tone, var(--faint)); flex: none; }
+.side-score { font-size: 24px; font-weight: 700; color: var(--text); line-height: 1.1;
+  font-variant-numeric: tabular-nums; }
+.side-note { font-size: 11.5px; color: var(--muted); }
+
+/* ---------- topbar ---------- */
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  min-height: var(--topbar); padding: 10px 24px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.top-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.top-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.crumbs { display: grid; min-width: 0; }
+.crumb-group { font-size: 11px; color: var(--muted); line-height: 1.2; }
+.page-title { font-size: 16px; font-weight: 650; color: var(--text); line-height: 1.3;
+  letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.updated { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.icon-btn {
+  display: none; place-items: center; width: 34px; height: 34px;
+  flex: none;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface);
+  color: var(--text-2);
+}
+.icon-btn:hover { background: var(--surface-3); }
+#sidebar-collapse { display: grid; }
+#sidebar-collapse .sidebar-pane {
+  fill: currentColor; stroke: none; opacity: .85;
+  transition: opacity .22s cubic-bezier(.2, 0, 0, 1);
+}
+#sidebar-collapse .sidebar-chevron {
+  transform-box: fill-box; transform-origin: center;
+  transition: transform .22s cubic-bezier(.2, 0, 0, 1);
+}
+#sidebar-collapse[aria-expanded=false] .sidebar-pane { opacity: 0; }
+#sidebar-collapse[aria-expanded=false] .sidebar-chevron { transform: scaleX(-1); }
+
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 32px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-2); font-size: 13px; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); color: var(--text); }
+.btn.primary { background: var(--brand); border-color: var(--brand); color: #FFFFFF; font-weight: 550; }
+.btn.primary:hover:not(:disabled) { background: #0E4FE0; border-color: #0E4FE0; color: #FFFFFF; }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--brand); }
+.btn.ghost:hover:not(:disabled) { background: var(--brand-soft); border-color: transparent; color: var(--brand); }
+.btn.link { border: 0; background: none; padding: 0; height: auto; color: var(--brand); font-size: 13px; }
+.btn.link:hover { text-decoration: underline; background: none; }
+
+.toolbar-field { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.toolbar-field select, .toolbar-field input, .field input, .field select {
+  height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-2); font-size: 13px;
+}
+.toolbar-field select { padding-right: 6px; }
+.toolbar-field input[type=password] { width: 132px; }
+.auth { display: inline-flex; align-items: center; gap: 8px; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; width: fit-content;
+  padding: 3px 10px; border-radius: 999px;
+  border: 1px solid transparent; background: var(--tone-soft, var(--neutral-soft));
+  color: var(--tone, var(--neutral)); font-size: 12px; font-weight: 550; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pill.plain { background: var(--surface-3); color: var(--muted); border-color: var(--border); }
+.signal::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+button.pill { border-color: var(--border); }
+button.pill:hover { border-color: var(--tone, var(--brand)); }
+
+.status {
+  margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+  background: var(--warn-soft); border: 1px solid #FDE68A; color: #92400E; font-size: 13px;
+}
+.status[hidden] { display: none; }
+
+/* ---------- generic blocks ---------- */
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
+.span-4 { grid-column: span 4; }
+.span-5 { grid-column: span 5; }
+.span-6 { grid-column: span 6; }
+.span-7 { grid-column: span 7; }
+.span-8 { grid-column: span 8; }
+.span-12 { grid-column: span 12; }
+.stack { display: grid; gap: 16px; min-width: 0; }
+
+.panel, .card {
+  min-width: 0; padding: 18px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.panel-head h2, .panel-head h3 { font-size: 14.5px; font-weight: 650; color: var(--text);
+  letter-spacing: -.01em; }
+.panel-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.section-title { font-size: 14.5px; font-weight: 650; color: var(--text); letter-spacing: -.01em; }
+.eyebrow { font-size: 12px; color: var(--muted); }
+.muted, small { color: var(--muted); }
+
+/* ---------- kpi ---------- */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.kpi {
+  display: grid; gap: 8px; padding: 16px 18px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.kpi-label { font-size: 12.5px; color: var(--muted); }
+.kpi-icon {
+  width: 34px; height: 34px; padding: 8px; border-radius: 10px;
+  background: var(--tone-soft, var(--brand-soft)); color: var(--tone, var(--brand));
+}
+.kpi-value { font-size: 26px; font-weight: 700; color: var(--text); line-height: 1.15;
+  letter-spacing: -.02em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.kpi-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.kpi.compact .kpi-value { font-size: 16px; font-weight: 600; line-height: 1.35; }
+
+.stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.stat-grid.wide { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stat {
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-3); border: 1px solid var(--border);
+  display: grid; gap: 2px; min-width: 0;
+}
+.stat-label { font-size: 11.5px; color: var(--muted); }
+.stat-value { font-size: 17px; font-weight: 650; color: var(--text);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 0; }
+.metrics > div { display: grid; gap: 1px; min-width: 0; }
+.metrics dt { font-size: 11.5px; color: var(--muted); }
+.metrics dd { margin: 0; font-size: 13px; color: var(--text-2);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* ---------- health ---------- */
+.health { display: grid; grid-template-columns: 132px minmax(0, 1fr); align-items: center; gap: 20px; }
+.health.stacked { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 16px; }
+.health.stacked .cat-list { width: 100%; }
+.ring { display: block; width: 132px; height: 132px; }
+.ring .track { fill: none; stroke: var(--track); stroke-width: 10; }
+.ring .arc { fill: none; stroke: var(--tone, var(--brand)); stroke-width: 10; stroke-linecap: round; }
+.ring text { fill: var(--text); text-anchor: middle; font-weight: 700;
+  font-variant-numeric: tabular-nums; }
+.ring text.sub { fill: var(--muted); font-weight: 500; font-size: 11px; }
+.cat-list { display: grid; gap: 8px; }
+.cat-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 12px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.cat-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.cat-row .cat-counts { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cat-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.cat-card {
+  display: grid; gap: 6px; padding: 14px;
+  border: 1px solid var(--border); border-radius: 11px; background: var(--surface-2);
+}
+.cat-card .cat-counts { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ---------- issues ---------- */
+.issue-list { display: grid; gap: 10px; }
+.issue {
+  display: grid; gap: 6px; padding: 12px 14px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-left: 3px solid var(--tone, var(--info));
+}
+.issue-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.issue-head h4 { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.issue-detail { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; }
+.issue-suggestion {
+  font-size: 12.5px; color: var(--tone, var(--info)); background: var(--tone-soft, var(--info-soft));
+  border-radius: 8px; padding: 7px 10px; overflow-wrap: anywhere;
+}
+.healthy-note {
+  display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-radius: 10px;
+  background: var(--good-soft); border: 1px solid #A7F3D0; color: #047857; font-size: 13px;
+}
+.healthy-note .icon { width: 20px; height: 20px; }
+
+/* ---------- bots ---------- */
+.bot-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.bot-card { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.bot-bar { height: 3px; background: var(--channel, var(--brand)); }
+.bot-body { padding: 16px 18px 18px; display: grid; gap: 12px; }
+.bot-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.bot-head h3 { font-size: 14.5px; font-weight: 650; color: var(--text); }
+.bot-head .bot-sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+.bot-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.bot-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding-top: 12px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.error-note {
+  padding: 9px 12px; border-radius: 9px; font-size: 12.5px; overflow-wrap: anywhere;
+  background: var(--bad-soft); border: 1px solid #FECACA; color: #B42318;
+}
+
+/* ---------- resources ---------- */
+.res-list { display: grid; gap: 14px; }
+.res-card { display: grid; gap: 7px; }
+.res-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.res-label { font-size: 13px; color: var(--text-2); font-weight: 550; }
+.res-value { font-size: 15px; font-weight: 650; color: var(--text);
+  font-variant-numeric: tabular-nums; }
+.res-detail { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; }
+.res-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 16px; }
+.meter { height: 8px; border-radius: 999px; background: var(--track); overflow: hidden; }
+.meter > span { display: block; height: 100%; border-radius: inherit; background: var(--tone, var(--brand)); }
+.meta-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+
+/* ---------- charts ---------- */
+.chart-scroll { overflow-x: auto; }
+.chart-scroll .chart { min-width: 30rem; }
+.chart { display: block; width: 100%; height: auto; }
+.chart text { fill: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.chart .gridline { stroke: var(--border); stroke-width: 1; }
+.chart .axis { stroke: var(--border-strong); stroke-width: 1; }
+.chart rect { transition: opacity .12s ease; }
+.chart rect:hover { opacity: .82; }
+.chart-empty { padding: 18px 0; color: var(--muted); font-size: 13px; text-align: center; }
+.legend { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 10px;
+  font-size: 12px; color: var(--muted); }
+.legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 9px; height: 9px; border-radius: 3px; flex: none; }
+.trend-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.trend-card { display: grid; gap: 8px; padding: 14px 16px; }
+.trend-card .chart { height: 84px; }
+.storage-bar { display: flex; height: 10px; border-radius: 999px; background: var(--track);
+  overflow: hidden; margin: 4px 0 12px; }
+.storage-bar > span { display: block; height: 100%; }
+
+/* ---------- table ---------- */
+.table {
+  overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+}
+.panel .table { margin-top: 12px; }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+th, td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+thead th {
+  position: sticky; top: 0; background: var(--surface-2); color: var(--muted);
+  font-size: 12px; font-weight: 600; white-space: nowrap; border-bottom: 1px solid var(--border);
+}
+tbody th { color: var(--text); font-weight: 600; white-space: nowrap; }
+tbody tr:last-child > * { border-bottom: 0; }
+tbody tr:hover { background: var(--surface-2); }
+.row-open { border: 0; background: none; padding: 0; color: var(--brand); font-weight: 550;
+  text-align: left; }
+.row-open:hover { text-decoration: underline; }
+
+/* ---------- forms ---------- */
+.filters { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.field input, .field select { min-width: 132px; }
+.field input[type=checkbox] { width: 16px; height: 16px; min-width: 0; padding: 0; }
+.field.check { display: inline-flex; align-items: center; gap: 6px; height: 32px; }
+.segments { display: inline-flex; align-items: center; gap: 4px; padding: 3px; border-radius: 10px;
+  background: var(--surface-3); border: 1px solid var(--border); flex-wrap: wrap; }
+.segments button {
+  border: 0; background: transparent; padding: 5px 11px; border-radius: 7px;
+  font-size: 12.5px; color: var(--muted);
+}
+.segments button:hover { color: var(--text); }
+.segments button[aria-pressed=true] {
+  background: var(--surface); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.check-card { display: grid; gap: 8px; border-left: 3px solid var(--tone, var(--neutral)); }
+.check-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.check-head h4 { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+pre {
+  margin: 0; padding: 16px; border-radius: 10px; background: var(--surface);
+  border: 1px solid var(--border); color: var(--text-2); font-size: 12.5px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.scrim { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.32); z-index: 35; }
+
+@media (prefers-reduced-motion: reduce) {
+  .app, .sidebar, .sidebar > *,
+  #sidebar-collapse .sidebar-pane, #sidebar-collapse .sidebar-chevron { transition: none; }
+}
+
+/* ---------- responsive (container queries follow the width left by the sidebar) ---------- */
+@container content (max-width: 960px) {
+  .kpis, .trend-grid, .cat-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .span-4, .span-5, .span-7, .span-8 { grid-column: span 12; }
+}
+@container content (max-width: 740px) {
+  .bot-cards { grid-template-columns: minmax(0, 1fr); }
+  .stat-grid.wide { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .span-6 { grid-column: span 12; }
+}
+@container content (max-width: 440px) {
+  .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
+  .metrics { grid-template-columns: minmax(0, 1fr); }
+}
+@container main (max-width: 520px) {
+  .top-right, .auth { width: 100%; }
+  .toolbar-field input[type=password] { width: 100%; }
+}
+
+/* ---------- narrow phones: floating drawer instead of the push layout ---------- */
+@media (max-width: 640px) {
+  .app { grid-template-columns: minmax(0, 1fr); transition: none; }
+  .sidebar {
+    position: fixed; inset: 0 auto 0 0; width: 268px; z-index: 50;
+    padding: 18px 14px 16px; gap: 18px; border-right-width: 1px;
+    transform: translateX(-100%); transition: transform .22s cubic-bezier(.2, 0, 0, 1);
+    box-shadow: var(--shadow-md);
+  }
+  body.drawer-open .sidebar { transform: none; }
+  body.drawer-open .scrim { display: block; }
+  #menu-toggle { display: grid; }
+  #sidebar-collapse { display: none; }
+  .topbar { padding-inline: 16px; }
+  .content { padding: 16px; }
+  .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
+  .top-right, .auth { width: 100%; }
+  .toolbar-field input[type=password] { width: 100%; }
+}
 </style>
-<header>
-  <h1>Xclaw Dashboard</h1>
-  <form id="auth"><label>Dashboard token<input id="token" type="password" autocomplete="off"></label>
-    <button>Connect</button></form>
-</header>
-<main>
-  <nav aria-label="Dashboard">
-    <button data-view="overview">Overview</button><button data-view="runs">Pipeline runs</button>
-    <button data-view="traces">Traces</button><button data-view="documents">Knowledge base</button>
-    <button data-view="jobs">Scheduled Jobs</button>
-  </nav>
-  <p id="status" role="status" hidden></p><section id="view"></section>
-</main>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="brand">
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12.5h3.6l2.3-5.5 4.2 11 2.4-5.5H21"/></svg>
+      </span>
+      <div class="brand-text">
+        <strong>Xclaw Dashboard</strong>
+        <span>多机器人与硬件监测中心</span>
+      </div>
+    </div>
+    <nav class="menu" aria-label="控制台">
+      <div class="menu-group">
+        <p class="menu-label">实时监控</p>
+        <button class="menu-item" type="button" data-view="monitor" aria-current="true" title="监控中心">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>
+          <span class="menu-text">监控中心</span>
+        </button>
+        <button class="menu-item" type="button" data-view="bots" title="三机器人">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v3M7 6h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3ZM9.5 11h.01M14.5 11h.01M9.5 14.5h5"/></svg>
+          <span class="menu-text">三机器人</span>
+        </button>
+        <button class="menu-item" type="button" data-view="diagnostics" title="问题检测">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 19h18L12 4ZM12 10v4M12 17h.01"/></svg>
+          <span class="menu-text">问题检测</span>
+          <span class="menu-badge" id="issue-badge" hidden>0</span>
+        </button>
+        <button class="menu-item" type="button" data-view="hardware" title="硬件与存储">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 7h12v10H6zM9 4v3M15 4v3M9 17v3M15 17v3"/></svg>
+          <span class="menu-text">硬件与存储</span>
+        </button>
+      </div>
+      <div class="menu-group">
+        <p class="menu-label">智能分析</p>
+        <button class="menu-item" type="button" data-view="analytics" title="模型与成本">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3ZM4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+          <span class="menu-text">模型与成本</span>
+        </button>
+      </div>
+      <div class="menu-group">
+        <p class="menu-label">工作区与运维</p>
+        <button class="menu-item" type="button" data-view="overview" title="工作区">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <span class="menu-text">工作区</span>
+        </button>
+        <button class="menu-item" type="button" data-view="runs" title="流水线">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h6v6H5zM13 13h6v6h-6zM8 11v2h5"/></svg>
+          <span class="menu-text">流水线</span>
+        </button>
+        <button class="menu-item" type="button" data-view="traces" title="链路追踪">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7M18 12l2 2-2 2"/></svg>
+          <span class="menu-text">链路追踪</span>
+        </button>
+        <button class="menu-item" type="button" data-view="documents" title="知识库">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h9a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3Zm12 16V7a3 3 0 0 0-3-3"/></svg>
+          <span class="menu-text">知识库</span>
+        </button>
+        <button class="menu-item" type="button" data-view="jobs" title="Scheduled Jobs">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7v5l3 2"/></svg>
+          <span class="menu-text">Scheduled Jobs</span>
+        </button>
+      </div>
+    </nav>
+    <button class="side-health" type="button" id="side-health" title="健康状态">
+      <span class="side-health-row"><span class="dot" id="side-dot"></span><span class="side-health-label">健康状态</span></span>
+      <strong class="side-score" id="side-score">—</strong>
+      <small class="side-note" id="side-note">等待首次健康检查</small>
+    </button>
+  </aside>
+  <div class="main-col">
+    <header class="topbar">
+      <div class="top-left">
+        <button class="icon-btn" type="button" id="sidebar-collapse" aria-controls="sidebar"
+                aria-expanded="true" aria-label="收起侧边栏" title="收起侧边栏">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect class="sidebar-pane" x="4.6" y="6.6" width="3.4" height="10.8" rx="1"/>
+            <rect x="3" y="5" width="18" height="14" rx="2"/>
+            <path d="M9 5v14"/><path class="sidebar-chevron" d="m16 9-3 3 3 3"/>
+          </svg>
+        </button>
+        <button class="icon-btn" type="button" id="menu-toggle" aria-label="打开导航菜单" aria-expanded="false">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div class="crumbs">
+          <span class="crumb-group" id="page-group">实时监控</span>
+          <h1 class="page-title" id="page-title">监控中心</h1>
+        </div>
+        <small class="updated" id="updated">更新 —</small>
+      </div>
+      <div class="top-right">
+        <button class="pill signal neutral" type="button" id="health-pill">健康分 —</button>
+        <label class="toolbar-field">自动刷新
+          <select id="interval"><option value="0">关闭</option><option value="10">10s</option>
+            <option value="30" selected>30s</option><option value="60">60s</option></select>
+        </label>
+        <button class="btn" type="button" id="refresh">刷新</button>
+        <button class="btn" type="button" id="export">导出诊断 JSON</button>
+        <form class="auth" id="auth">
+          <label class="toolbar-field">Dashboard token<input id="token" type="password" autocomplete="off" placeholder="可选"></label>
+          <button class="btn primary" type="submit">连接</button>
+        </form>
+      </div>
+    </header>
+    <main class="content">
+      <p class="status" id="status" role="status" hidden></p>
+      <section id="view" aria-label="当前视图"></section>
+    </main>
+  </div>
+</div>
+<div class="scrim" id="scrim"></div>
 <script>
-const view = document.querySelector('#view'), status = document.querySelector('#status');
+const NS = 'http://www.w3.org/2000/svg';
+const view = document.querySelector('#view');
+const notice = document.querySelector('#status');
 const tokenBox = document.querySelector('#token');
+const intervalBox = document.querySelector('#interval');
+const healthPill = document.querySelector('#health-pill');
 const locationURL = new URL(location.href);
-let token = locationURL.searchParams.get('token') || '', current = 'overview', requestId = 0;
+const encoded = encodeURIComponent;
+let token = locationURL.searchParams.get('token') || '';
+let current = 'monitor', requestId = 0, pending = false, timer, retry, lastProbe, detailOpen = false;
+let sessionChannel = '', severityFilter = '';
 if (locationURL.searchParams.has('token')) {
   locationURL.searchParams.delete('token');
   history.replaceState(null, '', locationURL);
 }
 tokenBox.value = token;
 
-function add(parent, type, content) {
+const blank = '—';
+const numberFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
+const usdFormat = new Intl.NumberFormat(undefined, {style:'currency', currency:'USD', maximumFractionDigits:6});
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
+const present = value => value !== null && value !== undefined && value !== '';
+const display = value => present(value) ? String(value) : blank;
+const num = value => Number.isFinite(value) ? numberFormat.format(value) : blank;
+const unit = (value, suffix) => Number.isFinite(value) ? num(value) + suffix : blank;
+const pct = value => unit(value, '%');
+const rate = value => Number.isFinite(value) ? pct(value * 100) : blank;
+const size = value => value >= 1024 ? unit(value / 1024, ' GiB') : unit(value, ' MiB');
+const ms = value => unit(value, ' ms');
+const usd = value => Number.isFinite(value) ? usdFormat.format(value) : blank;
+const yesNo = value => value == null ? blank : value ? '是' : '否';
+function time(value) {
+  if (!present(value)) return blank;
+  const source = String(value).replace(' ', 'T');
+  const normalized = /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(source) ? source + 'Z' : source;
+  const date = new Date(normalized);
+  return Number.isNaN(+date) ? blank : timeFormat.format(date);
+}
+function duration(value) {
+  if (!Number.isFinite(value) || value < 0) return blank;
+  const parts = [];
+  let seconds = Math.floor(value);
+  for (const [multiple, suffix] of [[86400,'d'],[3600,'h'],[60,'m'],[1,'s']]) {
+    const count = Math.floor(seconds / multiple);
+    if (count) parts.push(count + suffix);
+    seconds %= multiple;
+    if (parts.length === 2) break;
+  }
+  return parts.join(' ') || '0s';
+}
+const ageHours = value => Number.isFinite(value) ? duration(value * 3600) : blank;
+const pair = (a, b, format = num) => [format(a), format(b)].join(' / ');
+const latest = (...values) => values.filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+
+const iconPaths = {
+  pulse: 'M3 12h4l2-6 4 12 2-6h6',
+  bot: 'M12 3v3M7 6h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3ZM9.5 11h.01M14.5 11h.01M9.5 14.5h5',
+  message: 'M4 5h16v11H9l-5 4Z',
+  memory: 'M6 7h12v10H6zM9 4v3M15 4v3M9 17v3M15 17v3',
+  check: 'M5 12.5 10 17l9-10',
+  coins: 'M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3ZM4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
+  clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7v5l3 2',
+  users: 'M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM21 19v-1a4 4 0 0 0-3-3.87M16.5 4.13a4 4 0 0 1 0 6.87',
+  trace: 'M4 6h16M4 12h10M4 18h7M18 12l2 2-2 2'
+};
+
+function add(parent, type, content, className) {
   const node = document.createElement(type);
+  if (content !== undefined) node.textContent = content;
+  if (className) node.className = className;
+  parent.append(node);
+  return node;
+}
+function svgNode(parent, type, attributes, content) {
+  const node = document.createElementNS(NS, type);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
   if (content !== undefined) node.textContent = content;
   parent.append(node);
   return node;
 }
-const encoded = encodeURIComponent;
+function svg(parent, width, height, label, className = 'chart') {
+  const graphic = svgNode(parent, 'svg', {
+    viewBox: '0 0 ' + width + ' ' + height, role:'img', 'aria-label':label, class:className
+  });
+  svgNode(graphic, 'title', {}, label);
+  return graphic;
+}
+function icon(parent, name, className) {
+  const graphic = svgNode(parent, 'svg', {
+    viewBox:'0 0 24 24', class:'icon' + (className ? ' ' + className : ''), 'aria-hidden':'true'
+  });
+  svgNode(graphic, 'path', {d: iconPaths[name] || iconPaths.pulse});
+  return graphic;
+}
 function table(parent, rows, columns, open) {
-  if (!rows.length) { add(parent, 'p', 'No records found.'); return; }
-  const wrapper = add(parent, 'div'); wrapper.className = 'table';
+  if (!rows.length) { add(parent, 'p', blank, 'chart-empty'); return; }
+  const wrapper = add(parent, 'div', undefined, 'table');
   const grid = add(wrapper, 'table'), head = add(add(grid, 'thead'), 'tr');
   const body = add(grid, 'tbody');
   columns.forEach(([, title]) => { add(head, 'th', title).scope = 'col'; });
   rows.forEach(row => {
     const tr = add(body, 'tr');
-    columns.forEach(([key], i) => {
-      const value = row[key] ?? '—', cell = add(tr, 'td');
+    columns.forEach(([key, , format], i) => {
+      const raw = row[key], value = format ? format(raw) : raw;
+      const cell = add(tr, key === 'metric' ? 'th' : 'td');
+      if (key === 'metric') cell.scope = 'row';
       if (open && i === 0) {
-        add(cell, 'button', value).onclick = () => open(row);
+        add(cell, 'button', display(value), 'row-open').onclick = () => open(row);
+      } else if (value instanceof Node) {
+        cell.append(value);
       } else {
-        cell.textContent = typeof value === 'object' ? JSON.stringify(value) : value;
+        cell.textContent = value && typeof value === 'object' ? JSON.stringify(value) : display(value);
       }
     });
   });
 }
-async function load(path, render) {
-  const id = ++requestId;
-  status.hidden = false; status.textContent = 'Loading…';
-  try {
-    const headers = token ? {Authorization: 'Bearer ' + token} : {};
-    const response = await fetch('/api/' + path, {headers});
-    if (!response.ok) throw new Error(response.status === 401 ?
-      'Enter the dashboard token to connect.' : 'Request failed (' + response.status + ').');
-    const data = await response.json();
-    if (id === requestId) { status.hidden = true; render(data); }
-  } catch (error) { if (id === requestId) status.textContent = error.message; }
+function panel(parent, title, className = 'panel', note) {
+  const node = add(parent, 'section', undefined, className);
+  if (title) {
+    const head = add(node, 'div', undefined, 'panel-head');
+    const titles = add(head, 'div');
+    add(titles, 'h3', title);
+    if (note) add(titles, 'p', note, 'panel-sub');
+    node.head = head;
+  }
+  return node;
 }
-function filters(fields, action, submit) {
-  const form = add(view, 'form');
+function filters(parent, fields, action, submit) {
+  const form = add(parent, 'form', undefined, 'filters');
   for (const {name, label, choices, type, value} of fields) {
-    const field = add(form, 'label', label);
-    const input = add(field, choices ? 'select' : 'input'); input.name = name;
+    const field = add(form, 'label', label, 'field' + (type === 'checkbox' ? ' check' : ''));
+    const input = add(field, choices ? 'select' : 'input');
+    input.name = name;
     if (choices) choices.forEach(([key, title]) => { add(input, 'option', title).value = key; });
     if (type) input.type = type;
     if (value) input.value = value;
   }
-  add(form, 'button', action);
+  add(form, 'button', action, 'btn').type = 'submit';
   form.onsubmit = event => {
     event.preventDefault();
     submit(new URLSearchParams([...new FormData(form)].filter(([, value]) => value.trim())));
   };
 }
-const spanColumns = [['created_at','Time'],['run_id','Run'],['span_name','Span'],['model','Model'],
-  ['status','Status'],['latency_ms','ms'],['prompt_tokens','Input'],['completion_tokens','Output'],
-  ['cost_usd','USD'],['metadata','Metadata']];
-const docColumns = [['title','Title'],['doc_tier','Tier'],['published_at','Published'],
-  ['summary','Summary']];
-function details(path, render) { load(path, data => { view.replaceChildren(); render(data); }); }
-function openDocument(row) {
-  details('documents/' + encoded(row.doc_id) + '?include_inbox=' + (row.doc_tier === 'inbox'), doc => {
-    add(view,'button','Back to knowledge base').onclick = () => selectView('documents');
-    add(view,'h2',doc.title);
-    add(view,'p',[doc.doc_tier,doc.doc_id,doc.published_at,doc.source_url].filter(Boolean).join(' · '));
-    add(view,'pre',doc.body_markdown);
+function kpi(parent, {name, label, value, sub, tone}) {
+  const card = add(parent, 'div', undefined, 'kpi ' + (tone || ''));
+  const head = add(card, 'div', undefined, 'kpi-head');
+  add(head, 'span', label, 'kpi-label');
+  icon(head, name, 'kpi-icon');
+  add(card, 'strong', display(value), 'kpi-value');
+  add(card, 'span', display(sub), 'kpi-sub');
+  return card;
+}
+function stats(parent, entries, variant) {
+  const grid = add(parent, 'div', undefined, 'stat-grid' + (variant ? ' ' + variant : ''));
+  for (const [label, value] of entries) {
+    const box = add(grid, 'div', undefined, 'stat');
+    add(box, 'span', label, 'stat-label');
+    add(box, 'strong', display(value), 'stat-value');
+  }
+}
+function metrics(parent, entries) {
+  const grid = add(parent, 'dl', undefined, 'metrics');
+  for (const [label, value] of entries) {
+    const item = add(grid, 'div');
+    add(item, 'dt', label);
+    add(item, 'dd', display(value));
+  }
+}
+function pill(parent, label, tone, signal = false) {
+  return add(parent, 'span', label, 'pill ' + (tone || 'neutral') + (signal ? ' signal' : ''));
+}
+function meter(parent, label, percent) {
+  if (!Number.isFinite(percent)) return;
+  const value = Math.max(0, Math.min(100, percent));
+  const track = add(parent, 'div', undefined, 'meter');
+  track.setAttribute('role', 'meter');
+  track.setAttribute('aria-label', label);
+  track.setAttribute('aria-valuemin', 0);
+  track.setAttribute('aria-valuemax', 100);
+  track.setAttribute('aria-valuenow', value);
+  track.setAttribute('aria-valuetext', pct(percent));
+  add(track, 'span', undefined, percent >= 85 ? 'bad' : percent >= 70 ? 'warn' : 'good')
+    .style.width = value + '%';
+}
+function resource(parent, label, percent, detail) {
+  const card = add(parent, 'div', undefined, 'card res-card');
+  const head = add(card, 'div', undefined, 'res-head');
+  add(head, 'span', label, 'res-label');
+  add(head, 'strong', pct(percent), 'res-value');
+  meter(card, label, percent);
+  add(card, 'p', detail, 'res-detail');
+  return card;
+}
+
+async function api(path) {
+  const headers = token ? {Authorization:'Bearer ' + token} : {};
+  const response = await fetch('/api/' + path, {headers, cache:'no-store'});
+  if (!response.ok) throw new Error(response.status === 401 ?
+    '请输入 Dashboard token 后连接。' : '请求失败 (' + response.status + ')。');
+  return response.json();
+}
+async function load(paths, render, {automatic = false, remember = true} = {}) {
+  const id = ++requestId;
+  if (remember) retry = () => load(paths, render);
+  pending = true;
+  if (!automatic) {
+    notice.hidden = false;
+    notice.textContent = '加载中…';
+  }
+  try {
+    const data = Array.isArray(paths) ? await Promise.all(paths.map(api)) : await api(paths);
+    if (id !== requestId) return;
+    if (automatic && isEditing()) return;
+    render(data);
+    document.querySelector('#updated').textContent = '更新 ' + time(new Date().toISOString());
+    notice.hidden = true;
+  } catch (error) {
+    if (id !== requestId) return;
+    notice.hidden = false;
+    notice.textContent = error.message;
+  } finally {
+    if (id === requestId) pending = false;
+  }
+}
+
+const channels = [
+  ['feishu','飞书机器人','#165DFF','飞书'],
+  ['qq','QQ 官方机器人','#0EA5E9','QQ 官方'],
+  ['onebot','QQ 小号 (OneBot)','#7C3AED','QQ 小号']
+];
+const categoryLabels = {hardware:'硬件', bots:'三机器人', pipeline:'流水线与模型', storage:'存储与备份'};
+const healthStates = {healthy:['正常','good'], warning:['警告','warn'], critical:['严重','bad']};
+const botStates = {
+  online:['在线','good'], connecting:['连接中','info'], degraded:['降级','warn'],
+  offline:['离线','bad'], stale:['心跳超时','bad'], not_reported:['未上报','neutral'],
+  unconfigured:['未配置','neutral']
+};
+const severities = {
+  critical:['严重','bad'], warning:['警告','warn'], info:['提示','info'],
+  passed:['正常','good'], skipped:['跳过','neutral']
+};
+const mutedState = [blank,'neutral'];
+const channelLabel = key => channels.find(channel => channel[0] === key)?.[3] ?? '未归属';
+const channelColor = key => channels.find(channel => channel[0] === key)?.[2] ?? '#64748B';
+function badge(label, tone) {
+  return pill(document.createDocumentFragment(), label, tone);
+}
+function botStatus(bot) {
+  return botStates[bot.configured === false && bot.runtime.effective_status === 'not_reported' ?
+    'unconfigured' : bot.runtime.effective_status] ?? mutedState;
+}
+function setPageTitle(title, group) {
+  document.querySelector('#page-title').textContent = title;
+  if (group) document.querySelector('#page-group').textContent = group;
+}
+function updateHealth(data) {
+  const [label, tone] = healthStates[data?.status] ?? mutedState;
+  healthPill.className = 'pill signal ' + tone;
+  healthPill.textContent = '健康分 ' + num(data?.score) + (data ? ' · ' + label : '');
+  healthPill.title = data ? '健康检查 ' + time(data.checked_at) : '';
+  document.querySelector('#side-score').textContent = num(data?.score);
+  document.querySelector('#side-dot').className = 'dot ' + tone;
+  document.querySelector('#side-note').textContent = data ?
+    label + ' · 检查于 ' + time(data.checked_at) : '等待首次健康检查';
+  const badgeNode = document.querySelector('#issue-badge');
+  const count = data?.issues?.length ?? 0;
+  badgeNode.hidden = count === 0;
+  badgeNode.textContent = String(count);
+  badgeNode.title = count ? '待处理问题 ' + count : '';
+}
+function healthPanel(parent, data, {stacked = false, categories = true, summary = false} = {}) {
+  const block = panel(parent, '健康总览', 'panel');
+  const [label, tone] = healthStates[data.status] ?? mutedState;
+  const body = add(block, 'div', undefined, 'health' + (stacked ? ' stacked' : ''));
+  const ring = svg(body, 132, 132, '健康分 ' + num(data.score), 'ring ' + tone);
+  const center = {cx:66, cy:66, r:54};
+  svgNode(ring, 'circle', {...center, class:'track'});
+  svgNode(ring, 'circle', {...center, class:'arc', pathLength:100,
+    'stroke-dasharray':Math.max(0, Math.min(100, data.score)) + ' 100',
+    transform:'rotate(-90 66 66)'});
+  svgNode(ring, 'text', {x:66,y:70,'font-size':32}, num(data.score));
+  svgNode(ring, 'text', {x:66,y:88,class:'sub'}, '健康分');
+  if (summary) {
+    const side = add(body, 'div', undefined, 'stack');
+    side.style.gap = '12px';
+    const head = add(side, 'div', undefined, 'check-head');
+    add(head, 'h4', '系统状态');
+    pill(head, label, tone, true);
+    add(side, 'p', '检查于 ' + time(data.checked_at) + ' · 待处理问题 ' +
+      num(data.issues.length) + ' 项', 'eyebrow');
+    stats(side, [
+      ['严重', num(data.summary?.critical)], ['警告', num(data.summary?.warning)],
+      ['提示', num(data.summary?.info)], ['正常', num(data.summary?.passed)]
+    ], 'wide');
+    return block;
+  }
+  if (!categories) return block;
+  const list = add(body, 'div', undefined, 'cat-list');
+  for (const [key, name] of Object.entries(categoryLabels)) {
+    const counts = data.categories[key];
+    const [rowLabel, rowTone] = healthStates[counts?.status] ?? mutedState;
+    const row = add(list, 'div', undefined, 'cat-row');
+    add(row, 'strong', name);
+    const right = add(row, 'span', undefined, 'cat-counts');
+    right.textContent = '严重 ' + num(counts?.critical) + ' · 警告 ' + num(counts?.warning) +
+      ' · 提示 ' + num(counts?.info);
+    pill(row, rowLabel, rowTone, true);
+  }
+  return block;
+}
+function categoryCards(parent, data) {
+  const grid = add(parent, 'div', undefined, 'cat-cards');
+  for (const [key, name] of Object.entries(categoryLabels)) {
+    const counts = data.categories[key];
+    const [label, tone] = healthStates[counts?.status] ?? mutedState;
+    const card = add(grid, 'div', undefined, 'cat-card');
+    add(card, 'strong', name);
+    pill(card, label, tone, true);
+    add(card, 'span', '严重 ' + num(counts?.critical) + ' · 警告 ' + num(counts?.warning) +
+      ' · 提示 ' + num(counts?.info) + ' · 正常 ' + num(counts?.passed), 'cat-counts');
+  }
+}
+function issueCard(parent, issue, withSuggestion = true) {
+  const [label, tone] = severities[issue.severity] ?? mutedState;
+  const card = add(parent, 'article', undefined, 'issue ' + tone);
+  const head = add(card, 'div', undefined, 'issue-head');
+  pill(head, label, tone, true);
+  add(head, 'small', categoryLabels[issue.category] ?? issue.category);
+  add(card, 'h4', issue.title || issue.message);
+  const detail = Object.entries(issue.details || {})
+    .map(([key, value]) => {
+      const [name, format] = detailFields[key] ?? [key, display];
+      return name + ' ' + (value == null ? blank : format(value));
+    })
+    .join(' · ');
+  if (detail) add(card, 'p', detail, 'issue-detail');
+  if (withSuggestion && issue.suggestion) add(card, 'p', issue.suggestion, 'issue-suggestion');
+  return card;
+}
+function legend(parent, items) {
+  const line = add(parent, 'div', undefined, 'legend');
+  for (const [, label, color] of items) {
+    const item = add(line, 'span');
+    add(item, 'span', undefined, 'swatch').style.backgroundColor = color;
+    add(item, 'span', label);
+  }
+}
+const chartColors = ['#165DFF','#0EA5E9','#7C3AED','#00B42A','#F59E0B','#EF4444','#64748B'];
+function bars(parent, rows, series, labelFor, title, {stacked = false, sizeY = 210} = {}) {
+  if (!rows.length) { add(parent, 'p', blank, 'chart-empty'); return; }
+  const width = 720, left = 51, right = 12, top = 12, bottom = sizeY - 30;
+  const maximum = Math.max(0, ...rows.map(row => {
+    const values = series.map(([key]) => row[key] ?? 0);
+    return stacked ? values.reduce((sum, value) => sum + value, 0) : Math.max(...values);
+  }));
+  const gridStep = Math.max(1, Math.ceil(maximum / 4));
+  const step = (width - left - right) / rows.length;
+  const scale = (bottom - top) / (gridStep * 4);
+  const graphic = svg(add(parent,'div',undefined,'chart-scroll'), width, sizeY, title);
+  for (let tick = 0; tick <= 4; tick++) {
+    const y = bottom - tick * gridStep * scale;
+    svgNode(graphic, 'line', {x1:left, x2:width - right, y1:y, y2:y, class:'gridline'});
+    svgNode(graphic, 'text', {x:left - 8, y:y + 4, 'text-anchor':'end'}, num(tick * gridStep));
+  }
+  rows.forEach((row, index) => {
+    const center = left + step * (index + .5);
+    const groupWidth = Math.min(step * .78, 78);
+    const barWidth = stacked ? groupWidth : groupWidth / series.length;
+    let offset = 0;
+    series.forEach(([key, label, fill], seriesIndex) => {
+      const count = row[key] ?? 0;
+      if (count <= 0) return;
+      const height = count * scale;
+      const rect = svgNode(graphic, 'rect', {
+        x:center - groupWidth / 2 + (stacked ? 0 : seriesIndex * barWidth),
+        y:bottom - height - offset, width:barWidth, height, fill, rx:3
+      });
+      svgNode(rect, 'title', {}, labelFor(row, true) + ' · ' + label + ' ' + num(count));
+      if (stacked) offset += height;
+    });
+    if (index % Math.ceil(rows.length / 8) === 0 || index === rows.length - 1) {
+      svgNode(graphic, 'text', {x:center,y:bottom + 18,'text-anchor':'middle'}, labelFor(row));
+    }
+  });
+  legend(parent, series);
+}
+const hourLabel = (row, full) => full ? time(row.hour) + ' 本地' : row.hour.slice(11,16);
+const dayLabel = (row, full) => full ? row.date + ' UTC' : row.date.slice(5);
+function activity(parent, title, rows, daily = false) {
+  const block = panel(parent, title, 'panel', daily ? '按自然日统计 · 时间轴 UTC' : '按小时统计 · 时间轴 UTC');
+  bars(block, rows, channels, daily ? dayLabel : hourLabel, title, {stacked:true});
+  return block;
+}
+function botCard(parent, bot) {
+  const {runtime:r, sessions:s, messages:m, traces:t} = bot;
+  const card = add(parent, 'section', undefined, 'card bot-card');
+  add(card, 'div', undefined, 'bot-bar').style.backgroundColor = channelColor(bot.channel);
+  const body = add(card, 'div', undefined, 'bot-body');
+  const head = add(body, 'div', undefined, 'bot-head');
+  const titles = add(head, 'div');
+  add(titles, 'h3', bot.display_name);
+  add(titles, 'p', channelLabel(bot.channel) + ' · 通道 ' + bot.channel, 'bot-sub');
+  const badges = add(head, 'div', undefined, 'bot-badges');
+  const [label, tone] = botStatus(bot);
+  pill(badges, label, tone, true);
+  pill(badges, display(r.mode), 'plain');
+  stats(body, [
+    ['24h 消息', num(m.last_24h)],
+    ['活跃会话', pair(s.active_24h, s.total)],
+    ['进程 RSS', size(r.rss_mb)],
+    ['24h 模型错误率', rate(t.error_rate_24h)]
+  ]);
+  const foot = add(body, 'div', undefined, 'bot-foot');
+  add(foot, 'span', '心跳 ' + duration(r.heartbeat_age_seconds));
+  add(foot, 'span', '最近活跃 ' + time(latest(r.last_message_at, m.last_message_at)));
+  if (r.last_error) add(body, 'p', r.last_error, 'error-note');
+  return card;
+}
+
+function hardwareSummary(parent, data) {
+  const block = panel(parent, '硬件与存储摘要');
+  const {cpu:c, memory:m, disk:d, storage:s} = data;
+  const list = add(block, 'div', undefined, 'res-list');
+  const cpu = resource(list,'CPU 与负载',c.cpu_percent,
+    '1m 负载 ' + num(c.load_1m) + ' · 每核 ' + rate(c.load_ratio));
+  if (Number.isFinite(c.load_ratio)) meter(cpu,'每核 CPU 负载',100 * c.load_ratio);
+  resource(list,'主机内存',m.ram_percent,pair(m.ram_used_mb,m.ram_total_mb,size) +
+    ' · 可用 ' + unit(m.ram_available_mb,' MiB'));
+  resource(list,'交换空间',m.swap_percent,pair(m.swap_used_mb,m.swap_total_mb,size));
+  resource(list,'工作区磁盘',d.percent,pair(d.used_gb,d.total_gb,value => unit(value,' GiB')));
+  const quick = add(block, 'div', undefined, 'meta-strip');
+  pill(quick,'数据库 ' + size(s.db_size_mb),'plain');
+  pill(quick,'Vault Markdown ' + num(s.vault_md_count),'plain');
+  pill(quick,'最近备份 ' + ageHours(s.latest_backup_age_hours),'plain');
+  return block;
+}
+function issuePreview(parent, diagnostics) {
+  const block = panel(parent, '待处理问题速览');
+  const more = add(block.head, 'button', '查看全部问题 →', 'btn link');
+  more.type = 'button';
+  more.onclick = () => selectView('diagnostics');
+  const list = add(block, 'div', undefined, 'issue-list');
+  if (!diagnostics.issues.length) {
+    const note = add(list, 'div', undefined, 'healthy-note');
+    icon(note, 'check');
+    add(note, 'span', '当前没有待处理问题，所有检查项均处于健康状态。');
+    return block;
+  }
+  diagnostics.issues.slice(0, 4).forEach(issue => issueCard(list, issue));
+  return block;
+}
+function monitor(parent, data) {
+  const {diagnostics:d, bots:b, hardware:h} = data;
+  updateHealth(d);
+  const online = b.bots.filter(bot => bot.runtime.effective_status === 'online').length;
+  const configured = b.bots.filter(bot => bot.configured).length;
+  const [, tone] = healthStates[d.status] ?? mutedState;
+  const kpiRow = add(parent, 'div', undefined, 'kpis');
+  kpi(kpiRow, {name:'pulse', label:'系统健康分', value:num(d.score), tone,
+    sub:'严重 ' + num(d.summary?.critical) + ' · 警告 ' + num(d.summary?.warning) +
+      ' · 提示 ' + num(d.summary?.info)});
+  kpi(kpiRow, {name:'bot', label:'在线机器人', value:online + ' / ' + b.bots.length, tone:'good',
+    sub:'已配置 ' + configured + ' 个通道'});
+  kpi(kpiRow, {name:'message', label:'24h 消息总量', value:num(b.summary?.messages?.last_24h), tone:'info',
+    sub:'7d ' + num(b.summary?.messages?.last_7d) + ' · 活跃会话 ' +
+      num(b.summary?.sessions?.active_24h)});
+  kpi(kpiRow, {name:'memory', label:'宿主机内存 / 磁盘', value:pct(h.memory.ram_percent),
+    tone:h.memory.ram_percent >= 85 ? 'bad' : h.memory.ram_percent >= 70 ? 'warn' : 'good',
+    sub:'磁盘 ' + pct(h.disk.percent) + ' · 可用 ' + unit(h.memory.ram_available_mb,' MiB')});
+
+  const row2 = add(parent, 'div', undefined, 'grid');
+  const left = add(row2, 'div', undefined, 'span-4 stack');
+  healthPanel(left, d, {stacked: true});
+  const right = add(row2, 'div', undefined, 'span-8 stack');
+  issuePreview(right, d);
+
+  const botSection = add(parent, 'div', undefined, 'stack');
+  add(botSection, 'h2', '三机器人实时状态', 'section-title');
+  const cards = add(botSection, 'div', undefined, 'bot-cards');
+  b.bots.forEach(bot => botCard(cards, bot));
+
+  const row4 = add(parent, 'div', undefined, 'grid');
+  const left4 = add(row4, 'div', undefined, 'span-5 stack');
+  hardwareSummary(left4, h);
+  const right4 = add(row4, 'div', undefined, 'span-7 stack');
+  activity(right4, '24 小时机器人消息活动', b.hourly_24h);
+}
+
+function comparison(parent, bots) {
+  const entries = [
+    ['已配置',b => yesNo(b.configured)], ['状态',b => badge(...botStatus(b))],
+    ['模式',b => b.runtime.mode], ['PID / RSS',b => num(b.runtime.pid) + ' / ' + size(b.runtime.rss_mb)],
+    ['距上次遥测上报',b => duration(b.runtime.heartbeat_age_seconds)],
+    ['重连 / 错误',b => pair(b.runtime.reconnect_count,b.runtime.errors_count)],
+    ['会话 · 总计 / 24h / 7d',b => [b.sessions.total,b.sessions.active_24h,b.sessions.active_7d].map(num).join(' / ')],
+    ['会话 · 群聊 / 私聊',b => pair(b.sessions.group_count,b.sessions.private_count)],
+    ['消息 · 总计 / 24h / 7d',b => [b.messages.total,b.messages.last_24h,b.messages.last_7d].map(num).join(' / ')],
+    ['回复比例',b => rate(b.messages.reply_ratio)],
+    ['24h 链路 / 错误',b => pair(b.traces.calls_24h,b.traces.errors_24h)],
+    ['24h Token',b => num(b.traces.tokens_24h)],
+    ['24h 平均 / p95 延迟',b => pair(b.traces.avg_latency_ms_24h,b.traces.p95_latency_ms_24h,ms)],
+    ['活跃监控任务',b => num(b.watch_jobs_active)], ['反馈',b => num(b.feedback_count)],
+    ['群成员',b => num(b.group_members_count)]
+  ];
+  const rows = entries.map(([metric, measure]) => ({
+    metric, ...Object.fromEntries(bots.map(bot => [bot.channel, measure(bot)]))
+  }));
+  table(parent,rows,[['metric','指标'],...channels.map(([key,name]) => [key,name])]);
+}
+function renderBots(parent, data) {
+  const s = data.summary;
+  const kpiRow = add(parent, 'div', undefined, 'kpis');
+  kpi(kpiRow, {name:'message', label:'消息总量', value:num(s.messages.total), tone:'info',
+    sub:'24h ' + num(s.messages.last_24h) + ' · 7d ' + num(s.messages.last_7d)});
+  kpi(kpiRow, {name:'users', label:'活跃会话', value:num(s.sessions.active_24h), tone:'good',
+    sub:'总计 ' + num(s.sessions.total) + ' · 7d ' + num(s.sessions.active_7d)});
+  kpi(kpiRow, {name:'trace', label:'24h 链路调用', value:num(s.traces.calls_24h), tone:'warn',
+    sub:'错误 ' + num(s.traces.errors_24h) + ' · 错误率 ' + rate(s.traces.error_rate_24h)});
+  kpi(kpiRow, {name:'coins', label:'24h Token', value:num(s.traces.tokens_24h), tone:'neutral',
+    sub:'累计成本 ' + usd(s.traces.cost_usd_total) + ' · 未归属链路 ' +
+      num(s.unattributed_traces_24h)});
+  comparison(panel(parent,'运行与活动对比','panel','全部会话 ID 已脱敏展示'),data.bots);
+  const charts = add(parent,'div',undefined,'grid');
+  const chartLeft = add(charts,'div',undefined,'span-6 stack');
+  activity(chartLeft,'24 小时消息活动',data.hourly_24h);
+  const chartRight = add(charts,'div',undefined,'span-6 stack');
+  activity(chartRight,'7 天消息活动',data.daily_7d,true);
+  const recent = panel(parent,'近期活跃会话','panel','最近 30 个会话，按最近活跃时间排序');
+  const select = add(add(recent.head,'label','通道','toolbar-field'),'select');
+  const options = [['','全部'], ...channels.map(([key,,,label]) => [key,label])];
+  for (const [value,label] of options) add(select,'option',label).value = value;
+  select.value = sessionChannel;
+  const results = add(recent,'div');
+  const render = () => {
+    results.replaceChildren();
+    const rows = data.recent_sessions.filter(row => !sessionChannel || row.channel === sessionChannel);
+    table(results,rows,[
+      ['chat_id_masked','会话 ID'], ['channel','通道',key => badge(channelLabel(key),'info')],
+      ['chat_type','会话类型',key => ({group:'群聊',private:'私聊',feishu:'飞书'})[key]],
+      ['message_count','总计',num], ['user_messages','用户',num],
+      ['assistant_messages','助手',num], ['last_message_at','最近活跃',time]
+    ]);
+  };
+  select.onchange = () => { sessionChannel = select.value; render(); };
+  render();
+}
+const errorColumns = [
+  ['created_at','时间',time], ['channel','通道',channelLabel], ['run_id','Run ID'],
+  ['model','模型'], ['span_name','Span'], ['latency_ms','延迟',ms], ['error_summary','错误摘要']
+];
+const detailFields = {
+  available_mb:['可用内存',size], percent:['使用率',pct], ratio:['每核负载',num],
+  status:['状态',value => botStates[value]?.[0] ?? display(value)], count:['数量',num],
+  last_error:['最近错误',display], rate:['错误率',rate], calls:['调用次数',num],
+  latency_ms:['延迟',ms], run_ids:['运行 ID',value => value.join('、') || blank],
+  age_minutes:['距上次完成',value => value == null ? blank : duration(value * 60)],
+  max_age_minutes:['间隔上限',value => duration(value * 60)],
+  names:['信源',value => value.join('、') || blank],
+  recent_errors:['最近采集错误',value => value.map(record =>
+    [record.name || record.source_id, record.error, record.repo_errors_count || null]
+      .filter(Boolean).join(' · ')).join('；') || blank],
+  name:['端点',display], target_masked:['目标',display],
+  ok:['可连接',yesNo], error:['错误',display], age_hours:['备份年龄',ageHours],
+  size_mb:['大小',size], coverage:['向量覆盖率',rate], searchable_chunks:['可搜索分块',num]
+};
+function renderDiagnostics(parent, data, analytics) {
+  const heading = panel(parent, '问题检测', 'panel',
+    '健康分 ' + num(data.score) + ' · 检查于 ' + time(data.checked_at));
+  const probe = add(heading.head, 'button', '探测外部连通性', 'btn');
+  probe.type = 'button';
+  probe.onclick = async () => {
+    probe.disabled = true;
+    try {
+      await load(['diagnostics?probe=true','analytics'], ([result,llm]) => {
+        lastProbe = {checked_at:result.checked_at, rows:result.probes};
+        draw('diagnostics',target => renderDiagnostics(target,result,llm));
+      }, {remember:false});
+    } finally {
+      probe.disabled = false;
+    }
+  };
+  updateHealth(data);
+  healthPanel(parent, data, {summary: true});
+  categoryCards(parent, data);
+  if (lastProbe) {
+    const block = panel(parent,'端点探测结果','panel','探测时间 ' + time(lastProbe.checked_at));
+    if (lastProbe.rows.length) {
+      table(block,lastProbe.rows,[
+        ['name','端点'],['target_masked','目标'],['ok','状态',ok =>
+          ok ? badge('可连接','good') : badge('连接失败','bad')],
+        ['latency_ms','延迟',ms],['error','错误']
+      ]);
+    } else {
+      add(block,'p','没有配置可探测的端点。','chart-empty');
+    }
+  }
+  const section = panel(parent,'诊断检查','panel',
+    '共 ' + num(data.checks.length) + ' 项检查 · 待处理问题 ' + num(data.issues.length));
+  const segment = add(section.head,'div',undefined,'segments');
+  segment.setAttribute('role','group');
+  segment.setAttribute('aria-label','按严重程度筛选');
+  const cards = add(section,'div',undefined,'checks');
+  const buttons = [];
+  const render = () => {
+    for (const [key,button] of buttons) button.setAttribute('aria-pressed',String(key === severityFilter));
+    cards.replaceChildren();
+    const priority = Object.keys(severities);
+    const checks = data.checks.filter(check => !severityFilter || check.severity === severityFilter)
+      .sort((a,b) => priority.indexOf(a.severity) - priority.indexOf(b.severity));
+    if (!checks.length) add(cards,'p','该严重度下没有检查项。','chart-empty');
+    for (const check of checks) {
+      const [label,tone] = severities[check.severity] ?? mutedState;
+      const card = add(cards,'article',undefined,'card check-card ' + tone);
+      const meta = add(card,'div',undefined,'check-head');
+      pill(meta,label,tone,true);
+      add(meta,'small',categoryLabels[check.category] ?? check.category);
+      add(card,'h4',check.title || check.message);
+      const entries = Object.entries(check.details).map(([key,value]) => {
+        const [name,format] = detailFields[key] ?? [key,display];
+        return [name, value == null ? blank : format(value)];
+      });
+      if (entries.length) metrics(card,entries);
+      if (check.suggestion) add(card,'p',check.suggestion,'issue-suggestion ' + tone);
+    }
+  };
+  for (const [key,[label]] of [['',['全部']],...Object.entries(severities)]) {
+    const button = add(segment,'button',label);
+    button.type = 'button';
+    buttons.push([key,button]);
+    button.onclick = () => { severityFilter = key; render(); };
+  }
+  render();
+  table(panel(parent,'近期异常链路','panel','最近 30 条状态非正常的链路记录'),analytics.recent_errors,errorColumns);
+}
+
+function sparkline(parent, history, key, label, fixedMax) {
+  const card = add(parent,'div',undefined,'card trend-card');
+  const head = add(card,'div',undefined,'res-head');
+  add(head,'span',label,'res-label');
+  const values = history.map(point => point[key]);
+  const format = fixedMax ? pct : num;
+  add(head,'strong',format(values.at(-1)),'res-value');
+  if (!values.some(Number.isFinite)) { add(card,'p',blank,'chart-empty'); return; }
+  const width = 260, height = 84, bottom = 72, padding = 8;
+  const graphic = svg(card,width,height,label);
+  const maximum = fixedMax ?? Math.max(1, ...values.filter(Number.isFinite));
+  for (const tick of [0, .5, 1]) {
+    const y = bottom - tick * (bottom - padding);
+    svgNode(graphic,'line',{x1:padding,x2:width - padding,y1:y,y2:y,class:'gridline'});
+  }
+  let path = '', previous = false, first = null, lastPoint = null;
+  const points = [];
+  const timestamps = history.map(point => Date.parse(point.ts));
+  const span = timestamps.at(-1) - timestamps[0];
+  values.forEach((value,index) => {
+    if (!Number.isFinite(value)) { previous = false; return; }
+    const position = span > 0 ? (timestamps[index] - timestamps[0]) / span : .5;
+    const x = padding + position * (width - 2 * padding);
+    const y = bottom - (bottom - padding) * Math.min(value / maximum, 1);
+    path += (previous ? ' L ' : ' M ') + x + ' ' + y;
+    previous = true;
+    if (first === null) first = x;
+    lastPoint = x;
+    points.push({x,y,value,index});
+  });
+  if (points.length > 1) {
+    svgNode(graphic,'path',{
+      d:path + ' L ' + lastPoint + ' ' + bottom + ' L ' + first + ' ' + bottom + ' Z',
+      fill:'#165DFF', 'fill-opacity':.08, stroke:'none'
+    });
+  }
+  svgNode(graphic,'path',{d:path,fill:'none',stroke:'#165DFF','stroke-width':2,
+    'stroke-linejoin':'round','stroke-linecap':'round'});
+  for (const {x,y,value,index} of points) {
+    const point = svgNode(graphic,'circle',{cx:x,cy:y,r:2.4,fill:'#FFFFFF',stroke:'#165DFF','stroke-width':1.6});
+    svgNode(point,'title',{},time(history[index].ts) + ' · ' + format(value));
+  }
+}
+function storageBreakdown(parent, storage) {
+  const block = panel(parent,'工作区存储分布','panel','按目录统计占用，全部为脱敏相对路径');
+  const entries = [
+    ['xclaw.db',storage.db_size_mb,blank],
+    ['xclaw.db-wal',storage.db_wal_size_mb,blank],
+    ['xclaw.db-shm',storage.db_shm_size_mb,blank],
+    ['vault/',storage.vault_size_mb,num(storage.vault_md_count) + ' 个 Markdown 文件'],
+    ['data/generated/',storage.generated_size_mb,
+      pair(storage.generated_file_count,storage.generated_max_files) + ' 文件 · ' +
+      pair(storage.generated_size_mb,storage.generated_max_total_mb,size) + ' · 配额 ' +
+      pct(storage.generated_quota_percent)],
+    ['data/backups/',storage.backups_size_mb,num(storage.backups_count) + ' 份 · ' +
+      display(storage.latest_backup_name) + ' · ' + time(storage.latest_backup_at) + ' · ' +
+      ageHours(storage.latest_backup_age_hours)],
+    ['tool_outputs/',storage.tool_outputs_size_mb,num(storage.tool_outputs_count) + ' 个文件']
+  ];
+  const total = entries.reduce((sum,[,value]) => sum + (value ?? 0),0);
+  const bar = add(block,'div',undefined,'storage-bar');
+  bar.setAttribute('role','img');
+  bar.setAttribute('aria-label','工作区存储分布，总计 ' + size(total));
+  for (const [index,[name,value]] of entries.entries()) {
+    if (!(total > 0 && value > 0)) continue;
+    const segment = add(bar,'span');
+    segment.style.width = (100 * value / total) + '%';
+    segment.style.backgroundColor = chartColors[index];
+    segment.title = name + ' · ' + size(value);
+  }
+  legend(block,entries.map(([name],index) => [name,name,chartColors[index]]));
+  table(block,entries.map(([name,value,detail]) => ({name,value,detail})),[
+    ['name','位置'], ['value','大小',size], ['detail','详情']
+  ]);
+  const quota = add(block,'div',undefined,'card res-card');
+  quota.style.marginTop = '14px';
+  const quotaHead = add(quota,'div',undefined,'res-head');
+  add(quotaHead,'span','生成文件配额','res-label');
+  add(quotaHead,'strong',pct(storage.generated_quota_percent),'res-value');
+  meter(quota,'生成文件配额',storage.generated_quota_percent);
+}
+function renderHardware(parent, data) {
+  const {host:h,cpu:c,memory:m,disk:d,storage:s,history} = data;
+  const host = panel(parent,'主机信息','panel','采样时间 ' + time(data.collected_at));
+  const hostKpis = add(host,'div',undefined,'kpis');
+  const hostEntries = [
+    ['主机名',h.hostname], ['平台',h.platform], ['Python',h.python_version],
+    ['主机运行时长',duration(h.uptime_seconds)], ['控制台运行时长',duration(h.dashboard_uptime_seconds)],
+    ['控制台 RSS',size(h.dashboard_rss_mb)]
+  ];
+  for (const [label,value] of hostEntries) {
+    const card = add(hostKpis,'div',undefined,'kpi compact');
+    add(card,'span',label,'kpi-label');
+    add(card,'strong',display(value),'kpi-value');
+  }
+  const grid = add(parent,'div',undefined,'res-grid');
+  const cpu = resource(grid,'CPU 与负载',c.cpu_percent,num(c.cores) + ' 核 · 每核负载 ' + num(c.load_ratio));
+  metrics(cpu,[['负载 · 1m / 5m / 15m',[c.load_1m,c.load_5m,c.load_15m].map(num).join(' / ')]]);
+  resource(grid,'主机内存',m.ram_percent,pair(m.ram_used_mb,m.ram_total_mb,size) +
+    ' · 可用 ' + unit(m.ram_available_mb,' MiB'));
+  resource(grid,'交换空间',m.swap_percent,pair(m.swap_used_mb,m.swap_total_mb,size));
+  resource(grid,'容器 Cgroup 内存',m.container_percent,pair(m.container_usage_mb,m.container_limit_mb,size));
+  resource(grid,'工作区磁盘',d.percent,pair(d.used_gb,d.total_gb,value => unit(value,' GiB')) +
+    ' · 空闲 ' + unit(d.free_gb,' GiB'));
+  const trend = panel(parent,'采样趋势','panel',
+    '控制台打开或轮询硬件数据时积累采样，历史点至少间隔 15 秒');
+  const charts = add(trend,'div',undefined,'trend-grid');
+  sparkline(charts,history,'ram_percent','内存 %',100);
+  sparkline(charts,history,'swap_percent','Swap %',100);
+  sparkline(charts,history,'cpu_percent','CPU %',100);
+  sparkline(charts,history,'load_1m','1 分钟负载');
+  storageBreakdown(parent,s);
+}
+
+function renderAnalytics(parent, data) {
+  const s = data.summary;
+  const overallRate = s.calls_total ? s.errors_total / s.calls_total : 0;
+  const cards = add(parent,'div',undefined,'grid');
+  const day = panel(add(cards,'div',undefined,'span-6'),'最近 24 小时','panel');
+  const dayKpis = add(day,'div',undefined,'kpis');
+  dayKpis.style.gridTemplateColumns = 'repeat(auto-fit, minmax(9rem, 1fr))';
+  kpi(dayKpis,{name:'trace',label:'调用次数',value:num(s.calls_24h),tone:'info',sub:'错误率 ' + rate(s.error_rate_24h)});
+  kpi(dayKpis,{name:'clock',label:'p95 延迟',value:ms(s.p95_latency_ms_24h),tone:'warn',sub:'平均 ' + ms(s.avg_latency_ms_24h)});
+  kpi(dayKpis,{name:'coins',label:'总 Token',value:num(s.tokens_24h),tone:'neutral',sub:'成本 ' + usd(s.cost_usd_24h)});
+  const total = panel(add(cards,'div',undefined,'span-6'),'累计','panel');
+  const totalKpis = add(total,'div',undefined,'kpis');
+  totalKpis.style.gridTemplateColumns = 'repeat(auto-fit, minmax(9rem, 1fr))';
+  kpi(totalKpis,{name:'trace',label:'调用次数',value:num(s.calls_total),tone:'info',sub:'错误率 ' + rate(overallRate)});
+  kpi(totalKpis,{name:'clock',label:'p95 延迟',value:ms(s.p95_latency_ms_total),tone:'warn',sub:'错误 ' + num(s.errors_total)});
+  kpi(totalKpis,{name:'coins',label:'总 Token',value:num(s.tokens_total),tone:'neutral',sub:'成本 ' + usd(s.cost_usd_total)});
+  const trends = add(parent,'div',undefined,'grid');
+  bars(panel(add(trends,'div',undefined,'span-6'),'7 天调用与错误 · UTC'),data.daily_7d,
+    [['calls','调用','#165DFF'],['errors','错误','#EF4444']],dayLabel,'7 天每日调用与错误');
+  bars(panel(add(trends,'div',undefined,'span-6'),'7 天 Token 用量 · UTC'),data.daily_7d,
+    [['tokens','Token','#7C3AED']],dayLabel,'7 天每日 Token 用量');
+  table(panel(parent,'模型与 Span 性能'),data.by_model,[
+    ['model','模型'],['span_name','Span'],['calls','累计调用',num],['calls_24h','24h 调用',num],
+    ['error_rate','累计错误率',rate],['avg_latency_ms','平均延迟',ms],['p95_latency_ms','p95 延迟',ms],
+    ['max_latency_ms','最大延迟',ms],['prompt_tokens','输入 Token',num],
+    ['completion_tokens','输出 Token',num],['total_tokens','总 Token',num],['cost_usd','成本 USD',usd]
+  ]);
+  table(panel(parent,'最近错误链路','panel','最近 30 条状态非正常的链路记录'),data.recent_errors,errorColumns);
+}
+
+const viewMeta = {
+  monitor:['监控中心','实时监控'], bots:['三机器人','实时监控'], diagnostics:['问题检测','实时监控'],
+  hardware:['硬件与存储','实时监控'], analytics:['模型与成本','智能分析'], overview:['工作区','工作区与运维'],
+  runs:['流水线','工作区与运维'], traces:['链路追踪','工作区与运维'], documents:['知识库','工作区与运维'],
+  jobs:['Scheduled Jobs','工作区与运维']
+};
+function draw(name, render) {
+  const focused = document.activeElement;
+  const nav = document.querySelector('[data-view="' + name + '"]');
+  const focusFallback = view.contains(focused);
+  const fragment = document.createDocumentFragment();
+  render(fragment);
+  view.replaceChildren(fragment);
+  if (focusFallback) nav.focus({preventScroll:true});
+}
+const monitoring = {
+  monitor:['snapshot',monitor],
+  bots:['bots',renderBots],
+  diagnostics:[['diagnostics','analytics'],(parent,[data,llm]) => renderDiagnostics(parent,data,llm)],
+  hardware:['hardware',renderHardware],
+  analytics:['analytics',renderAnalytics],
+  overview:['overview',renderOverview]
+};
+function refreshMonitoring(name, automatic = false) {
+  const [paths,render] = monitoring[name];
+  return load(paths,data => draw(name,parent => render(parent,data)),{automatic,remember:false});
+}
+
+function renderOverview(parent, data) {
+  const statusLabels = {new:'新增', deduped:'去重', filtered:'已过滤', synthesized:'已合成', failed:'失败'};
+  const feedbackLabels = {like:'点赞', dislike:'点踩', bookmark:'收藏'};
+  const labelOf = (map, key) => map[key] ?? key;
+  const groups = [
+    ['存储与索引', {信源:data.sources_count, 聚类:data.clusters_count, 分块:data.chunks_count,
+      '向量覆盖率':pair(data.embedded_chunks,data.searchable_chunks) + ' · ' + rate(data.vector_coverage)}],
+    ['原始条目状态',Object.fromEntries(Object.entries(data.raw_items)
+      .map(([key,value]) => [labelOf(statusLabels,key),value]))],
+    ['知识库层级',data.documents],
+    ['链路用量', {链路:data.traces_count, Token:data.tokens, '已知成本 USD':usd(data.cost_usd),
+      '未定价调用':data.unpriced_calls}],
+    ['助手活动', {'监控任务 · 启用 / 总计':pair(data.watch_jobs_active,data.watch_jobs_total),
+      '聊天会话':data.chat_sessions_count, '聊天消息':data.chat_messages_count,
+      '自定义信源':data.custom_sources_count, '用户记忆':data.user_memories_count,
+      'Manual Ingests':data.manual_ingests_count}],
+    ['反馈',Object.fromEntries(Object.entries(data.feedback)
+      .map(([key,value]) => [labelOf(feedbackLabels,key),value]))]
+  ];
+  for (const [title,values] of groups) {
+    const block = panel(parent,title);
+    const grid = add(block,'div',undefined,'kpis');
+    grid.style.gridTemplateColumns = 'repeat(auto-fit, minmax(10rem, 1fr))';
+    for (const [label,value] of Object.entries(values)) {
+      const card = add(grid,'div',undefined,'kpi');
+      add(card,'span',label,'kpi-label');
+      add(card,'strong',typeof value === 'number' ? num(value) : display(value),'kpi-value');
+    }
+  }
+  table(panel(parent,'信源'),data.by_source,[
+    ['name','信源'],['type','类型'],['enabled','已启用',yesNo],
+    ['item_count','条目',num],['last_fetched_at','最后采集',time]
+  ]);
+}
+const spanColumns = [
+  ['created_at','时间',time],['run_id','Run ID'],['span_name','Span'],['model','模型'],
+  ['status','状态'],['latency_ms','延迟',ms],['prompt_tokens','输入',num],
+  ['completion_tokens','输出',num],['cost_usd','成本 USD',usd],['metadata','元数据']
+];
+const docColumns = [
+  ['title','标题'],['doc_tier','层级'],['published_at','发布时间',time],['summary','摘要']
+];
+function details(path, render, title) {
+  detailOpen = true;
+  load(path,data => {
+    view.replaceChildren();
+    if (title) setPageTitle(title);
+    render(data);
   });
 }
+function openDocument(row) {
+  details('documents/' + encoded(row.doc_id) + '?include_inbox=' + (row.doc_tier === 'inbox'), doc => {
+    const heading = panel(view, doc.title, 'panel');
+    const back = add(heading.head,'button','返回知识库','btn');
+    back.type = 'button';
+    back.onclick = () => selectView('documents');
+    add(view,'p',[doc.doc_tier,doc.doc_id,time(doc.published_at),doc.source_url]
+      .filter(Boolean).join(' · '),'muted');
+    add(view,'pre',display(doc.body_markdown));
+  }, row.title);
+}
 const pages = {
-  overview() {
-    load('overview', data => {
-      add(view,'h2','Workspace overview');
-      const groups = [
-        ['Storage', {Sources:data.sources_count, Clusters:data.clusters_count, Chunks:data.chunks_count,
-          'Vector coverage': data.embedded_chunks + ' / ' + data.searchable_chunks +
-          ' (' + (100 * data.vector_coverage).toFixed(1) + '%)'}],
-        ['Raw items by state',data.raw_items], ['Documents by tier',data.documents],
-        ['Trace usage', {Traces:data.traces_count, Tokens:data.tokens,
-          'Known cost (USD)':data.cost_usd.toFixed(4), 'Unpriced calls':data.unpriced_calls}],
-        ['Assistant activity', {'Active Jobs':data.watch_jobs_active + ' / ' + data.watch_jobs_total,
-          'Chat Sessions':data.chat_sessions_count, 'Chat Messages':data.chat_messages_count,
-          'Custom Sources':data.custom_sources_count, Memories:data.user_memories_count,
-          'Manual Ingests':data.manual_ingests_count}],
-        ['Feedback',data.feedback]
-      ];
-      for (const [title, items] of groups) {
-        add(view,'h3',title);
-        const cards = add(view,'div'); cards.className = 'cards';
-        for (const [label,value] of Object.entries(items)) {
-          const card = add(cards,'div',label); card.className = 'card'; add(card,'strong',value);
-        }
-      }
-      add(view,'h3','Sources');
-      table(view,data.by_source,[['name','Source'],['type','Type'],['enabled','Enabled'],
-        ['item_count','Items'],['last_fetched_at','Last fetched']]);
-    });
-  },
   jobs() {
-    add(view,'h2','Scheduled Jobs');
-    load('jobs', rows => table(view,rows,[['id','ID'],['title','Title'],['kind','Kind'],
-      ['schedule_kind','Frequency'],['schedule_value','Schedule'],['timezone','Time zone'],
-      ['enabled','Enabled'],['next_run_at','Next run'],['last_run_at','Last run'],
-      ['chat_id_masked','Chat'],['created_at','Created']]));
+    const results = add(view,'div');
+    load('jobs',rows => {
+      results.replaceChildren();
+      table(panel(results,'Scheduled Jobs','panel','共 ' + num(rows.length) + ' 条任务，会话 ID 已脱敏'),rows,[
+        ['id','ID'],['title','标题'],['kind','类型'],['schedule_kind','频率'],
+        ['schedule_value','计划'],['timezone','时区'],['enabled','已启用',yesNo],
+        ['next_run_at','下次运行',time],['last_run_at','上次运行',time],
+        ['chat_id_masked','会话'],['created_at','创建时间',time]
+      ]);
+    });
   },
   runs() {
-    add(view,'h2','Pipeline runs');
-    load('runs', rows => table(view,rows,[['run_id','Run'],['pipeline_type','Pipeline'],
-      ['status','Status'],['started_at','Started'],['finished_at','Finished'],['stats','Stats']],
-      row => details('runs/' + encoded(row.run_id), data => {
-        add(view,'button','Back to runs').onclick = () => selectView('runs');
-        add(view,'h2',data.run.run_id);
-        add(view,'pre',JSON.stringify(data.run,null,2));
-        add(view,'h3','Checkpoints');
-        table(view,data.checkpoints,[['step_name','Step'],['created_at','Time'],['state','State']]);
-        add(view,'h3','Trace timeline'); table(view,data.traces,spanColumns);
-      })));
+    const results = add(view,'div');
+    load('runs',rows => {
+      results.replaceChildren();
+      table(panel(results,'流水线','panel','点击 Run ID 查看检查点与链路时间线'),rows,[
+        ['run_id','Run ID'],['pipeline_type','流水线'],['status','状态'],
+        ['started_at','开始',time],['finished_at','结束',time],['stats','统计']
+      ],row => details('runs/' + encoded(row.run_id),data => {
+        const heading = panel(view,data.run.run_id,'panel');
+        const back = add(heading.head,'button','返回流水线','btn');
+        back.type = 'button';
+        back.onclick = () => selectView('runs');
+        const run = data.run;
+        metrics(panel(view,'运行详情'),[
+          ['流水线',run.pipeline_type],['状态',run.status],['开始',time(run.started_at)],
+          ['结束',time(run.finished_at)],['统计',JSON.stringify(run.stats)]
+        ]);
+        table(panel(view,'检查点'),data.checkpoints,[
+          ['step_name','步骤'],['created_at','时间',time],['state','状态']
+        ]);
+        table(panel(view,'链路时间线'),data.traces,spanColumns);
+      }, row.run_id));
+    });
   },
   traces() {
-    add(view,'h2','Traces');
-    let results;
-    const refresh = params => load('traces?' + params, rows => {
-      results.replaceChildren(); table(results,rows,spanColumns);
+    const block = panel(view,'链路追踪','panel','按 Run ID、Span、模型或状态筛选');
+    const refresh = params => load('traces?' + params,rows => {
+      results.replaceChildren();
+      table(results,rows,spanColumns);
     });
-    filters(['run_id','span_name','model','status','limit'].map(name => ({
-      name, label:name.replaceAll('_',' '), type:name === 'limit' ? 'number' : 'text',
-      value:name === 'limit' ? '100' : ''
-    })),'Filter',refresh);
-    results = add(view,'div'); refresh('');
+    filters(block,[
+      {name:'run_id',label:'Run ID'},{name:'span_name',label:'Span'},{name:'model',label:'模型'},
+      {name:'status',label:'状态'},{name:'limit',label:'条数',type:'number',value:'100'}
+    ],'筛选',refresh);
+    const results = add(block,'div');
+    refresh('');
   },
   documents() {
-    add(view,'h2','Knowledge base');
-    let results;
-    const refresh = (params, offset = 0) => {
+    const pageSize = 100;
+    const browse = (params, offset = 0) => {
       params = new URLSearchParams(params);
-      params.set('limit', 100); params.set('offset', offset);
-      load('documents?' + params, rows => {
-        results.replaceChildren(); table(results,rows,docColumns,openDocument);
-        const controls = add(results,'p');
-        const previous = add(controls,'button','Previous'); previous.disabled = offset === 0;
-        previous.onclick = () => refresh(params, offset - 100);
-        const next = add(controls,'button','Next'); next.disabled = rows.length < 100;
-        next.onclick = () => refresh(params, offset + 100);
+      params.set('limit',pageSize); params.set('offset',offset);
+      load('documents?' + params,rows => {
+        results.replaceChildren();
+        table(results,rows,docColumns,openDocument);
+        const controls = add(results,'div',undefined,'actions');
+        const previous = add(controls,'button','上一页','btn'); previous.type = 'button';
+        previous.disabled = offset === 0;
+        previous.onclick = () => browse(params,offset - pageSize);
+        add(controls,'span','第 ' + num(offset / pageSize + 1) + ' 页 · 本页 ' + num(rows.length) + ' 条','eyebrow');
+        const next = add(controls,'button','下一页','btn'); next.type = 'button';
+        next.disabled = rows.length < pageSize;
+        next.onclick = () => browse(params,offset + pageSize);
       });
     };
-    filters([{name:'doc_tier',label:'Tier',choices:[['','All'],['note','Note'],['digest','Digest'],
-      ['inbox','Inbox']]},{name:'include_inbox',label:'Include inbox',type:'checkbox',value:'true'}],
-      'Browse', params => refresh(params));
-    filters([{name:'q',label:'Search'},{name:'mode',label:'Mode',choices:[['hybrid','Hybrid'],
-      ['bm25','BM25']]}], 'Search', params => load('search?' + params, rows => {
+    const block = panel(view,'知识库','panel','分层浏览或使用 Hybrid / BM25 检索，点击标题阅读正文');
+    filters(block,[
+      {name:'doc_tier',label:'层级',choices:[['','全部'],['note','Note'],['digest','Digest'],['inbox','Inbox']]},
+      {name:'include_inbox',label:'包含 Inbox',type:'checkbox',value:'true'}
+    ],'浏览',params => browse(params));
+    filters(block,[
+      {name:'q',label:'关键词'},{name:'mode',label:'模式',choices:[['hybrid','Hybrid'],['bm25','BM25']]}
+    ],'搜索',params => load('search?' + params,rows => {
       results.replaceChildren();
-      table(results,rows,[['title','Title'],['score','Score'],['content','Excerpt']],openDocument);
+      table(results,rows,[['title','标题'],['score','得分',num],['content','摘要']],openDocument);
     }));
-    results = add(view,'div'); refresh('');
+    const results = add(block,'div');
+    browse('');
   }
 };
-function selectView(name) {
-  ++requestId; current = name; view.replaceChildren();
-  document.querySelectorAll('nav button').forEach(button =>
-    button.setAttribute('aria-current', String(button.dataset.view === name)));
-  pages[name]();
+function closeDrawer() {
+  document.body.classList.remove('drawer-open');
+  document.querySelector('#menu-toggle').setAttribute('aria-expanded','false');
 }
-document.querySelectorAll('nav button').forEach(button =>
+function selectView(name) {
+  ++requestId;
+  pending = false;
+  current = name;
+  retry = undefined;
+  detailOpen = false;
+  view.replaceChildren();
+  const [title, group] = viewMeta[name] ?? [name, ''];
+  setPageTitle(title, group);
+  document.querySelectorAll('[data-view]').forEach(button =>
+    button.setAttribute('aria-current',String(button.dataset.view === name)));
+  closeDrawer();
+  if (Object.hasOwn(monitoring,name)) refreshMonitoring(name);
+  else pages[name]();
+}
+function isEditing() {
+  if (detailOpen) return true;
+  const active = document.activeElement;
+  if (!active || active === document.body) return false;
+  return view.contains(active) || document.querySelector('#auth').contains(active) ||
+    active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA';
+}
+function resetTimer() {
+  clearInterval(timer);
+  const seconds = Number(intervalBox.value);
+  if (seconds > 0) timer = setInterval(() => {
+    if (pending || document.hidden || isEditing()) return;
+    if (Object.hasOwn(monitoring,current)) refreshMonitoring(current,true);
+  },seconds * 1000);
+}
+document.querySelectorAll('[data-view]').forEach(button =>
   button.onclick = () => selectView(button.dataset.view));
-document.querySelector('#auth').onsubmit = event => {
-  event.preventDefault(); token = tokenBox.value; selectView(current);
+const app = document.querySelector('.app');
+const sidebarCollapse = document.querySelector('#sidebar-collapse');
+const sidebarPreference = 'xclaw-sidebar-collapsed';
+function setSidebarCollapsed(collapsed) {
+  app.classList.toggle('sidebar-collapsed', collapsed);
+  const label = collapsed ? '展开侧边栏' : '收起侧边栏';
+  sidebarCollapse.setAttribute('aria-expanded', String(!collapsed));
+  sidebarCollapse.setAttribute('aria-label', label);
+  sidebarCollapse.title = label;
+}
+try {
+  setSidebarCollapsed(localStorage.getItem(sidebarPreference) === 'true');
+} catch {}
+sidebarCollapse.onclick = () => {
+  const collapsed = !app.classList.contains('sidebar-collapsed');
+  setSidebarCollapsed(collapsed);
+  try {
+    localStorage.setItem(sidebarPreference, String(collapsed));
+  } catch {}
 };
+document.querySelector('#menu-toggle').onclick = () => {
+  const open = document.body.classList.toggle('drawer-open');
+  document.querySelector('#menu-toggle').setAttribute('aria-expanded',String(open));
+};
+document.querySelector('#scrim').onclick = closeDrawer;
+document.querySelector('#health-pill').onclick = () => selectView('diagnostics');
+document.querySelector('#side-health').onclick = () => selectView('diagnostics');
+document.querySelector('#auth').onsubmit = event => {
+  event.preventDefault();
+  token = tokenBox.value;
+  lastProbe = undefined;
+  updateHealth();
+  selectView(current);
+};
+document.querySelector('#refresh').onclick = () => {
+  if (pending) return;
+  if (Object.hasOwn(monitoring,current)) refreshMonitoring(current);
+  else retry?.();
+};
+document.querySelector('#export').onclick = async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const data = await api('snapshot');
+    const stamp = (data.generated_at || new Date().toISOString()).replace(/[^0-9TZ.-]/g,'-');
+    const blob = new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const anchor = add(document.body,'a');
+    anchor.href = url;
+    anchor.download = 'xclaw-monitor-snapshot-' + stamp + '.json';
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url),1000);
+  } catch (error) {
+    notice.hidden = false;
+    notice.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+intervalBox.onchange = resetTimer;
 selectView(current);
+resetTimer();
 </script>
+</body>
 </html>

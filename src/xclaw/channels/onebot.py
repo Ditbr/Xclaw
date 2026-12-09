@@ -44,6 +44,7 @@ from xclaw.channels.qq import (
 )
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
+from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.pipeline.ingest import _fetch
@@ -728,17 +729,21 @@ class OneBotService:
 class OneBotWebSocketClient:
     def __init__(
         self, settings: Settings, actions: OneBotActionClient, service: OneBotService,
+        *, reporter: BotRuntimeReporter | None = None,
     ) -> None:
         self._url = _websocket_url(settings.onebot_ws_url)
         self._token = settings.onebot_access_token.strip()
         self._actions = actions
         self._service = service
+        self._reporter = reporter
         self._event_tasks: set[asyncio.Task[None]] = set()
 
     async def _handle_event(self, frame: dict[str, Any]) -> None:
         try:
             await self._service.handle_event(frame)
-        except Exception:
+        except Exception as error:
+            if self._reporter is not None:
+                self._reporter.record_error(error)
             logger.exception("OneBot message processing failed")
 
     async def _connect_once(self, connect: Callable[..., Any]) -> None:
@@ -749,6 +754,8 @@ class OneBotWebSocketClient:
         ) as socket:
             logger.info("OneBot WebSocket connected")
             self._actions.attach(socket)
+            if self._reporter is not None:
+                self._reporter.mark_connected()
             try:
                 async for message in socket:
                     try:
@@ -778,10 +785,17 @@ class OneBotWebSocketClient:
         try:
             while True:
                 started = loop.time()
+                if self._reporter is not None:
+                    self._reporter.mark_connecting()
                 try:
                     await self._connect_once(connect)
                 except (OSError, TimeoutError, WebSocketException, ValueError) as error:
                     logger.warning("OneBot WebSocket disconnected (%s)", type(error).__name__)
+                    if self._reporter is not None:
+                        self._reporter.mark_disconnected(type(error).__name__)
+                else:
+                    if self._reporter is not None:
+                        self._reporter.mark_disconnected()
                 if loop.time() - started >= 30:
                     delay = 1
                 logger.info("Reconnecting OneBot WebSocket in %s second(s)", delay)
@@ -813,6 +827,10 @@ async def _serve_onebot(
     settings: Settings, db: Database, vault: MarkdownVault, heartbeat: Heartbeat | None,
     interval_minutes: int | None, connect: Callable[..., Any],
 ) -> None:
+    reporter = BotRuntimeReporter(
+        settings.data_dir, "onebot", mode=settings.onebot_mode,
+        with_heartbeat=heartbeat is not None,
+    )
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     assert task is not None
@@ -841,9 +859,13 @@ async def _serve_onebot(
                 download_timeout=min(settings.http_timeout_seconds, _ACTION_TIMEOUT),
             )
             service = OneBotService(db, settings, messenger, vault=vault, embed_provider=provider)
-            gateway = OneBotWebSocketClient(settings, actions, service)
+            service._service.attach_reporter(reporter)
+            gateway = OneBotWebSocketClient(settings, actions, service, reporter=reporter)
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(gateway.run_forever(connect=connect))
+                tasks.create_task(reporter.run_forever(
+                    lambda: len(gateway._event_tasks) + len(service._service._background_tasks),
+                ))
                 tasks.create_task(service._service._watch_scheduler.run_forever())
                 if heartbeat is not None:
                     interval = interval_minutes or settings.heartbeat_interval_minutes
@@ -856,6 +878,9 @@ async def _serve_onebot(
         if not stopping:
             raise
     finally:
+        reporter.mark_offline()
+        reporter.set_active_tasks(0)
+        reporter.flush()
         for sig, previous in handlers.items():
             loop.remove_signal_handler(sig)
             signal.signal(sig, previous)

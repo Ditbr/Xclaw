@@ -34,6 +34,7 @@ from xclaw.channels.math_format import (
 )
 from xclaw.config import QQ_DIGEST_CHAT_KEY, QQ_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
+from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.pipeline.ingest import (
@@ -744,10 +745,12 @@ class QQWebSocketClient:
         service: QQBotService,
         *,
         api_base: str = QQ_API_BASE,
+        reporter: BotRuntimeReporter | None = None,
     ) -> None:
         self._tokens = tokens
         self._client = client
         self._service = service
+        self._reporter = reporter
         self._api_base = api_base
         self._session_id = ""
         self._last_seq: int | None = None
@@ -777,7 +780,9 @@ class QQWebSocketClient:
     async def _handle_event(self, event_type: str, payload: dict[str, Any]) -> None:
         try:
             await self._service.handle_event(event_type, payload)
-        except Exception:
+        except Exception as error:
+            if self._reporter is not None:
+                self._reporter.record_error(error)
             logger.exception("QQ message processing failed")
 
     def _dispatch(self, frame: dict[str, Any]) -> None:
@@ -790,9 +795,13 @@ class QQWebSocketClient:
         if event_type == "READY":
             self._session_id = _string(payload.get("session_id"))
             self._retry_delay = 1
+            if self._reporter is not None:
+                self._reporter.mark_connected()
             logger.info("QQ gateway ready")
         elif event_type == "RESUMED":
             self._retry_delay = 1
+            if self._reporter is not None:
+                self._reporter.mark_connected()
             logger.info("QQ gateway resumed")
         elif isinstance(event_type, str) and event_type in _MESSAGE_TYPES:
             task = asyncio.create_task(self._handle_event(event_type, payload))
@@ -875,6 +884,8 @@ class QQWebSocketClient:
 
         try:
             while True:
+                if self._reporter is not None:
+                    self._reporter.mark_connecting()
                 try:
                     await self._connect_once(connect)
                 except ConnectionClosed as error:
@@ -882,13 +893,22 @@ class QQWebSocketClient:
                     if code in {4006, 4007, 4009} or (code is not None and 4900 <= code <= 4913):
                         self._reset_session()
                     logger.warning("QQ gateway closed (code %s)", code)
+                    if self._reporter is not None:
+                        self._reporter.mark_disconnected(f"QQ gateway closed (code {code})")
                 except QQRequestError as error:
                     logger.warning("%s", error)
+                    if self._reporter is not None:
+                        self._reporter.mark_disconnected(str(error))
                 except (
                     OSError, TimeoutError, WebSocketException,
                     ValueError, TypeError, KeyError, OverflowError,
                 ) as error:
                     logger.warning("QQ gateway disconnected (%s)", type(error).__name__)
+                    if self._reporter is not None:
+                        self._reporter.mark_disconnected(type(error).__name__)
+                else:
+                    if self._reporter is not None:
+                        self._reporter.mark_disconnected()
                 delay = self._retry_delay
                 self._retry_delay = min(delay * 2, 30)
                 await asyncio.sleep(delay)
@@ -909,7 +929,8 @@ async def _run_heartbeat(
                 await asyncio.to_thread(service.push_digest, result)
             elif result.source_errors:
                 await asyncio.to_thread(service.push_source_alerts, result)
-        except Exception:
+        except Exception as error:
+            service._record_error(error)
             logger.exception("%s digest delivery failed for run %s", channel_name, result.run_id)
 
     while True:
@@ -934,6 +955,10 @@ async def _serve_qq(
     interval_minutes: int | None,
     connect: Callable[..., Any],
 ) -> None:
+    reporter = BotRuntimeReporter(
+        settings.data_dir, "qq", mode="sandbox" if settings.qq_sandbox else "full",
+        with_heartbeat=heartbeat is not None,
+    )
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     assert task is not None
@@ -968,9 +993,15 @@ async def _serve_qq(
                 service = QQBotService(
                     db, settings, messenger, embed_provider=provider, vault=vault,
                 )
-                gateway = QQWebSocketClient(tokens, client, service, api_base=api_base)
+                service._service.attach_reporter(reporter)
+                gateway = QQWebSocketClient(
+                    tokens, client, service, api_base=api_base, reporter=reporter,
+                )
                 async with asyncio.TaskGroup() as tasks:
                     tasks.create_task(gateway.run_forever(connect=connect))
+                    tasks.create_task(reporter.run_forever(
+                        lambda: len(gateway._event_tasks) + len(service._service._background_tasks),
+                    ))
                     tasks.create_task(service._service._watch_scheduler.run_forever())
                     if heartbeat is not None:
                         interval = interval_minutes or settings.heartbeat_interval_minutes
@@ -979,6 +1010,9 @@ async def _serve_qq(
         if received_signal is None:
             raise
     finally:
+        reporter.mark_offline()
+        reporter.set_active_tasks(0)
+        reporter.flush()
         for sig, previous in handlers.items():
             loop.remove_signal_handler(sig)
             signal.signal(sig, previous)
