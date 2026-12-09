@@ -284,16 +284,19 @@ def _trace_rollups(
                    cost_usd, latency_ms
             FROM traces
         ), ranked AS (
-            SELECT channel, latency_ms, recent,
+            SELECT channel, latency_ms, recent, failed,
                    ROW_NUMBER() OVER (PARTITION BY channel ORDER BY latency_ms) AS total_rank,
                    COUNT(*) OVER (PARTITION BY channel) AS total_count,
-                   ROW_NUMBER() OVER (PARTITION BY channel, recent ORDER BY latency_ms) AS rank,
-                   COUNT(*) OVER (PARTITION BY channel, recent) AS n
+                   ROW_NUMBER() OVER (
+                       PARTITION BY channel, recent, failed ORDER BY latency_ms
+                   ) AS rank,
+                   COUNT(*) OVER (PARTITION BY channel, recent, failed) AS n
             FROM base WHERE latency_ms IS NOT NULL AND (:include_total_p95 OR recent)
         ), percentiles AS (
             SELECT channel,
-                   MAX(latency_ms) FILTER (WHERE recent AND rank = (95 * n + 99) / 100)
-                       AS p95_latency_ms_24h,
+                   MAX(latency_ms) FILTER (
+                       WHERE recent AND NOT failed AND rank = (95 * n + 99) / 100
+                   ) AS p95_latency_ms_24h,
                    MAX(latency_ms) FILTER (WHERE total_rank = (95 * total_count + 99) / 100)
                        AS p95_latency_ms_total
             FROM ranked GROUP BY channel

@@ -75,6 +75,7 @@ class ModelRouter:
     def __init__(self, settings: Settings, db: Database) -> None:
         self._db = db
         self._timeout = settings.llm_timeout_seconds
+        self._max_retries = settings.llm_max_retries
         self._proxy_url = settings.llm_proxy_url.strip()
         self._models: dict[ModelTier, ModelConfig] = {
             "fast": ModelConfig(
@@ -136,7 +137,7 @@ class ModelRouter:
                 api_key=config.api_key.strip(),
                 base_url=config.base_url,
                 timeout=self._timeout,
-                max_retries=2,
+                max_retries=self._max_retries,
                 **http_options,
             )
             if not self._proxy_url:

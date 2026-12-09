@@ -44,12 +44,14 @@ class Settings(BaseSettings):
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None
     dashboard_token: str = ""
+    dashboard_llm_p95_warning_ms: float = Field(default=90_000.0, gt=0, allow_inf_nan=False)
     generated_artifact_max_age_days: int = Field(default=14, ge=1)
     generated_artifact_max_files: int = Field(default=50, ge=1)
     generated_artifact_max_total_mb: int = Field(default=100, ge=1)
 
     # LLM routing (OpenAI-compatible)
     llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    llm_max_retries: int = Field(default=1, ge=0, le=5)
     llm_proxy_url: str = Field(default="", repr=False)
     l1_base_url: str = "https://api.deepseek.com/v1"
     l1_api_key: str = ""
@@ -82,6 +84,7 @@ class Settings(BaseSettings):
     dedup_similarity_threshold: float = Field(default=0.86, gt=0, le=1)
     dedup_window_days: int = Field(default=7, ge=1)
     l1_min_score: float = Field(default=6.5, ge=0, le=10)
+    l1_concurrency: int = Field(default=2, ge=1, le=16)
     l2_max_items: int = Field(default=8, ge=1)
     l2_candidate_window_days: int = Field(default=30, ge=1)
     heartbeat_interval_minutes: int = Field(default=360, ge=1)

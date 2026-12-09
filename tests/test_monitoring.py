@@ -526,8 +526,9 @@ def test_healthy_diagnostics(db, settings, diagnostic_inputs):
         (("bots", "bots", 0, "traces", "calls_24h"), 2, "feishu_llm_errors", "skipped"),
         (("llm", "summary", "error_rate_24h"), 0.1, "llm_errors", "warning"),
         (("llm", "summary", "error_rate_24h"), 0.25, "llm_errors", "critical"),
-        (("llm", "summary", "p95_latency_ms_24h"), 30001, "llm_latency", "warning"),
-        (("llm", "summary", "p95_latency_ms_24h"), 30000, "llm_latency", "passed"),
+        (("llm", "summary", "p95_latency_ms_24h"), 90_001, "llm_latency", "warning"),
+        (("llm", "summary", "p95_latency_ms_24h"), 90_000, "llm_latency", "passed"),
+        (("llm", "summary", "p95_latency_ms_24h"), None, "llm_latency", "skipped"),
         (("pipeline", "stuck_runs"), [{"run_id": "stuck"}], "stuck_runs", "warning"),
         (("pipeline", "latest_completed_run"), None, "heartbeat_freshness", "info"),
         (
@@ -560,6 +561,19 @@ def test_diagnostic_thresholds(db, settings, diagnostic_inputs, path, value, che
     assert result["score"] == 100 - penalty
     assert result["issues"] == ([checks[check_id]] if penalty else [])
     assert result["status"] == (severity if severity in {"critical", "warning"} else "healthy")
+
+
+def test_diagnostic_llm_latency_threshold_override(db, settings, diagnostic_inputs, monkeypatch):
+    monkeypatch.setenv("XCLAW_DASHBOARD_LLM_P95_WARNING_MS", "45000.5")
+    overridden_settings = Settings(
+        _env_file=None, **settings.model_dump(exclude={"dashboard_llm_p95_warning_ms"})
+    )
+    diagnostic_inputs["llm"]["summary"]["p95_latency_ms_24h"] = 50_000
+
+    result = diagnostic_result(db, overridden_settings, diagnostic_inputs)
+    [issue] = result["issues"]
+    assert issue["id"] == "llm_latency" and issue["severity"] == "warning"
+    assert issue["details"] == {"latency_ms": 50_000, "threshold_ms": 45_000.5}
 
 
 async def accept_probe(reader, writer):
@@ -694,7 +708,7 @@ def test_bot_analytics_attribution_windows_and_privacy(db, settings):
     assert [bots[name]["group_members_count"] for name in ids] == [0, 2, 1]
     assert [bots[name]["feedback_count"] for name in ids] == [1, 2, 3]
     assert [bots[name]["watch_jobs_active"] for name in ids] == [1, 1, 1]
-    assert [bots[name]["traces"]["p95_latency_ms_24h"] for name in ids] == [10, 20, 30]
+    assert [bots[name]["traces"]["p95_latency_ms_24h"] for name in ids] == [10, 20, None]
     assert bots["onebot"]["traces"]["error_rate_24h"] == 1
     assert bots["onebot"]["traces"]["tokens_24h"] == 12
     assert bots["qq"]["sessions"]["group_count"] == bots["onebot"]["sessions"]["private_count"] == 1
@@ -813,6 +827,24 @@ def test_llm_analytics_rollups_percentiles_and_redacted_errors(db):
         "Bearer [redacted] at [url redacted]"
     )
     assert "meta_json" not in error and credential not in json.dumps(data)
+
+
+def test_llm_analytics_recent_p95_uses_only_successful_calls(db):
+    trace(db, "older-success", NOW - timedelta(days=2), 80_000)
+    trace(db, "timeout", NOW, 240_000, status="error", error="APITimeoutError")
+    trace(db, "invalid-output", NOW, 180_000, status="invalid_output")
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert summary["p95_latency_ms_24h"] is None
+
+    for latency in (1_000, 2_000, 3_000):
+        trace(db, "recent-success", NOW, latency)
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert summary["p95_latency_ms_24h"] == 3_000
+    assert summary["p95_latency_ms_total"] == 240_000
+    assert summary["errors_24h"] == 2
+    assert summary["error_rate_24h"] == pytest.approx(0.4)
 
 
 def test_pipeline_health_with_database_records(db, settings):

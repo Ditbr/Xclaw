@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -178,6 +179,36 @@ async def test_l1_filters_selects_and_isolates_invalid_outputs(
     )
     assert resumed.selected_cluster_ids == result.selected_cluster_ids
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+async def test_l1_limits_concurrent_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, concurrency: int
+) -> None:
+    pytest.importorskip("openai")
+    db = Database(tmp_path / "db.sqlite")
+    db.init_schema()
+    for index in range(5):
+        raw_item(db, f"Agent item {index}")
+    dedup = await run_dedup(db, None, model="test", run_id="l1")
+    monkeypatch.setenv("XCLAW_L1_CONCURRENCY", str(concurrency))
+    settings = Settings(_env_file=None, profile_path=tmp_path / "profile.md", l2_max_items=5)
+    active = peak = 0
+
+    class MockRouter:
+        async def complete_structured(self, messages, schema, **options):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return schema(relevance=10, novelty=10, reason="Relevant", tags=[])
+
+    result = await run_triage(
+        db, MockRouter(), settings, cluster_ids=dedup.cluster_ids, run_id="l1"
+    )
+    assert peak == concurrency
+    assert len(result.selected_cluster_ids) == 5
 
 
 async def test_preview_preserves_original_database(tmp_path: Path, monkeypatch) -> None:

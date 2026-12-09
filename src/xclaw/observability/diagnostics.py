@@ -147,9 +147,11 @@ def evaluate_diagnostics(
         "模型错误率", _LLM_ERROR_SUGGESTION,
         rate=summary.get("error_rate_24h"), calls=summary.get("calls_24h"))
     p95 = summary.get("p95_latency_ms_24h")
-    latency_status = "skipped" if p95 is None else ("warning" if p95 > 30_000 else "passed")
+    threshold_ms = settings.dashboard_llm_p95_warning_ms
+    latency_status = "skipped" if p95 is None else ("warning" if p95 > threshold_ms else "passed")
     add("pipeline", "llm_latency", latency_status, "LLM p95 latency over 24 hours",
-        "模型 p95 延迟", "按模型和链路查看慢请求，检查上游响应时间与并发负载", latency_ms=p95)
+        "模型 p95 延迟", "按模型和链路查看慢请求，检查上游响应时间与并发负载",
+        latency_ms=p95, threshold_ms=threshold_ms)
     stuck = pipeline.get("stuck_runs", [])
     add("pipeline", "stuck_runs", "warning" if stuck else "passed",
         "Pipeline runs active for more than 30 minutes",

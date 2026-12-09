@@ -201,10 +201,14 @@ async def test_model_router_retries_validates_and_records_usage(
     assert json.loads(interrupted["meta_json"])["usage_reported"] is False
 
 
-async def test_model_router_uses_llm_timeout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retries", [0, 5])
+async def test_model_router_uses_llm_timeout_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retries: int
+) -> None:
     pytest.importorskip("openai")
     from xclaw.llm.router import ModelRouter
 
+    monkeypatch.setenv("XCLAW_LLM_MAX_RETRIES", str(retries))
     settings = Settings(
         _env_file=None, http_timeout_seconds=0.25, llm_timeout_seconds=125.0,
         l1_api_key="test-fast", l2_api_key="test-strong", llm_proxy_url="",
@@ -213,6 +217,7 @@ async def test_model_router_uses_llm_timeout(tmp_path: Path) -> None:
         for tier in ("fast", "strong"):
             client = await router._client(tier, router._models[tier])
             assert client.timeout == 125.0
+            assert client.max_retries == retries
     assert settings.http_timeout_seconds == 0.25
 
 

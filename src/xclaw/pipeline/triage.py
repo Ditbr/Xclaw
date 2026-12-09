@@ -74,7 +74,7 @@ async def run_triage(
             f"User profile:\n{profile}\n\nFeedback examples:\n"
             + json.dumps(feedback, ensure_ascii=False)
         )
-        semaphore = asyncio.Semaphore(4)
+        semaphore = asyncio.Semaphore(settings.l1_concurrency)
 
         async def evaluate(item: dict[str, Any]) -> None:
             messages: list[ChatCompletionMessageParam] = [
