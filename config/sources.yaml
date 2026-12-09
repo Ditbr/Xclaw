@@ -49,3 +49,72 @@ sources:
     params:
       url: "https://openai.com/news/rss.xml"
       max_items: 10
+
+  - id: arxiv-llm-core
+    name: arXiv Large Language Models & Reasoning
+    type: arxiv
+    enabled: true
+    params:
+      categories: ["cs.CL", "cs.LG", "cs.AI"]
+      keywords: ["large language model", "LLM", "reasoning", "RLHF", "post-training", "MoE", "multimodal"]
+      max_results: 15
+
+  - id: github-llm-infra
+    name: GitHub LLM Inference & Model Releases
+    type: github_releases
+    enabled: true
+    params:
+      repos:
+        - "vllm-project/vllm"
+        - "sgl-project/sglang"
+        - "ollama/ollama"
+        - "huggingface/transformers"
+      max_per_repo: 2
+
+  - id: rss-deepmind
+    name: Google DeepMind Blog
+    type: rss
+    enabled: true
+    params:
+      url: "https://deepmind.google/blog/rss.xml"
+      max_items: 10
+
+  - id: rss-qwen-blog
+    name: Qwen Official Blog
+    type: rss
+    enabled: true
+    params:
+      url: "https://qwenlm.github.io/blog/index.xml"
+      max_items: 10
+
+  - id: rss-qbitai
+    name: 量子位 (QbitAI)
+    type: rss
+    enabled: true
+    params:
+      url: "https://www.qbitai.com/feed"
+      max_items: 10
+
+  - id: rss-sebastian-raschka
+    name: Ahead of AI (Sebastian Raschka)
+    type: rss
+    enabled: true
+    params:
+      url: "https://magazine.sebastianraschka.com/feed"
+      max_items: 8
+
+  - id: rss-interconnects
+    name: Interconnects (Nathan Lambert)
+    type: rss
+    enabled: true
+    params:
+      url: "https://www.interconnects.ai/feed"
+      max_items: 8
+
+  - id: rss-bair
+    name: Berkeley AI Research (BAIR)
+    type: rss
+    enabled: true
+    params:
+      url: "https://bair.berkeley.edu/blog/feed.xml"
+      max_items: 8
