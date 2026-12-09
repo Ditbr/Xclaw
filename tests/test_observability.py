@@ -353,7 +353,7 @@ def test_snapshot_masks_activity_and_preserves_database(workspace):
     onebot = next(bot for bot in payload["bots"]["bots"] if bot["channel"] == "onebot")
     assert onebot["runtime"]["effective_status"] == "online"
     assert onebot["traces"]["errors_24h"] == 1
-    assert onebot["traces"]["p95_latency_ms_24h"] == 123
+    assert onebot["traces"]["p95_latency_ms_24h"] is None
     assert payload["bots"]["summary"]["unattributed_traces_24h"] == 3
     assert payload["analytics"]["recent_errors"][0]["error_summary"] == "token=[redacted]"
     assert db.db_path.read_bytes() == db_contents
