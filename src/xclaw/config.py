@@ -126,6 +126,13 @@ class Settings(BaseSettings):
     onebot_allowed_groups: str = ""
     onebot_allowed_users: str = ""
     onebot_sanitize_urls: bool = False
+    onebot_offline_alert_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
+    onebot_alert_cooldown_seconds: float = Field(default=3600.0, ge=0.0, allow_inf_nan=False)
+
+    # Optional PushPlus delivery for OneBot alerts
+    pushplus_token: str = Field(default="", repr=False)
+    pushplus_topic: str = ""
+    pushplus_channel: str = "wechat"
 
     @property
     def tavily_api_keys(self) -> tuple[str, ...]:

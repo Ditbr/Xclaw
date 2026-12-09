@@ -729,13 +729,14 @@ class OneBotService:
 class OneBotWebSocketClient:
     def __init__(
         self, settings: Settings, actions: OneBotActionClient, service: OneBotService,
-        *, reporter: BotRuntimeReporter | None = None,
+        *, reporter: BotRuntimeReporter | None = None, alerter: OfflineAlertTracker | None = None,
     ) -> None:
         self._url = _websocket_url(settings.onebot_ws_url)
         self._token = settings.onebot_access_token.strip()
         self._actions = actions
         self._service = service
         self._reporter = reporter
+        self._alerter = alerter
         self._event_tasks: set[asyncio.Task[None]] = set()
 
     async def _handle_event(self, frame: dict[str, Any]) -> None:
@@ -757,6 +758,8 @@ class OneBotWebSocketClient:
             if self._reporter is not None:
                 self._reporter.mark_connected()
             try:
+                if self._alerter is not None:
+                    await self._alerter.note_online()
                 async for message in socket:
                     try:
                         frame = json.loads(message)
@@ -773,6 +776,17 @@ class OneBotWebSocketClient:
                         task = asyncio.create_task(self._handle_event(frame))
                         self._event_tasks.add(task)
                         task.add_done_callback(self._event_tasks.discard)
+                    elif (
+                        self._alerter is not None
+                        and frame.get("post_type") == "meta_event"
+                        and frame.get("meta_event_type") == "heartbeat"
+                    ):
+                        status = frame.get("status")
+                        if isinstance(status, dict):
+                            if status.get("online") is False:
+                                await self._alerter.note_offline("OneBot 心跳回报账号已离线")
+                            elif status.get("online") is True:
+                                await self._alerter.note_online()
             finally:
                 self._actions.detach()
 
@@ -790,16 +804,22 @@ class OneBotWebSocketClient:
                 try:
                     await self._connect_once(connect)
                 except (OSError, TimeoutError, WebSocketException, ValueError) as error:
-                    logger.warning("OneBot WebSocket disconnected (%s)", type(error).__name__)
+                    reason = type(error).__name__
+                    logger.warning("OneBot WebSocket disconnected (%s)", reason)
                     if self._reporter is not None:
-                        self._reporter.mark_disconnected(type(error).__name__)
+                        self._reporter.mark_disconnected(reason)
                 else:
+                    reason = "WebSocket 已断开"
                     if self._reporter is not None:
                         self._reporter.mark_disconnected()
+                if self._alerter is not None:
+                    await self._alerter.note_offline(reason)
                 if loop.time() - started >= 30:
                     delay = 1
                 logger.info("Reconnecting OneBot WebSocket in %s second(s)", delay)
                 await asyncio.sleep(delay)
+                if self._alerter is not None:
+                    await self._alerter.check()
                 delay = min(delay * 2, 30)
         finally:
             try:
@@ -827,6 +847,8 @@ async def _serve_onebot(
     settings: Settings, db: Database, vault: MarkdownVault, heartbeat: Heartbeat | None,
     interval_minutes: int | None, connect: Callable[..., Any],
 ) -> None:
+    from xclaw.observability.alerts import build_onebot_alert_tracker
+
     reporter = BotRuntimeReporter(
         settings.data_dir, "onebot", mode=settings.onebot_mode,
         with_heartbeat=heartbeat is not None,
@@ -860,7 +882,10 @@ async def _serve_onebot(
             )
             service = OneBotService(db, settings, messenger, vault=vault, embed_provider=provider)
             service._service.attach_reporter(reporter)
-            gateway = OneBotWebSocketClient(settings, actions, service, reporter=reporter)
+            alerter = build_onebot_alert_tracker(settings)
+            gateway = OneBotWebSocketClient(
+                settings, actions, service, reporter=reporter, alerter=alerter,
+            )
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(gateway.run_forever(connect=connect))
                 tasks.create_task(reporter.run_forever(
@@ -902,3 +927,7 @@ def run_onebot_bot(
 
         heartbeat = Heartbeat(db, vault, settings)
     asyncio.run(_serve_onebot(settings, db, vault, heartbeat, interval_minutes, connect))
+
+
+if TYPE_CHECKING:
+    from xclaw.observability.alerts import OfflineAlertTracker
