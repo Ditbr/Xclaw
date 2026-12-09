@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,7 +16,8 @@ from xclaw.collectors.arxiv import ArxivCollector
 from xclaw.collectors.github import GitHubReleasesCollector
 from xclaw.collectors.registry import CollectorRegistry, run_collection
 from xclaw.collectors.rss import RSSCollector
-from xclaw.models import SourceConfig, SourceType
+from xclaw.config import Settings
+from xclaw.models import RawItem, SourceConfig, SourceType
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
 
@@ -154,6 +158,115 @@ async def test_concurrent_collection_and_idempotent_rerun(tmp_path: Path, monkey
     for query in ("checkpointing", "streamable", "token bills"):
         assert db.search_fts(query) == []
         assert len(db.search_fts(query, include_inbox=True)) == 1
+
+
+async def test_collection_skips_stale_before_persisting(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 9, 12, tzinfo=UTC)
+    cutoff = now - timedelta(days=30)
+    offset = timezone(timedelta(hours=8))
+    dates = {
+        "stale-aware": (cutoff - timedelta(hours=1)).astimezone(offset),
+        "stale-naive": (cutoff - timedelta(hours=1)).replace(tzinfo=None),
+        "cutoff-aware": cutoff.astimezone(offset),
+        "recent-naive": (cutoff + timedelta(hours=1)).replace(tzinfo=None),
+        "dateless": None,
+    }
+    source = SourceConfig(id="rss", name="RSS", type=SourceType.RSS)
+    items = {
+        name: RawItem(
+            source_id=source.id, source_type=source.type, external_id=name,
+            url=f"https://example.test/{name}", title=name, published_at=published,
+        )
+        for name, published in dates.items()
+    }
+    collector = RSSCollector()
+    monkeypatch.setattr(collector, "fetch", AsyncMock(return_value=list(items.values())))
+    registry = CollectorRegistry()
+    registry.register(source.type, collector)
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    vault = MarkdownVault(tmp_path / "vault")
+
+    [stats] = await run_collection(
+        [source], db, vault, registry, index_inbox=True, max_age_days=30, now=now,
+    )
+
+    kept = {"cutoff-aware", "recent-naive", "dateless"}
+    assert stats.error is None
+    assert (stats.fetched, stats.inserted, stats.skipped_stale, stats.vault_written) == (5, 3, 2, 3)
+    assert {row["external_id"] for row in db.list_raw_items()} == kept
+    for name, item in items.items():
+        assert vault.inbox_path(item).is_file() == (name in kept)
+        assert db.has_document(vault.inbox_doc_id(item)) == (name in kept)
+    with db.connect() as conn:
+        [run] = conn.execute("SELECT status, stats_json FROM pipeline_runs").fetchall()
+    assert run["status"] == "completed"
+    assert json.loads(run["stats_json"])["skipped_stale"] == 2
+
+
+@pytest.mark.parametrize(
+    ("global_window", "params", "skipped"),
+    [
+        (30, {}, 1),
+        (30, {"max_age_days": 60}, 0),
+        (30, {"max_age_days": 0}, 0),
+        (0, {}, 0),
+        (0, {"max_age_days": 30}, 1),
+    ],
+)
+async def test_collection_source_age_override(tmp_path, global_window, params, skipped):
+    source = SourceConfig(
+        id="rss", name="RSS", type=SourceType.RSS,
+        params={"url": "https://example.com/rss.xml", **params},
+    )
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    registry = CollectorRegistry()
+    registry.register(source.type, RSSCollector())
+    async with httpx.AsyncClient(transport=_mock_transport()) as client:
+        [stats] = await run_collection(
+            [source], db, MarkdownVault(tmp_path / "vault"), registry, client=client,
+            max_age_days=global_window, now=datetime(2026, 12, 29),
+        )
+
+    assert stats.error is None
+    assert stats.skipped_stale == skipped
+    assert stats.inserted == 1 - skipped
+
+
+@pytest.mark.parametrize("value", [-1, True, "30", 1.5, None])
+async def test_collection_rejects_invalid_source_age(tmp_path, value):
+    source = SourceConfig(
+        id="rss", name="RSS", type=SourceType.RSS, params={"max_age_days": value},
+    )
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    [stats] = await run_collection(
+        [source], db, MarkdownVault(tmp_path / "vault"), CollectorRegistry(),
+    )
+
+    assert stats.error == "ValueError: params.max_age_days must be a non-negative integer"
+    assert stats.skipped_stale == 0
+
+
+async def test_heartbeat_passes_collection_age_setting(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    from xclaw.pipeline import heartbeat
+
+    sources_config = tmp_path / "sources.yaml"
+    sources_config.write_text("sources: []\n", encoding="utf-8")
+    settings = Settings(_env_file=None, sources_config=sources_config, collect_max_age_days=17)
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    db.record_pipeline_run("test-run", "heartbeat", "running")
+    collect = AsyncMock(return_value=[])
+    monkeypatch.setattr(heartbeat, "run_collection", collect)
+    runner = heartbeat.Heartbeat(db, MarkdownVault(tmp_path / "vault"), settings)
+
+    await runner._collect("test-run", None, "heartbeat")
+
+    collect.assert_awaited_once()
+    assert collect.call_args.kwargs["max_age_days"] == 17
 
 
 @pytest.mark.parametrize("transient", [503, "network"])
@@ -326,6 +439,39 @@ async def test_github_retries_ingestion_before_caching_etag(tmp_path: Path, monk
         assert cached.fetched == 0
 
     assert sent_etags == [None, None, '"retry"']
+
+
+async def test_github_refetches_when_collection_window_is_disabled(tmp_path):
+    source = SourceConfig(
+        id="github", name="GitHub", type=SourceType.GITHUB_RELEASES,
+        params={"repos": ["modelcontextprotocol/python-sdk"]},
+    )
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    vault = MarkdownVault(tmp_path / "vault")
+    registry = CollectorRegistry()
+    registry.register(source.type, GitHubReleasesCollector())
+
+    def handler(request):
+        if request.headers.get("If-None-Match") == '"release"':
+            return httpx.Response(304)
+        return httpx.Response(200, json=GITHUB_FIXTURE, headers={"ETag": '"release"'})
+
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        [filtered] = await run_collection(
+            [source], db, vault, registry, client=client, max_age_days=30, now=now,
+        )
+        [cached] = await run_collection(
+            [source], db, vault, registry, client=client, max_age_days=30, now=now,
+        )
+        [unfiltered] = await run_collection(
+            [source], db, vault, registry, client=client, max_age_days=0, now=now,
+        )
+
+    assert filtered.skipped_stale == 1
+    assert cached.fetched == 0
+    assert unfiltered.inserted == 1
     assert len(list(vault.vault_dir.rglob("*.md"))) == 1
 
 

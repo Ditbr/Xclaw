@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     github_token: str = ""
     http_timeout_seconds: float = Field(default=20.0, gt=0, allow_inf_nan=False)
     max_concurrent_collectors: int = 4
+    collect_max_age_days: int = Field(default=30, ge=0)
 
     tavily_api_key: str = Field(default="", repr=False)
     bocha_api_key: str = ""

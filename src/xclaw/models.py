@@ -147,6 +147,7 @@ class CollectionStats(BaseModel):
     fetched: int = 0
     inserted: int = 0
     skipped_duplicate: int = 0
+    skipped_stale: int = 0
     vault_written: int = 0
     error: str | None = None
     repo_errors: dict[str, str] = Field(default_factory=dict)

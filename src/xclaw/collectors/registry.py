@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -52,6 +53,8 @@ async def run_collection(
     index_inbox: bool = False,
     client: httpx.AsyncClient | None = None,
     record_run: bool = True,
+    max_age_days: int | None = None,
+    now: datetime | None = None,
 ) -> list[CollectionStats]:
     """Run all enabled collectors concurrently with semaphore throttling and DB persistence."""
     if index_inbox and not write_vault:
@@ -64,6 +67,11 @@ async def run_collection(
     enabled_sources = [source for source in sources if db.upsert_source(source)]
 
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
+    reference_time = now or datetime.now(UTC)
+    if reference_time.tzinfo is None:
+        reference_time = reference_time.replace(tzinfo=UTC)
+    else:
+        reference_time = reference_time.astimezone(UTC)
 
     async def _collect_one(
         source: SourceConfig, http_client: httpx.AsyncClient
@@ -71,11 +79,24 @@ async def run_collection(
         stats = CollectionStats(source_id=source.id, source_name=source.name)
         async with semaphore:
             try:
+                window = max_age_days
+                if "max_age_days" in source.params:
+                    window = source.params.get("max_age_days")
+                    if type(window) is not int or window < 0:
+                        raise ValueError("params.max_age_days must be a non-negative integer")
+                cutoff = (
+                    reference_time - timedelta(days=window)
+                    if window is not None and window > 0
+                    else None
+                )
                 collector = registry.get(source.type)
                 cache_key = None
                 repo_etags = None
                 if isinstance(collector, GitHubReleasesCollector):
                     cache_key = collector.cache_key(source, mode)
+                    if cutoff is not None:
+                        # A different window can admit releases previously skipped for age.
+                        cache_key = f"{cache_key}:max_age_days={window}"
                     releases = await collector.fetch_releases(
                         source, http_client, etags=db.get_source_etags(source.id, cache_key)
                     )
@@ -89,6 +110,16 @@ async def run_collection(
                     items = await collector.fetch(source, http_client)
                 stats.fetched = len(items)
                 for item in items:
+                    published = item.published_at
+                    if cutoff is not None and published is not None:
+                        published_utc = (
+                            published.replace(tzinfo=UTC)
+                            if published.tzinfo is None
+                            else published.astimezone(UTC)
+                        )
+                        if published_utc < cutoff:
+                            stats.skipped_stale += 1
+                            continue
                     row_id, inserted = db.insert_raw_item(item)
                     if inserted:
                         stats.inserted += 1
@@ -129,6 +160,7 @@ async def run_collection(
             "fetched": sum(s.fetched for s in all_stats),
             "inserted": sum(s.inserted for s in all_stats),
             "skipped_duplicate": sum(s.skipped_duplicate for s in all_stats),
+            "skipped_stale": sum(s.skipped_stale for s in all_stats),
             "vault_written": sum(s.vault_written for s in all_stats),
             "errors": [s.model_dump() for s in all_stats if s.error or s.repo_errors],
         }

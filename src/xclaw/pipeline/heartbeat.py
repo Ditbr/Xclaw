@@ -291,6 +291,7 @@ class Heartbeat:
                 create_default_registry(self.settings),
                 timeout_seconds=self.settings.http_timeout_seconds,
                 max_concurrency=self.settings.max_concurrent_collectors,
+                max_age_days=self.settings.collect_max_age_days,
                 record_run=False,
             )
         state = {

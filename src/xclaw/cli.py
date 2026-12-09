@@ -137,6 +137,10 @@ def collect(
         bool,
         typer.Option("--index-inbox", help="Index raw inbox items for debugging."),
     ] = False,
+    max_age_days: Annotated[
+        int | None,
+        typer.Option("--max-age-days", min=0, help="Limit publication age in days (0 disables)."),
+    ] = None,
     sources_path: Annotated[
         Path | None,
         typer.Option("--sources", help="Path to sources.yaml configuration file."),
@@ -166,15 +170,21 @@ def collect(
                 max_concurrency=settings.max_concurrent_collectors,
                 write_vault=not no_vault,
                 index_inbox=index_inbox,
+                max_age_days=(
+                    settings.collect_max_age_days if max_age_days is None else max_age_days
+                ),
             )
         )
 
+    show_stale = any(st.skipped_stale > 0 for st in stats_list)
     table = Table(title="Collection Summary")
     table.add_column("Source ID", style="cyan")
     table.add_column("Name")
     table.add_column("Fetched", justify="right")
     table.add_column("Inserted", justify="right", style="green")
     table.add_column("Duplicates", justify="right", style="yellow")
+    if show_stale:
+        table.add_column("Stale", justify="right", style="yellow")
     table.add_column("Vault", justify="right")
     table.add_column("Status")
 
@@ -188,15 +198,16 @@ def collect(
         if st.repo_errors:
             details = "\n".join(f"{repo}: {error}" for repo, error in st.repo_errors.items())
             status_str += f"\n{escape(details)}"
-        table.add_row(
+        row = [
             st.source_id,
             st.source_name,
             str(st.fetched),
             str(st.inserted),
             str(st.skipped_duplicate),
-            str(st.vault_written),
-            status_str,
-        )
+        ]
+        if show_stale:
+            row.append(str(st.skipped_stale))
+        table.add_row(*row, str(st.vault_written), status_str)
 
     console.print(table)
 

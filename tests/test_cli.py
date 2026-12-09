@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -425,6 +426,45 @@ def test_collect_indexes_inbox_only_when_requested(tmp_path, monkeypatch):
     assert "No matches" in runner.invoke(app, query).output
     assert "Durable cursor" in runner.invoke(app, [*query, "--include-inbox"]).output
     assert len(list((tmp_path / "vault" / "inbox").rglob("*.md"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_code", "skipped"),
+    [
+        ([], 0, True),
+        (["--max-age-days", "25"], 0, False),
+        (["--max-age-days", "0"], 0, False),
+        (["--max-age-days", "-1"], 2, False),
+    ],
+)
+def test_collect_max_age_days_option(tmp_path, monkeypatch, args, expected_code, skipped):
+    from xclaw.collectors.rss import RSSCollector
+    from xclaw.models import RawItem
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setenv("XCLAW_COLLECT_MAX_AGE_DAYS", "10")
+    sources = tmp_path / "sources.yaml"
+    sources.write_text("sources:\n  - {id: feed, name: Demo, type: rss}\n", encoding="utf-8")
+    monkeypatch.setenv("XCLAW_SOURCES_CONFIG", str(sources))
+    published = datetime.now(UTC) - timedelta(days=20)
+    item = RawItem(
+        source_id="feed", source_type="rss", external_id="demo",
+        url="https://example.test/article", title="Older article", published_at=published,
+    )
+    fetch = AsyncMock(return_value=[item])
+    monkeypatch.setattr(RSSCollector, "fetch", fetch)
+
+    result = runner.invoke(app, ["collect", *args])
+    assert result.exit_code == expected_code, result.output
+    assert ("Stale" in result.output) == skipped
+    if expected_code == 0:
+        fetch.assert_awaited_once()
+        recent = runner.invoke(app, ["recent"])
+        assert ("Older article" in recent.output) == (not skipped)
+    else:
+        fetch.assert_not_awaited()
 
 
 def test_interactive_chat_continues_after_turn_failure(tmp_path, monkeypatch):
