@@ -7,9 +7,10 @@ import os
 import re
 import socket
 import sys
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -37,6 +38,8 @@ _CREDENTIAL = re.compile(
 )
 _BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 _URL = re.compile(r"""(?i)\b(?:https?|wss?|socks5h?)://[^\s"'<>]+""")
+_DISCONNECT_WINDOW = timedelta(hours=1)
+_ERROR_AUTO_CLEAR_SECONDS = 1800
 logger = logging.getLogger(__name__)
 
 
@@ -86,6 +89,28 @@ def parse_timestamp(value: Any) -> datetime | None:
     return None
 
 
+def unresolved_bot_error(
+    fields: dict[str, Any], current: datetime,
+) -> tuple[int, str | None]:
+    has_active_fields = "active_errors_count" in fields or "active_error" in fields
+    if has_active_fields:
+        count = fields.get("active_errors_count", 0)
+        message = fields.get("active_error")
+        error_at = parse_timestamp(fields.get("active_error_at"))
+    else:
+        count = fields.get("errors_count", 0)
+        message = fields.get("last_error")
+        error_at = parse_timestamp(fields.get("last_error_at"))
+
+    if fields.get("effective_status", fields.get("status")) == "online" and error_at:
+        if has_active_fields and (current - error_at).total_seconds() > _ERROR_AUTO_CLEAR_SECONDS:
+            return 0, None
+        connected_at = parse_timestamp(fields.get("last_connected_at"))
+        if connected_at and connected_at > error_at and (not has_active_fields or count == 0):
+            return 0, None
+    return count, sanitize_error(message)
+
+
 def process_rss_mb() -> float | None:
     if sys.platform.startswith("linux"):
         try:
@@ -108,9 +133,11 @@ def _runtime_fields(channel: str, status: str) -> dict[str, Any]:
         channel=channel, display_name=CHANNEL_LABELS[channel], status=status,
         mode=None, with_heartbeat=False, pid=None, hostname=None, started_at=None,
         updated_at=None, uptime_seconds=None, rss_mb=None, active_tasks=0, connected=False,
-        reconnect_count=0, last_connected_at=None, last_disconnected_at=None,
+        reconnect_count=0, consecutive_reconnects=0, disconnect_count_1h=0,
+        last_connected_at=None, last_disconnected_at=None,
         last_message_at=None, messages_received=0, messages_replied=0, errors_count=0,
         last_error=None, last_error_at=None,
+        active_errors_count=0, active_error=None, active_error_at=None,
     )
 
 
@@ -126,6 +153,8 @@ class BotRuntimeReporter:
         self._change_events: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._started = monotonic()
         self._attempted_connection = False
+        self._disconnect_times: deque[datetime] = deque()
+        self._active_error_kind: str | None = None
         self._state = _runtime_fields(channel, "starting")
         self._state.update(
             mode=mode, with_heartbeat=with_heartbeat, pid=os.getpid(),
@@ -142,6 +171,7 @@ class BotRuntimeReporter:
         with self._lock:
             if self._attempted_connection:
                 self._state["reconnect_count"] += 1
+                self._state["consecutive_reconnects"] += 1
             self._attempted_connection = True
             self._state.update(status="connecting", connected=False)
             self._notify_change()
@@ -151,17 +181,29 @@ class BotRuntimeReporter:
             self._attempted_connection = True
             self._state.update(
                 status="online", connected=True, last_connected_at=utc_now().isoformat(),
+                consecutive_reconnects=0,
             )
+            if self._active_error_kind == "connection":
+                self._clear_active_error()
             self._notify_change()
+
+    def _prune_disconnect_times(self, now: datetime) -> None:
+        cutoff = now - _DISCONNECT_WINDOW
+        while self._disconnect_times and self._disconnect_times[0] < cutoff:
+            self._disconnect_times.popleft()
 
     def mark_disconnected(self, reason: str | None = None) -> None:
         with self._lock:
+            now = utc_now()
+            if self._state["connected"]:
+                self._disconnect_times.append(now)
+                self._prune_disconnect_times(now)
             self._state.update(
                 status="degraded" if reason else "connecting",
-                connected=False, last_disconnected_at=utc_now().isoformat(),
+                connected=False, last_disconnected_at=now.isoformat(),
             )
             if reason:
-                self._record_error(reason)
+                self._record_error(reason, "connection", now)
             self._notify_change()
 
     def mark_offline(self) -> None:
@@ -179,14 +221,28 @@ class BotRuntimeReporter:
     def record_message_replied(self) -> None:
         with self._lock:
             self._state["messages_replied"] += 1
+            if self._active_error_kind == "runtime":
+                self._clear_active_error()
+                self._notify_change()
 
-    def _record_error(self, error: str | Exception) -> None:
+    def _clear_active_error(self) -> None:
+        self._state.update(active_errors_count=0, active_error=None, active_error_at=None)
+        self._active_error_kind = None
+
+    def _record_error(self, error: str | Exception, kind: str, now: datetime) -> None:
+        message = sanitize_error(error)
+        timestamp = now.isoformat()
         self._state["errors_count"] += 1
-        self._state.update(last_error=sanitize_error(error), last_error_at=utc_now().isoformat())
+        self._state["active_errors_count"] += 1
+        self._state.update(
+            last_error=message, last_error_at=timestamp,
+            active_error=message, active_error_at=timestamp,
+        )
+        self._active_error_kind = kind
 
     def record_error(self, error: str | Exception) -> None:
         with self._lock:
-            self._record_error(error)
+            self._record_error(error, "runtime", utc_now())
 
     def set_active_tasks(self, count: int) -> None:
         with self._lock:
@@ -196,9 +252,12 @@ class BotRuntimeReporter:
         # Serialize snapshots and writes while leaving state updates free of file I/O.
         with self._write_lock:
             with self._lock:
+                now = utc_now()
+                self._prune_disconnect_times(now)
                 snapshot = self._state.copy()
+                snapshot["disconnect_count_1h"] = len(self._disconnect_times)
             snapshot.update(
-                updated_at=utc_now().isoformat(),
+                updated_at=now.isoformat(),
                 uptime_seconds=round(monotonic() - self._started, 2),
                 rss_mb=process_rss_mb(),
             )
@@ -299,5 +358,9 @@ def read_bot_runtimes(
             effective_status=status,
             configured=configured.get(channel),
         )
+        count, message = unresolved_bot_error(fields, current)
+        fields.update(active_errors_count=count, active_error=message)
+        if not (count or message):
+            fields["active_error_at"] = None
         runtimes[channel] = fields
     return runtimes

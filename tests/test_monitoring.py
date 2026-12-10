@@ -207,6 +207,7 @@ async def test_reporter_flushes_status_changes_before_next_heartbeat(settings, m
         flushed.clear()
         report = runtime_file(reporter)
         assert (report["status"], report["connected"]) == (status, connected)
+        return report
 
     monkeypatch.setattr(reporter, "flush", notify)
     task = asyncio.create_task(reporter.run_forever())
@@ -216,6 +217,11 @@ async def test_reporter_flushes_status_changes_before_next_heartbeat(settings, m
         await check_status("connecting", False)
         await asyncio.to_thread(reporter.mark_connected)
         await check_status("online", True)
+        reporter.record_error("temporary failure")
+        await asyncio.to_thread(reporter.record_message_replied)
+        recovered = await check_status("online", True)
+        assert recovered["last_error"] == "temporary failure"
+        assert recovered["active_error"] is None and recovered["messages_replied"] == 1
         await asyncio.to_thread(reporter.mark_disconnected, "gateway closed")
         await check_status("degraded", False)
     finally:
@@ -258,6 +264,10 @@ def test_read_bot_runtimes(settings):
     assert [data[name]["heartbeat_age_seconds"] for name in reporters] == [120, 121, 240]
     assert [data[name]["configured"] for name in reporters] == [True, False, True]
     assert data["qq"]["last_error"] == "secret=[redacted]"
+    for fields in data.values():
+        assert fields["consecutive_reconnects"] == fields["disconnect_count_1h"] == 0
+        assert fields["active_errors_count"] == 0
+        assert fields["active_error"] is fields["active_error_at"] is None
     reporters["feishu"].path.write_text("{corrupt")
     reporters["qq"].path.unlink()
     data = runtime.read_bot_runtimes(settings.data_dir, settings, now=NOW)
@@ -479,6 +489,174 @@ def test_healthy_diagnostics(db, settings, diagnostic_inputs):
     assert set(result["categories"]) == {"hardware", "bots", "pipeline", "storage"}
     assert all(category["status"] == "healthy" for category in result["categories"].values())
     assert result["summary"]["passed"] == len(result["checks"])
+
+
+@pytest.fixture
+def reported_diagnostics(db, settings, diagnostic_inputs):
+    def evaluate(reporter, now=NOW):
+        reporter.flush()
+        channel = runtime_file(reporter)["channel"]
+        fields = runtime.read_bot_runtimes(settings.data_dir, now=now)[channel]
+        diagnostic_inputs["bots"]["bots"][0].update(channel=channel, runtime=fields)
+        result = evaluate_diagnostics(db, settings, **diagnostic_inputs, now=now)
+        checks = {check["id"]: check for check in result["checks"]}
+        return fields, checks, result
+
+    return evaluate
+
+
+def test_onebot_retry_storm_clears_on_reconnect(settings, monkeypatch, reported_diagnostics):
+    monkeypatch.setattr(runtime, "utc_now", lambda now=None: now or NOW)
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "onebot")
+    reporter.mark_connecting()
+    reporter.mark_connected()
+    reporter.mark_disconnected()
+    for _ in range(20):
+        reporter.mark_connecting()
+        reporter.mark_disconnected("ConnectionRefusedError: token=" + uuid4().hex)
+
+    fields, checks, _ = reported_diagnostics(reporter)
+    assert fields["effective_status"] == "degraded"
+    assert fields["consecutive_reconnects"] == 20 and fields["disconnect_count_1h"] == 1
+    assert fields["active_errors_count"] == 20 and fields["active_error_at"] == NOW.isoformat()
+    assert checks["onebot_reconnects"]["severity"] == "warning"
+    assert checks["onebot_reconnects"]["details"] == {"count": 20, "total_count": 20}
+    assert checks["onebot_errors"]["severity"] == "warning"
+    assert checks["onebot_errors"]["details"] == {
+        "count": 20, "last_error": "ConnectionRefusedError: token=[redacted]",
+    }
+
+    reporter.mark_connecting()
+    reporter.mark_connected()
+    fields, checks, result = reported_diagnostics(reporter)
+    assert fields["effective_status"] == "online" and fields["connected"]
+    assert fields["consecutive_reconnects"] == fields["active_errors_count"] == 0
+    assert fields["active_error"] is fields["active_error_at"] is None
+    assert fields["disconnect_count_1h"] == 1
+    assert fields["reconnect_count"] == 21 and fields["errors_count"] == 20
+    assert fields["last_error"] == "ConnectionRefusedError: token=[redacted]"
+    assert fields["last_error_at"] == NOW.isoformat()
+    assert checks["onebot_reconnects"]["severity"] == "passed"
+    assert checks["onebot_errors"]["severity"] == "passed"
+    assert result["score"] == 100 and result["status"] == "healthy"
+
+
+def test_qq_hourly_gateway_rotation_stays_healthy(settings, monkeypatch, reported_diagnostics):
+    current = NOW
+    monkeypatch.setattr(runtime, "utc_now", lambda now=None: now or current)
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "qq")
+    reporter.mark_connecting()
+    reporter.mark_connected()
+    for _ in range(12):
+        current += timedelta(hours=1)
+        reporter.mark_disconnected()
+        reporter.mark_connecting()
+        reporter.mark_connected()
+        fields, checks, _ = reported_diagnostics(reporter, current)
+        assert 1 <= fields["disconnect_count_1h"] <= 2
+        assert fields["consecutive_reconnects"] == 0
+        assert checks["qq_reconnects"]["severity"] == "passed"
+    assert fields["reconnect_count"] == 12
+
+
+def test_flapping_warns_until_drops_age_out(settings, monkeypatch, reported_diagnostics):
+    current = NOW
+    monkeypatch.setattr(runtime, "utc_now", lambda now=None: now or current)
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "qq")
+    reporter.mark_connected()
+    for _ in range(5):
+        current += timedelta(minutes=5)
+        reporter.mark_disconnected()
+        reporter.mark_connecting()
+        reporter.mark_connected()
+
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["consecutive_reconnects"] == 0 and fields["disconnect_count_1h"] == 5
+    assert checks["qq_reconnects"]["severity"] == "warning"
+
+    current = NOW + timedelta(hours=1, minutes=5, seconds=1)
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["disconnect_count_1h"] == 4 and fields["reconnect_count"] == 5
+    assert checks["qq_reconnects"]["severity"] == "passed"
+
+
+def test_runtime_error_survives_reconnect_but_clears_on_successful_reply(
+    settings, monkeypatch, reported_diagnostics,
+):
+    current = NOW
+    monkeypatch.setattr(runtime, "utc_now", lambda now=None: now or current)
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "feishu")
+    reporter.mark_connected()
+    reporter.record_error(RuntimeError("temporary LLM error"))
+    current += timedelta(seconds=1)
+    reporter.mark_disconnected()
+    reporter.mark_connecting()
+    reporter.mark_connected()
+
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["active_errors_count"] == 1 and fields["active_error"] == "temporary LLM error"
+    assert checks["feishu_errors"]["severity"] == "warning"
+
+    reporter.record_message_replied()
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["active_errors_count"] == 0
+    assert fields["active_error"] is fields["active_error_at"] is None
+    assert fields["messages_replied"] == fields["errors_count"] == 1
+    assert checks["feishu_errors"]["severity"] == "passed"
+
+
+def test_runtime_error_expires_after_thirty_minutes_online(
+    settings, monkeypatch, reported_diagnostics,
+):
+    current = NOW
+    monkeypatch.setattr(runtime, "utc_now", lambda now=None: now or current)
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "feishu")
+    reporter.mark_connected()
+    reporter.record_error("temporary LLM error")
+    current += timedelta(minutes=30)
+
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["active_error"] == "temporary LLM error"
+    assert checks["feishu_errors"]["severity"] == "warning"
+
+    current += timedelta(seconds=1)
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["active_errors_count"] == 0
+    assert fields["active_error"] is fields["active_error_at"] is None
+    assert fields["errors_count"] == 1 and fields["last_error"] == "temporary LLM error"
+    assert checks["feishu_errors"]["severity"] == "passed"
+
+    reporter.mark_disconnected()
+    fields, checks, _ = reported_diagnostics(reporter, current)
+    assert fields["active_errors_count"] == 1
+    assert checks["feishu_errors"]["severity"] == "warning"
+
+
+@pytest.mark.parametrize(
+    ("error_fields", "connected_after_error", "severity"),
+    [
+        ({"errors_count": 7, "last_error": "old error"}, True, "passed"),
+        ({"errors_count": 7, "last_error": "old error"}, False, "warning"),
+        ({"active_errors_count": 0, "active_error": "old error"}, True, "passed"),
+        ({"active_errors_count": 1, "active_error": "old error"}, True, "warning"),
+    ],
+)
+def test_diagnostics_recovers_errors_with_compatible_runtime_dicts(
+    db, settings, diagnostic_inputs, error_fields, connected_after_error, severity,
+):
+    bot = diagnostic_inputs["bots"]["bots"][0]
+    error_at = (NOW - timedelta(minutes=5)).isoformat()
+    bot["runtime"] = {
+        "status": "online",
+        "last_connected_at": NOW.isoformat() if connected_after_error else error_at,
+        "last_error_at": error_at,
+        "active_error_at": error_at,
+        **error_fields,
+    }
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    checks = {check["id"]: check for check in result["checks"]}
+    assert checks["feishu_runtime"]["severity"] == "passed"
+    assert checks["feishu_errors"]["severity"] == severity
 
 
 @pytest.mark.parametrize(

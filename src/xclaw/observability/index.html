@@ -351,7 +351,7 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   padding-top: 12px; border-top: 1px solid var(--border);
   font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
 }
-.error-note {
+.bot-error {
   padding: 9px 12px; border-radius: 9px; font-size: 12.5px; overflow-wrap: anywhere;
   background: var(--bad-soft); border: 1px solid #FECACA; color: #B42318;
 }
@@ -998,6 +998,11 @@ function activity(parent, title, rows, daily = false) {
   bars(block, rows, channels, daily ? dayLabel : hourLabel, title, {stacked:true});
   return block;
 }
+const botReconnects = r => 'consecutive_reconnects' in r || 'disconnect_count_1h' in r
+  ? Math.max(r.consecutive_reconnects ?? 0, r.disconnect_count_1h ?? 0) : r.reconnect_count;
+const botErrorCount = r => 'active_errors_count' in r ? r.active_errors_count : r.errors_count;
+const botError = r => 'active_error' in r ? r.active_error : r.last_error;
+
 function botCard(parent, bot) {
   const {runtime:r, sessions:s, messages:m, traces:t} = bot;
   const card = add(parent, 'section', undefined, 'card bot-card');
@@ -1015,12 +1020,15 @@ function botCard(parent, bot) {
     ['24h 消息', num(m.last_24h)],
     ['活跃会话', pair(s.active_24h, s.total)],
     ['进程 RSS', size(r.rss_mb)],
-    ['24h 模型错误率', rate(t.error_rate_24h)]
+    ['24h 模型错误率', rate(t.error_rate_24h)],
+    ['近期重连', num(botReconnects(r))],
+    ['未解决错误', num(botErrorCount(r))]
   ]);
   const foot = add(body, 'div', undefined, 'bot-foot');
   add(foot, 'span', '心跳 ' + duration(r.heartbeat_age_seconds));
   add(foot, 'span', '最近活跃 ' + time(latest(r.last_message_at, m.last_message_at)));
-  if (r.last_error) add(body, 'p', r.last_error, 'error-note');
+  const error = botError(r);
+  if (error) add(body, 'p', error, 'bot-error');
   return card;
 }
 
@@ -1098,7 +1106,15 @@ function comparison(parent, bots) {
     ['已配置',b => yesNo(b.configured)], ['状态',b => badge(...botStatus(b))],
     ['模式',b => b.runtime.mode], ['PID / RSS',b => num(b.runtime.pid) + ' / ' + size(b.runtime.rss_mb)],
     ['距上次遥测上报',b => duration(b.runtime.heartbeat_age_seconds)],
-    ['重连 / 错误',b => pair(b.runtime.reconnect_count,b.runtime.errors_count)],
+    ['近期重连 / 未解决错误',({runtime:r}) => {
+      const counts = pair(botReconnects(r), botErrorCount(r));
+      const error = botError(r);
+      if (!error) return counts;
+      const cell = document.createElement('div');
+      add(cell, 'span', counts);
+      add(cell, 'p', error, 'bot-error');
+      return cell;
+    }],
     ['会话 · 总计 / 24h / 7d',b => [b.sessions.total,b.sessions.active_24h,b.sessions.active_7d].map(num).join(' / ')],
     ['会话 · 群聊 / 私聊',b => pair(b.sessions.group_count,b.sessions.private_count)],
     ['消息 · 总计 / 24h / 7d',b => [b.messages.total,b.messages.last_24h,b.messages.last_7d].map(num).join(' / ')],
@@ -1158,6 +1174,7 @@ const errorColumns = [
 const detailFields = {
   available_mb:['可用内存',size], percent:['使用率',pct], ratio:['每核负载',num],
   status:['状态',value => botStates[value]?.[0] ?? display(value)], count:['数量',num],
+  total_count:['累计次数',num],
   last_error:['最近错误',display], rate:['错误率',rate], calls:['调用次数',num],
   latency_ms:['延迟',ms], threshold_ms:['警告阈值',ms],
   run_ids:['运行 ID',value => value.join('、') || blank],

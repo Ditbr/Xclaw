@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from xclaw.config import Settings
-from xclaw.observability.runtime import sanitize_error, utc_now
+from xclaw.observability.runtime import unresolved_bot_error, utc_now
 from xclaw.storage.db import Database
 
 _CATEGORIES = ("hardware", "bots", "pipeline", "storage")
@@ -81,6 +81,7 @@ def evaluate_diagnostics(
     llm: dict[str, Any], pipeline: dict[str, Any], probes: list[dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    current = utc_now(now)
     checks: list[dict[str, Any]] = []
 
     def add(
@@ -118,7 +119,7 @@ def evaluate_diagnostics(
         if not bot["configured"]:
             continue
         channel, name, runtime = bot["channel"], bot["display_name"], bot["runtime"]
-        status = runtime.get("effective_status", "not_reported")
+        status = runtime.get("effective_status", runtime.get("status", "not_reported"))
         severity = {"offline": "critical", "stale": "critical", "degraded": "warning",
                     "connecting": "warning", "not_reported": "info"}.get(status, "passed")
         message = (
@@ -127,15 +128,19 @@ def evaluate_diagnostics(
         )
         add("bots", f"{channel}_runtime", severity, message, f"{name}状态",
             "检查对应机器人容器状态与日志，必要时重启服务", status=status)
-        reconnects = runtime.get("reconnect_count", 0)
+        total_reconnects = runtime.get("reconnect_count", 0)
+        reconnects = total_reconnects
+        if "consecutive_reconnects" in runtime or "disconnect_count_1h" in runtime:
+            reconnects = max(runtime.get("consecutive_reconnects", 0),
+                             runtime.get("disconnect_count_1h", 0))
         add("bots", f"{channel}_reconnects", _threshold(reconnects, 5),
             f"{name} reconnect attempts", f"{name}重连次数",
-            "检查网关连通性和连接日志，确认网络稳定后观察重连次数", count=reconnects)
-        errors = runtime.get("errors_count", 0)
-        last_error = sanitize_error(runtime.get("last_error"))
-        add("bots", f"{channel}_errors", "warning" if errors or last_error else "passed",
+            "检查网关连通性和连接日志，确认网络稳定后观察重连次数",
+            count=reconnects, total_count=total_reconnects)
+        errors, error = unresolved_bot_error(runtime, current)
+        add("bots", f"{channel}_errors", "warning" if errors > 0 or error else "passed",
             f"{name} runtime errors", f"{name}运行错误",
-            "查看最近错误和机器人日志，修复对应配置或服务", count=errors, last_error=last_error)
+            "查看最近错误和机器人日志，修复对应配置或服务", count=errors, last_error=error)
         metrics = bot["traces"]
         add("bots", f"{channel}_llm_errors", _llm_error_level(metrics, 3),
             f"{name} LLM error rate over 24 hours",
@@ -237,7 +242,7 @@ def evaluate_diagnostics(
     )
     score = max(0, 100 - sum(counts[level] * penalty for level, penalty in _PENALTIES.items()))
     return {
-        "checked_at": utc_now(now).isoformat(), "status": _health_status(counts, score),
+        "checked_at": current.isoformat(), "status": _health_status(counts, score),
         "score": score, "summary": counts, "categories": categories, "issues": issues,
         "checks": checks, "probes": probes or [],
     }
