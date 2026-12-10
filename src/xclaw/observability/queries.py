@@ -329,6 +329,8 @@ def _empty_trace_summary() -> dict[str, Any]:
         calls_24h=0, errors_24h=0, error_rate_24h=0.0, tokens_24h=0, cost_usd_24h=0.0,
         avg_latency_ms_24h=None, p95_latency_ms_24h=None, calls_total=0, errors_total=0,
         tokens_total=0, cost_usd_total=0.0, p95_latency_ms_total=None,
+        interactive_calls_24h=0, interactive_p95_latency_ms_24h=None,
+        pipeline_calls_24h=0, pipeline_p95_latency_ms_24h=None,
     )
 
 
@@ -494,6 +496,36 @@ def bot_analytics(
     return {"bots": list(bots.values()), "summary": summary, **activity}
 
 
+def _llm_latency_breakdown(conn: Connection, windows: dict[str, str]) -> dict[str, Any]:
+    row = conn.execute("""
+        WITH samples AS (
+            SELECT latency_ms, CASE
+                WHEN run_id GLOB 'chat-*' OR run_id GLOB 'edit-*' OR run_id GLOB 'vision-*'
+                     OR span_name = 'llm.stream' THEN 'interactive'
+                WHEN span_name != 'llm.embed' THEN 'pipeline'
+            END AS category
+            FROM traces
+            WHERE status = 'ok' AND latency_ms IS NOT NULL
+                AND julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now)
+        ), ranked AS (
+            SELECT category, latency_ms,
+                   ROW_NUMBER() OVER (PARTITION BY category ORDER BY latency_ms) AS rank,
+                   COUNT(*) OVER (PARTITION BY category) AS n
+            FROM samples WHERE category IS NOT NULL
+        )
+        SELECT COUNT(*) FILTER (WHERE category = 'interactive') AS interactive_calls_24h,
+               MAX(latency_ms) FILTER (
+                   WHERE category = 'interactive' AND rank = (95 * n + 99) / 100
+               ) AS interactive_p95_latency_ms_24h,
+               COUNT(*) FILTER (WHERE category = 'pipeline') AS pipeline_calls_24h,
+               MAX(latency_ms) FILTER (
+                   WHERE category = 'pipeline' AND rank = (95 * n + 99) / 100
+               ) AS pipeline_p95_latency_ms_24h
+        FROM ranked
+    """, windows).fetchone()
+    return dict(row)
+
+
 def _model_analytics(conn: Connection, windows: dict[str, str]) -> list[dict[str, Any]]:
     rows = conn.execute("""
         WITH ranked AS (
@@ -549,6 +581,7 @@ def llm_analytics(db: Database, *, now: datetime | None = None) -> dict[str, Any
         conn.execute("BEGIN")
         if _table_exists(conn, "traces"):
             summary = _trace_rollups(conn, windows).get(None, summary)
+            summary.update(_llm_latency_breakdown(conn, windows))
             models = _model_analytics(conn, windows)
             for row in conn.execute("""
                 SELECT date(created_at) AS date, COUNT(*) AS calls,

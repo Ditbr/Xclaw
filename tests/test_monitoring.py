@@ -483,6 +483,12 @@ def diagnostic_result(db, settings, inputs):
 
 
 def test_healthy_diagnostics(db, settings, diagnostic_inputs):
+    diagnostic_inputs["llm"]["summary"].update(
+        interactive_p95_latency_ms_24h=1_000,
+        interactive_calls_24h=10,
+        pipeline_p95_latency_ms_24h=1_000,
+        pipeline_calls_24h=10,
+    )
     result = diagnostic_result(db, settings, diagnostic_inputs)
     assert result["score"] == 100 and result["status"] == "healthy" and result["issues"] == []
     assert result["checked_at"] == NOW.isoformat()
@@ -754,6 +760,76 @@ def test_diagnostic_llm_latency_threshold_override(db, settings, diagnostic_inpu
     assert issue["details"] == {"latency_ms": 50_000, "threshold_ms": 45_000.5}
 
 
+@pytest.mark.parametrize(
+    ("chat_p95", "pipeline_p95", "chat_status", "pipeline_status"),
+    [
+        (45_001, 90_000, "warning", "passed"),
+        (45_000, 90_001, "passed", "warning"),
+        (100_000, None, "warning", "skipped"),
+        (None, 100_000, "skipped", "warning"),
+        (None, None, "skipped", "skipped"),
+    ],
+)
+def test_diagnostic_llm_latency_checks_use_split_metrics(
+    db, settings, diagnostic_inputs, chat_p95, pipeline_p95, chat_status, pipeline_status,
+):
+    if chat_p95 is not None:
+        trace(db, "chat-test", NOW, chat_p95)
+    if pipeline_p95 is not None:
+        trace(db, "pipeline-test", NOW, pipeline_p95)
+    trace(db, "index-test", NOW, 200_000, span="llm.embed")
+    diagnostic_inputs["llm"] = queries.llm_analytics(db, now=NOW)
+
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    checks = {check["id"]: check for check in result["checks"]}
+    chat, pipeline = checks["llm_chat_latency"], checks["llm_latency"]
+    assert chat["category"] == pipeline["category"] == "pipeline"
+    assert chat["title"] == "实时对话 p95 延迟"
+    assert pipeline["title"] == "后台流水线 p95 延迟"
+    assert (chat["severity"], pipeline["severity"]) == (chat_status, pipeline_status)
+    assert chat["details"] == {
+        "latency_ms": chat_p95, "threshold_ms": 45_000, "calls": int(chat_p95 is not None),
+    }
+    assert pipeline["details"] == {
+        "latency_ms": pipeline_p95, "threshold_ms": 90_000, "calls": int(pipeline_p95 is not None),
+    }
+    if chat_status == "warning":
+        assert chat["suggestion"] == "排查对话模型响应时间、工具调用耗时与上游代理链路"
+
+
+def test_diagnostic_llm_chat_latency_threshold_override(
+    db, settings, diagnostic_inputs, monkeypatch,
+):
+    monkeypatch.setenv("XCLAW_DASHBOARD_CHAT_P95_WARNING_MS", "30000.5")
+    overridden_settings = Settings(
+        _env_file=None, **settings.model_dump(exclude={"dashboard_chat_p95_warning_ms"})
+    )
+    diagnostic_inputs["llm"]["summary"].update(
+        interactive_p95_latency_ms_24h=35_000,
+        interactive_calls_24h=3,
+        pipeline_p95_latency_ms_24h=35_000,
+        pipeline_calls_24h=2,
+    )
+
+    result = diagnostic_result(db, overridden_settings, diagnostic_inputs)
+    [issue] = result["issues"]
+    assert issue["id"] == "llm_chat_latency" and issue["severity"] == "warning"
+    assert issue["details"] == {"latency_ms": 35_000, "threshold_ms": 30_000.5, "calls": 3}
+
+
+def test_diagnostic_pipeline_latency_fallback_requires_legacy_summary(
+    db, settings, diagnostic_inputs,
+):
+    diagnostic_inputs["llm"]["summary"].update(
+        p95_latency_ms_24h=100_000, interactive_p95_latency_ms_24h=None,
+    )
+
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    pipeline = next(check for check in result["checks"] if check["id"] == "llm_latency")
+    assert pipeline["severity"] == "skipped"
+    assert pipeline["details"] == {"latency_ms": None, "threshold_ms": 90_000}
+
+
 async def accept_probe(reader, writer):
     writer.close()
     await writer.wait_closed()
@@ -948,6 +1024,9 @@ def test_monitoring_queries_on_older_database(db, settings):
     assert all(entry["total"] == 0 for entry in bots["hourly_24h"] + bots["daily_7d"])
     llm = queries.llm_analytics(db, now=NOW)
     assert llm["summary"]["calls_total"] == 0 and llm["by_model"] == llm["recent_errors"] == []
+    assert llm["summary"]["interactive_calls_24h"] == llm["summary"]["pipeline_calls_24h"] == 0
+    assert llm["summary"]["interactive_p95_latency_ms_24h"] is None
+    assert llm["summary"]["pipeline_p95_latency_ms_24h"] is None
     assert len(llm["daily_7d"]) == 7
 
 
@@ -1023,6 +1102,31 @@ def test_llm_analytics_recent_p95_uses_only_successful_calls(db):
     assert summary["p95_latency_ms_total"] == 240_000
     assert summary["errors_24h"] == 2
     assert summary["error_rate_24h"] == pytest.approx(0.4)
+
+
+def test_llm_analytics_splits_recent_successful_latency_samples(db):
+    interactive = (
+        ("chat-feishu-test", "llm.complete"),
+        ("edit-qq-test", "llm.complete"),
+        ("vision-onebot-test", "llm.vision"),
+        (None, "llm.stream"),
+    )
+    for start, (run_id, span) in enumerate(interactive):
+        for latency in range(start + 1, 21, len(interactive)):
+            trace(db, run_id, NOW - timedelta(days=1), latency, span=span)
+    for latency in range(101, 121):
+        trace(db, None if latency == 119 else "pipeline-test", NOW, latency)
+    trace(db, "index-test", NOW, 1_000, span="llm.embed")
+    trace(db, "vision-failed", NOW, 2_000, span="llm.vision", status="error")
+    trace(db, "pipeline-invalid", NOW, 3_000, status="invalid_output")
+    trace(db, "chat-old", NOW - timedelta(days=1, seconds=1), 4_000)
+    trace(db, "pipeline-future", NOW + timedelta(seconds=1), 5_000)
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert (summary["interactive_calls_24h"], summary["interactive_p95_latency_ms_24h"]) == (20, 19)
+    assert (summary["pipeline_calls_24h"], summary["pipeline_p95_latency_ms_24h"]) == (20, 119)
+    assert summary["p95_latency_ms_24h"] == 119
+    assert summary["p95_latency_ms_total"] == 3_000
 
 
 def test_pipeline_health_with_database_records(db, settings):
@@ -1263,6 +1367,8 @@ def test_offline_dashboard_markup(db, settings):
         "探测外部连通性",
         "导出诊断 JSON",
         "Dashboard token",
+        "24h 实时对话 p95",
+        "24h 后台流水线 p95",
     ):
         assert label in page.text
     assert "<script src=" not in page.text and "<link rel=" not in page.text

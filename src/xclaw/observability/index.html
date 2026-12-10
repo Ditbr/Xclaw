@@ -1380,8 +1380,11 @@ function renderAnalytics(parent, data) {
   const dayKpis = add(day,'div',undefined,'kpis');
   dayKpis.style.gridTemplateColumns = 'repeat(auto-fit, minmax(9rem, 1fr))';
   kpi(dayKpis,{name:'trace',label:'调用次数',value:num(s.calls_24h),tone:'info',sub:'错误率 ' + rate(s.error_rate_24h)});
-  kpi(dayKpis,{name:'clock',label:'p95 延迟',value:ms(s.p95_latency_ms_24h),tone:'warn',sub:'平均 ' + ms(s.avg_latency_ms_24h)});
   kpi(dayKpis,{name:'coins',label:'总 Token',value:num(s.tokens_24h),tone:'neutral',sub:'成本 ' + usd(s.cost_usd_24h)});
+  kpi(dayKpis,{name:'clock',label:'24h 实时对话 p95',value:ms(s.interactive_p95_latency_ms_24h),tone:'warn',
+    sub:present(s.interactive_calls_24h) ? '成功样本 ' + num(s.interactive_calls_24h) + ' 次' : '总 p95 ' + ms(s.p95_latency_ms_24h)});
+  kpi(dayKpis,{name:'clock',label:'24h 后台流水线 p95',value:ms(s.pipeline_p95_latency_ms_24h),tone:'warn',
+    sub:'成功样本 ' + num(s.pipeline_calls_24h) + ' 次'});
   const total = panel(add(cards,'div',undefined,'span-6'),'累计','panel');
   const totalKpis = add(total,'div',undefined,'kpis');
   totalKpis.style.gridTemplateColumns = 'repeat(auto-fit, minmax(9rem, 1fr))';

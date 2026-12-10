@@ -151,12 +151,33 @@ def evaluate_diagnostics(
     add("pipeline", "llm_errors", _llm_error_level(summary, 5), "LLM error rate over 24 hours",
         "模型错误率", _LLM_ERROR_SUGGESTION,
         rate=summary.get("error_rate_24h"), calls=summary.get("calls_24h"))
-    p95 = summary.get("p95_latency_ms_24h")
+    chat_p95 = summary.get("interactive_p95_latency_ms_24h")
+    chat_threshold_ms = settings.dashboard_chat_p95_warning_ms
+    chat_status = (
+        "skipped" if chat_p95 is None else ("warning" if chat_p95 > chat_threshold_ms else "passed")
+    )
+    add("pipeline", "llm_chat_latency", chat_status, "Interactive LLM p95 latency over 24 hours",
+        "实时对话 p95 延迟", "排查对话模型响应时间、工具调用耗时与上游代理链路",
+        latency_ms=chat_p95, threshold_ms=chat_threshold_ms,
+        calls=summary.get("interactive_calls_24h"))
+
+    pipeline_p95 = summary.get("pipeline_p95_latency_ms_24h")
+    if (
+        "pipeline_p95_latency_ms_24h" not in summary
+        and "interactive_p95_latency_ms_24h" not in summary
+    ):
+        pipeline_p95 = summary.get("p95_latency_ms_24h")
     threshold_ms = settings.dashboard_llm_p95_warning_ms
-    latency_status = "skipped" if p95 is None else ("warning" if p95 > threshold_ms else "passed")
-    add("pipeline", "llm_latency", latency_status, "LLM p95 latency over 24 hours",
-        "模型 p95 延迟", "按模型和链路查看慢请求，检查上游响应时间与并发负载",
-        latency_ms=p95, threshold_ms=threshold_ms)
+    latency_status = (
+        "skipped" if pipeline_p95 is None
+        else ("warning" if pipeline_p95 > threshold_ms else "passed")
+    )
+    pipeline_samples = (
+        {"calls": summary["pipeline_calls_24h"]} if "pipeline_calls_24h" in summary else {}
+    )
+    add("pipeline", "llm_latency", latency_status, "Pipeline LLM p95 latency over 24 hours",
+        "后台流水线 p95 延迟", "按模型和链路查看慢请求，检查上游响应时间与并发负载",
+        latency_ms=pipeline_p95, threshold_ms=threshold_ms, **pipeline_samples)
     stuck = pipeline.get("stuck_runs", [])
     add("pipeline", "stuck_runs", "warning" if stuck else "passed",
         "Pipeline runs active for more than 30 minutes",

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None
     dashboard_token: str = ""
+    dashboard_chat_p95_warning_ms: float = Field(default=45_000.0, gt=0, allow_inf_nan=False)
     dashboard_llm_p95_warning_ms: float = Field(default=90_000.0, gt=0, allow_inf_nan=False)
     generated_artifact_max_age_days: int = Field(default=14, ge=1)
     generated_artifact_max_files: int = Field(default=50, ge=1)
