@@ -94,11 +94,17 @@ def evaluate_diagnostics(
 
     memory = hardware.get("memory", {})
     ram_available, ram_percent = memory.get("ram_available_mb"), memory.get("ram_percent")
+    ram_total = memory.get("ram_total_mb")
+    if ram_total is not None and ram_total > 0:
+        warning_mb = min(500.0, ram_total * 0.20)
+        critical_mb = min(300.0, ram_total * 0.10)
+    else:
+        warning_mb, critical_mb = 500.0, 300.0
     ram_level = _threshold(ram_percent, 85, 92)
     if ram_available is not None:
-        if ram_available < 300:
+        if ram_available < critical_mb:
             ram_level = "critical"
-        elif ram_available < 500 and ram_level != "critical":
+        elif ram_available < warning_mb and ram_level != "critical":
             ram_level = "warning"
         elif ram_level == "skipped":
             ram_level = "passed"

@@ -9,7 +9,13 @@ from dataclasses import dataclass
 
 import httpx
 
-from xclaw.collectors.base import USER_AGENT, BaseCollector, clean_text, parse_datetime
+from xclaw.collectors.base import (
+    USER_AGENT,
+    BaseCollector,
+    clean_text,
+    parse_datetime,
+    request_with_retry,
+)
 from xclaw.models import RawItem, SourceConfig, SourceType
 
 GITHUB_API_BASE = "https://api.github.com"
@@ -89,10 +95,14 @@ class GitHubReleasesCollector(BaseCollector):
         url = f"{GITHUB_API_BASE}/repos/{repo}/releases"
         if etag:
             headers = {**headers, "If-None-Match": etag}
-        response = await client.get(url, params={"per_page": max_per_repo}, headers=headers)
-        if response.status_code == 304 and etag:
-            return [], response.headers.get("ETag", etag)
-        response.raise_for_status()
+        try:
+            response = await request_with_retry(
+                lambda: client.get(url, params={"per_page": max_per_repo}, headers=headers)
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 304 and etag:
+                return [], exc.response.headers.get("ETag", etag)
+            raise
         payload = response.json()
         if not isinstance(payload, list):
             raise ValueError("Expected a list of GitHub releases")

@@ -497,6 +497,33 @@ def test_healthy_diagnostics(db, settings, diagnostic_inputs):
     assert result["summary"]["passed"] == len(result["checks"])
 
 
+@pytest.mark.parametrize(
+    ("total_mb", "available_mb", "percent", "severity"),
+    [
+        (1870, 483, 74, "passed"),
+        (1870, 370, 74, "warning"),
+        (1870, 187, 74, "warning"),
+        (1870, 180, 74, "critical"),
+        (4096, 500, 70, "passed"),
+        (4096, 499, 70, "warning"),
+        (4096, 300, 70, "warning"),
+        (4096, 299, 70, "critical"),
+    ],
+)
+def test_diagnostic_ram_thresholds_scale_with_host_memory(
+    db, settings, diagnostic_inputs, total_mb, available_mb, percent, severity,
+):
+    diagnostic_inputs["hardware"]["memory"].update(
+        ram_total_mb=total_mb,
+        ram_available_mb=available_mb,
+        ram_percent=percent,
+    )
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    ram = next(check for check in result["checks"] if check["id"] == "ram")
+    assert ram["severity"] == severity
+    assert ram["details"] == {"available_mb": available_mb, "percent": percent}
+
+
 @pytest.fixture
 def reported_diagnostics(db, settings, diagnostic_inputs):
     def evaluate(reporter, now=NOW):

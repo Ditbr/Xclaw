@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from xclaw.collectors import arxiv
+from xclaw.collectors import arxiv, base
 from xclaw.collectors.arxiv import ArxivCollector
 from xclaw.collectors.github import GitHubReleasesCollector
 from xclaw.collectors.registry import CollectorRegistry, run_collection
@@ -349,6 +349,34 @@ async def test_arxiv_reports_bounded_403_diagnostics_without_retrying() -> None:
     assert len(str(error.value)) < 320
 
 
+async def test_github_retries_timeout_on_conditional_request(monkeypatch) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr(base.asyncio, "sleep", sleep)
+    repo = "modelcontextprotocol/python-sdk"
+    source = SourceConfig(
+        id="github", name="GitHub", type=SourceType.GITHUB_RELEASES,
+        params={"repos": [repo]},
+    )
+    sent_etags = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_etags.append(request.headers.get("If-None-Match"))
+        if len(sent_etags) == 1:
+            raise httpx.ConnectTimeout("connection timed out", request=request)
+        return httpx.Response(304, headers={"ETag": '"refreshed"'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        batch = await GitHubReleasesCollector().fetch_releases(
+            source, client, etags={repo: '"cached"'},
+        )
+
+    assert sent_etags == ['"cached"', '"cached"']
+    sleep.assert_awaited_once()
+    assert batch.items == []
+    assert batch.etags == {repo: '"refreshed"'}
+    assert batch.repo_errors == {}
+
+
 async def test_github_keeps_successes_and_reuses_etags_by_repo(tmp_path: Path) -> None:
     db = Database(tmp_path / "xclaw.db")
     db.init_schema()
@@ -473,6 +501,33 @@ async def test_github_refetches_when_collection_window_is_disabled(tmp_path):
     assert cached.fetched == 0
     assert unfiltered.inserted == 1
     assert len(list(vault.vault_dir.rglob("*.md"))) == 1
+
+
+@pytest.mark.parametrize("transient", [httpx.ConnectTimeout, httpx.ReadTimeout, 503])
+async def test_rss_retries_transient_failures(monkeypatch, transient) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr(base.asyncio, "sleep", sleep)
+    source = SourceConfig(
+        id="rss", name="Blog RSS", type=SourceType.RSS,
+        params={"url": "https://example.com/rss.xml"},
+    )
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 3:
+            return httpx.Response(200, text=RSS_FIXTURE)
+        if isinstance(transient, int):
+            return httpx.Response(transient)
+        raise transient("request timed out", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        [item] = await RSSCollector().fetch(source, client)
+
+    assert item.external_id == "post-1"
+    assert attempts == 3
+    assert sleep.await_count == 2
 
 
 async def test_atom_prefers_alternate_url_and_skips_incomplete_entries():

@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
-from xclaw.collectors.base import BaseCollector, clean_text, parse_datetime
+from xclaw.collectors.base import BaseCollector, clean_text, parse_datetime, request_with_retry
 from xclaw.models import RawItem, SourceConfig, SourceType
 
 
@@ -42,12 +42,13 @@ class RSSCollector(BaseCollector):
             body = await fetch_public_rss(feed_url, timeout_seconds=self._timeout_seconds)
             return self._parse_feed(source.id, body, max_items=max_items)
 
-        response = await client.get(
-            feed_url,
-            headers={"User-Agent": "xclaw/0.1.0 (+https://github.com/xclaw)"},
-            follow_redirects=True,
+        response = await request_with_retry(
+            lambda: client.get(
+                feed_url,
+                headers={"User-Agent": "xclaw/0.1.0 (+https://github.com/xclaw)"},
+                follow_redirects=True,
+            )
         )
-        response.raise_for_status()
         return self._parse_feed(source.id, response.text, max_items=max_items)
 
     @staticmethod

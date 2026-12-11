@@ -696,6 +696,23 @@
 
 ---
 
+### FIX-040: RSS/GitHub 采集瞬时超时无重试与小内存宿主机 RAM 阈值误报
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-11
+* **影响位置**：`src/xclaw/collectors/rss.py`、`src/xclaw/collectors/github.py`、`src/xclaw/observability/diagnostics.py`
+* **现象与复现**：
+  * 看板健康分降至 `76`，同时出现 3 项告警：`stale_sources`（`Google DeepMind Blog` 连续两轮 `ConnectTimeout`/`ConnectError`、`Lil'Log` 单次 `ReadTimeout`）、`ram`（`1.8 GiB` 宿主机可用 `483 MiB` / 占比 `74.2%` 触发 `< 500 MiB` 告警）、`llm_latency`（后台流水线 24h p95 `93.2s` > `90s`）。
+* **根因分析**：
+  * `RSSCollector` 与 `GitHubReleasesCollector` 未复用 `collectors/base.py` 已有的 `request_with_retry()`，跨境网络偶发单次丢包即整轮采集失败。
+  * `diagnostics.py` 对主机可用内存硬编码 `< 500 MiB` 告警 / `< 300 MiB` 严重，在 `1.8 GiB` 小内存云主机上仅用 `73.3%` 即触发告警，与 `85%` 比例阈值冲突。
+  * 线上思考模型单次 L2 研读约 3,000 completion tokens（正常 `55–105s`），默认 `120s` 超时易截断重试放大至 `145–190s`。
+* **修复方案**：
+  1. `RSSCollector.fetch()` 与 `GitHubReleasesCollector._fetch_repo()` 统一接入 `request_with_retry()`（最多 3 次退避重试瞬时传输错误与 `429/503`，同时保持 GitHub `304 Not Modified` ETag 缓存语义）。
+  2. `evaluate_diagnostics()` 在上报 `ram_total_mb > 0` 时按总内存缩放绝对可用阈值：`warning_mb = min(500.0, ram_total_mb * 0.20)`、`critical_mb = min(300.0, ram_total_mb * 0.10)`；未提供总内存时保持原 `500 / 300` 兼容默认值。
+  3. ECS 线上 `.env` 调优 `XCLAW_LLM_TIMEOUT_SECONDS=180`（避免 L2 截断重算）与 `XCLAW_DASHBOARD_LLM_P95_WARNING_MS=120000`（实时对话仍维持 `45s`），并执行 `xclaw collect` 刷新信源。
+* **修复结果**：全量测试 **908 passed**，`uv run ruff check src tests` 与 `git diff --check` 全绿。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown
