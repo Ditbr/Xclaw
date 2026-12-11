@@ -946,6 +946,12 @@ async def _run_heartbeat(
                 "%s Heartbeat workspace is busy. Retrying in %s minute(s).", channel_name, interval
             )
             await asyncio.sleep(interval * 60)
+        except Exception as error:
+            service._record_error(error)
+            logger.exception(
+                "%s heartbeat scheduler failed. Retrying in %s minute(s).", channel_name, interval
+            )
+            await asyncio.sleep(interval * 60)
 
 
 async def _serve_qq(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import inspect
+import logging
 import signal
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -28,7 +29,11 @@ from xclaw.storage.db import Database, raw_item_from_row
 from xclaw.storage.retrieval import index_document_chunks
 from xclaw.storage.vault import MarkdownVault
 
+logger = logging.getLogger(__name__)
+
 _MISSING_KEYS = {"", "your_api_key_here"}
+_RETRY_BASE_SECONDS = 15 * 60
+_MAX_AUTO_RESUME_ATTEMPTS = 2
 
 
 @dataclass
@@ -88,6 +93,7 @@ class Heartbeat:
         self.db = db
         self.vault = vault
         self.settings = settings
+        self._last_run_id: str | None = None
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
@@ -124,43 +130,108 @@ class Heartbeat:
         )
         if interval < 1:
             raise ValueError("Heartbeat interval must be at least one minute.")
+        pending_resume_run_id: str | None = None
+        resume_attempts = 0
+        consecutive_failures = 0
         with (
             self._lock() if lock_between_runs else nullcontext(),
             _handle_stop_signals() if handle_signals else nullcontext(),
         ):
             while True:
+                active_run_id = None
+                retry_seconds = None
                 with nullcontext() if lock_between_runs else self._lock():
-                    result = await self._start(limit, digest_only=False)
+                    try:
+                        self._last_run_id = None
+                        if pending_resume_run_id is not None and self._is_resumable(
+                            pending_resume_run_id
+                        ):
+                            active_run_id = pending_resume_run_id
+                            result = await self._resume_unlocked(active_run_id)
+                        else:
+                            pending_resume_run_id = None
+                            resume_attempts = 0
+                            result = await self._start(limit, digest_only=False)
+                    except (HeartbeatBusy, HeartbeatInterrupted):
+                        raise
+                    except Exception:
+                        consecutive_failures += 1
+                        failed_run_id = active_run_id or self._last_run_id
+                        if (
+                            failed_run_id
+                            and self._is_resumable(failed_run_id)
+                            and resume_attempts < _MAX_AUTO_RESUME_ATTEMPTS
+                        ):
+                            pending_resume_run_id = failed_run_id
+                            resume_attempts += 1
+                        else:
+                            pending_resume_run_id = None
+                            resume_attempts = 0
+                        retry_seconds = min(
+                            interval * 60, _RETRY_BASE_SECONDS * (2 ** (consecutive_failures - 1))
+                        )
+                        logger.exception(
+                            "Heartbeat cycle failed (attempt %s, next_resume=%s); "
+                            "retrying in %.0f second(s)",
+                            consecutive_failures, pending_resume_run_id, retry_seconds,
+                        )
+                if retry_seconds is not None:
+                    await asyncio.sleep(retry_seconds)
+                    continue
+
+                pending_resume_run_id = None
+                resume_attempts = 0
+                consecutive_failures = 0
                 if on_result is not None:
-                    delivery = on_result(result)
-                    if inspect.isawaitable(delivery):
-                        await delivery
+                    try:
+                        delivery = on_result(result)
+                        if inspect.isawaitable(delivery):
+                            await delivery
+                    except (HeartbeatBusy, HeartbeatInterrupted):
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Heartbeat result callback failed for run %s",
+                            getattr(result, "run_id", None),
+                        )
                 await asyncio.sleep(interval * 60)
 
     async def resume(self, run_id: str | None = None) -> DigestResult:
         """Resume an explicit run, or the newest unfinished checkpointed run."""
         with self._lock(), _handle_stop_signals():
-            run = (
-                self.db.get_latest_resumable_run()
-                if run_id is None
-                else self.db.get_pipeline_run(run_id)
-            )
-            if run is None:
-                if run_id is None:
-                    raise ValueError("No resumable pipeline run found.")
-                raise ValueError(f"Pipeline run {run_id} was not found.")
-            run_id = run["run_id"]
-            checkpoints = self.db.load_checkpoints(run_id)
-            if (
-                run["pipeline_type"] not in {"digest", "heartbeat"}
-                or run["status"] not in {"running", "failed", "interrupted"}
-                or "collect" not in checkpoints
-            ):
-                raise ValueError(f"Pipeline run {run_id} is not resumable ({run['status']}).")
-            self.db.record_pipeline_run(run_id, run["pipeline_type"], "running")
-            return await self._execute(
-                run_id, run["pipeline_type"], datetime.fromisoformat(run["started_at"]), checkpoints
-            )
+            return await self._resume_unlocked(run_id)
+
+    async def _resume_unlocked(self, run_id: str | None = None) -> DigestResult:
+        run = (
+            self.db.get_latest_resumable_run()
+            if run_id is None
+            else self.db.get_pipeline_run(run_id)
+        )
+        if run is None:
+            if run_id is None:
+                raise ValueError("No resumable pipeline run found.")
+            raise ValueError(f"Pipeline run {run_id} was not found.")
+        run_id = run["run_id"]
+        checkpoints = self.db.load_checkpoints(run_id)
+        if (
+            run["pipeline_type"] not in {"digest", "heartbeat"}
+            or run["status"] not in {"running", "failed", "interrupted"}
+            or "collect" not in checkpoints
+        ):
+            raise ValueError(f"Pipeline run {run_id} is not resumable ({run['status']}).")
+        self.db.record_pipeline_run(run_id, run["pipeline_type"], "running")
+        return await self._execute(
+            run_id, run["pipeline_type"], datetime.fromisoformat(run["started_at"]), checkpoints
+        )
+
+    def _is_resumable(self, run_id: str) -> bool:
+        run = self.db.get_pipeline_run(run_id)
+        return (
+            run is not None
+            and run["pipeline_type"] in {"digest", "heartbeat"}
+            and run["status"] in {"running", "failed", "interrupted"}
+            and "collect" in self.db.load_checkpoints(run_id)
+        )
 
     async def _start(self, limit: int | None, *, digest_only: bool) -> DigestResult:
         if limit is not None and limit < 1:
@@ -171,6 +242,7 @@ class Heartbeat:
         self.db.record_pipeline_run(
             run_id, pipeline_type, "running", initial_checkpoint=("collect", collect)
         )
+        self._last_run_id = run_id
         run = self.db.get_pipeline_run(run_id)
         assert run is not None
         started_at = datetime.fromisoformat(run["started_at"])

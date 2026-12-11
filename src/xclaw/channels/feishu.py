@@ -2409,6 +2409,12 @@ def _serve_on_loop(
             except HeartbeatBusy as error:
                 logger.warning("%s Retrying in %s minute(s).", error, interval)
                 await asyncio.sleep(interval * 60)
+            except Exception as error:
+                reporter.record_error(error)
+                logger.exception(
+                    "Feishu heartbeat scheduler failed. Retrying in %s minute(s).", interval
+                )
+                await asyncio.sleep(interval * 60)
 
     def on_message(data: Any) -> None:
         event = getattr(data, "event", None)

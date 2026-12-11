@@ -9,6 +9,7 @@ import signal
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -324,6 +325,221 @@ async def test_scheduler_can_release_lock_between_runs(heartbeat, monkeypatch) -
         scheduled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await scheduled
+
+
+async def test_scheduler_resumes_after_synthesis_timeout(heartbeat, monkeypatch, caplog) -> None:
+    from openai import APITimeoutError
+
+    from xclaw.llm.router import ModelRouter
+    from xclaw.pipeline import heartbeat as pipeline
+
+    db = heartbeat.db
+    expected = [_insert(db, number) for number in range(1, 3)]
+    collection_calls = []
+    synthesis_calls = []
+    sleeps = []
+    delivered = []
+
+    async def collect(*args, **kwargs):
+        collection_calls.append(True)
+        return []
+
+    async def complete(self, messages, schema, *, tier, run_id, **kwargs):
+        if tier == "fast":
+            return schema(relevance=8, novelty=8, reason="Relevant", tags=[])
+        title = json.loads(messages[-1]["content"])["representative"]["title"]
+        synthesis_calls.append((run_id, title))
+        if len(synthesis_calls) == 2:
+            raise APITimeoutError(request=httpx.Request("POST", "https://example.test"))
+        return _note(schema, title)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        with heartbeat._lock():
+            if len(sleeps) == 1:
+                run = db.get_latest_resumable_run()
+                assert run["status"] == "failed"
+                assert run["error"] == "APITimeoutError"
+                checkpoints = db.load_checkpoints(run["run_id"])
+                assert checkpoints["synthesize"]["completed_clusters"] == {"2": expected[1]}
+                assert delivered == []
+                return
+        raise asyncio.CancelledError
+
+    async def deliver(result):
+        delivered.append(result)
+
+    monkeypatch.setattr(pipeline, "run_collection", collect)
+    monkeypatch.setattr(ModelRouter, "complete_structured", complete)
+    monkeypatch.setattr(pipeline.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await heartbeat.run_forever(
+            interval_minutes=30, on_result=deliver, handle_signals=False, lock_between_runs=False,
+        )
+
+    [result] = delivered
+    assert sleeps == [900, 1800]
+    assert len(collection_calls) == 1
+    assert synthesis_calls == [
+        (result.run_id, "Agent runtime 2"),
+        (result.run_id, "Agent runtime 1"),
+        (result.run_id, "Agent runtime 1"),
+    ]
+    assert [note.doc_id for note in result.notes] == expected[::-1]
+    assert db.get_pipeline_run(result.run_id)["status"] == "completed"
+    assert db.get_stats()["pipeline_runs_count"] == 1
+    assert f"Heartbeat cycle failed (attempt 1, next_resume={result.run_id})" in caplog.text
+
+
+async def test_scheduler_starts_fresh_after_two_failed_resumes(heartbeat, monkeypatch) -> None:
+    from xclaw.pipeline import heartbeat as pipeline
+
+    dedup = heartbeat._dedup
+    dedup_ids = []
+    sleeps = []
+    delivered = []
+
+    async def collect(*args, **kwargs):
+        return []
+
+    async def fail_dedup(run_id, *args):
+        dedup_ids.append(run_id)
+        if len(dedup_ids) <= 3:
+            raise RuntimeError("transient dedup failure")
+        return await dedup(run_id, *args)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if delivered:
+            raise asyncio.CancelledError
+        assert len(sleeps) <= 3
+
+    monkeypatch.setattr(pipeline, "run_collection", collect)
+    monkeypatch.setattr(heartbeat, "_dedup", fail_dedup)
+    monkeypatch.setattr(pipeline.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await heartbeat.run_forever(
+            interval_minutes=40, on_result=delivered.append, handle_signals=False,
+        )
+
+    [result] = delivered
+    failed_run_id = dedup_ids[0]
+    assert sleeps == [900, 1800, 2400, 2400]
+    assert dedup_ids == [failed_run_id] * 3 + [result.run_id]
+    assert failed_run_id != result.run_id
+    assert heartbeat.db.get_pipeline_run(failed_run_id)["status"] == "failed"
+    assert heartbeat.db.get_pipeline_run(result.run_id)["status"] == "completed"
+
+
+async def test_scheduler_starts_fresh_after_external_resume(heartbeat, monkeypatch) -> None:
+    from xclaw.pipeline import heartbeat as pipeline
+
+    collect = heartbeat._collect
+    collected_ids = []
+    resumed_ids = []
+    delivered = []
+    sleeps = []
+
+    async def fail_first_collection(run_id, *args):
+        collected_ids.append(run_id)
+        if len(collected_ids) == 1:
+            raise RuntimeError("transient collection failure")
+        return await collect(run_id, *args)
+
+    async def run_collection(*args, **kwargs):
+        return []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            result = await heartbeat.resume(collected_ids[0])
+            resumed_ids.append(result.run_id)
+            return
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(pipeline, "run_collection", run_collection)
+    monkeypatch.setattr(heartbeat, "_collect", fail_first_collection)
+    monkeypatch.setattr(pipeline.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await heartbeat.run_forever(
+            interval_minutes=5, on_result=delivered.append, handle_signals=False,
+            lock_between_runs=False,
+        )
+
+    [result] = delivered
+    [externally_completed_id] = resumed_ids
+    assert sleeps == [300, 300]
+    assert collected_ids == [externally_completed_id, externally_completed_id, result.run_id]
+    assert result.run_id != externally_completed_id
+    assert heartbeat.db.get_pipeline_run(externally_completed_id)["status"] == "completed"
+
+
+async def test_scheduler_waits_full_interval_after_callback_failure(
+    heartbeat, monkeypatch, caplog
+) -> None:
+    from xclaw.pipeline import heartbeat as pipeline
+
+    events = []
+
+    async def collect(*args, **kwargs):
+        events.append("collect")
+        return []
+
+    def deliver(result):
+        events.append(result.run_id)
+        if len(events) == 2:
+            raise RuntimeError("transient delivery failure")
+
+    async def sleep(seconds):
+        events.append(seconds)
+        if len(events) > 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(pipeline, "run_collection", collect)
+    monkeypatch.setattr(pipeline.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await heartbeat.run_forever(interval_minutes=30, on_result=deliver, handle_signals=False)
+
+    first_run_id, second_run_id = events[1], events[4]
+    assert events == ["collect", first_run_id, 1800, "collect", second_run_id, 1800]
+    assert first_run_id != second_run_id
+    assert heartbeat.db.get_pipeline_run(first_run_id)["status"] == "completed"
+    assert f"Heartbeat result callback failed for run {first_run_id}" in caplog.text
+
+
+@pytest.mark.parametrize("error_kind", ["lock", "cycle", "callback-busy", "callback-interrupted"])
+async def test_scheduler_propagates_busy_and_interrupted(
+    heartbeat, monkeypatch, error_kind
+) -> None:
+    from xclaw.pipeline import heartbeat as pipeline
+
+    async def sleep(seconds):
+        pytest.fail("Heartbeat should propagate the error before sleeping")
+
+    monkeypatch.setattr(pipeline.asyncio, "sleep", sleep)
+    if error_kind == "lock":
+        with heartbeat._lock(), pytest.raises(pipeline.HeartbeatBusy):
+            await heartbeat.run_forever(handle_signals=False, lock_between_runs=False)
+        return
+
+    error = (
+        pipeline.HeartbeatBusy("offline busy") if error_kind == "callback-busy"
+        else pipeline.HeartbeatInterrupted(signal.SIGTERM)
+    )
+
+    async def start(*args, **kwargs):
+        if error_kind == "cycle":
+            raise error
+
+    async def deliver(result):
+        raise error
+
+    monkeypatch.setattr(heartbeat, "_start", start)
+    with pytest.raises(type(error)) as caught:
+        await heartbeat.run_forever(
+            on_result=deliver, handle_signals=False, lock_between_runs=False,
+        )
+    assert caught.value is error
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])

@@ -681,6 +681,21 @@
 
 ---
 
+### FIX-039: 心跳周期瞬时超时导致后台调度协程永久退出
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-11
+* **影响位置**：`src/xclaw/pipeline/heartbeat.py`、`src/xclaw/channels/feishu.py`、`src/xclaw/channels/qq.py`
+* **现象与复现**：
+  * 看板健康分降至 `92`，`heartbeat_freshness` 报 `warning`（距上次成功心跳超 `1667` 分钟，超过 `720` 分钟阈值），同时向量覆盖率略降至 `97.3%`。
+  * 核查运行日志与 `pipeline_runs`，心跳 `8efc62ce2439` 在 L2 精读第 4 篇时遭遇 `openai.APITimeoutError`，此后超过 21 小时未再触发任何心跳运行，已合成的 3 篇笔记也滞留在未嵌入/未发布简报状态。
+* **根因分析**：
+  * `Heartbeat.run_forever()` 未捕获单次周期内的瞬时异常，`feishu.py:schedule_heartbeat` 与 `qq.py:_run_heartbeat` 亦仅捕获 `HeartbeatBusy`，导致单次 LLM 超时或网络抖动直接令后台心跳协程异常退出且永不恢复（在 QQ `TaskGroup` 下还会级联中止整个服务）。
+* **修复方案**：
+  1. `Heartbeat.run_forever()` 捕获周期内非停止/非锁冲突异常，先释放文件锁再以 `15m → 30m → …`（上限为心跳间隔）指数退避重试，并对同一次可续跑的失败运行自动从检查点续跑（最多 2 次，避免坏条目死循环）；同时保护 `on_result` 回调异常不终止调度循环。
+  2. `feishu.py:schedule_heartbeat` 与 `qq.py:_run_heartbeat` 增加兜底异常捕获，记录错误、打日志并按心跳间隔重试，保持 `CancelledError` 正常退出与原有 `run_forever` 签名不变。
+* **修复结果**：全量测试 **896 passed**，新增检查点自动续跑、最大续跑次数退回、外部已完成回退、回调异常隔离及飞书/QQ 调度器重试回归测试；`uv run ruff check src tests` 与 `git diff --check` 全绿。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

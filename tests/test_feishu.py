@@ -1127,11 +1127,12 @@ async def test_openapi_messenger_builds_patch_request_and_checks_response(monkey
         messenger.patch_card("om_reply", card)
 
 
-@pytest.mark.parametrize("with_heartbeat", [False, True])
+@pytest.mark.parametrize("heartbeat_mode", ["disabled", "normal", "retry"])
 def test_websocket_dispatch_and_signal_shutdown(
-    workspace, monkeypatch, with_heartbeat, source_errors
+    workspace, monkeypatch, heartbeat_mode, source_errors, caplog
 ):
     db, settings, [note, _] = workspace
+    with_heartbeat = heartbeat_mode != "disabled"
     settings.feishu_app_id = "cli_offline"
     settings.feishu_app_secret = "offline"
     settings.feishu_admin_open_ids = "ou_admin"
@@ -1141,6 +1142,8 @@ def test_websocket_dispatch_and_signal_shutdown(
     )
     calls = []
     scheduler_calls = []
+    heartbeat_error = RuntimeError("offline heartbeat scheduler failure")
+    recorded_errors = []
     watch_job = db.create_watch_job(
         chat_id="job-chat", kind="reminder", title="Test", query_or_message="Reminder",
         schedule_kind="once", schedule_value="2000-01-01T09:00",
@@ -1160,6 +1163,9 @@ def test_websocket_dispatch_and_signal_shutdown(
     ):
         assert interval_minutes == 5 and handle_signals is False
         assert lock_between_runs is False
+        if heartbeat_mode == "retry" and not calls:
+            calls.append("heartbeat-failed")
+            raise heartbeat_error
         try:
             await on_result(replace(digest([note]), source_errors=source_errors))
             await on_result(replace(digest([]), source_errors=source_errors))
@@ -1169,6 +1175,23 @@ def test_websocket_dispatch_and_signal_shutdown(
             calls.append("heartbeat-cancelled")
 
     monkeypatch.setattr(Heartbeat, "run_forever", run_heartbeat)
+    if heartbeat_mode == "retry":
+        original_sleep = asyncio.sleep
+        original_record_error = feishu.BotRuntimeReporter.record_error
+
+        async def sleep(seconds, *args, **kwargs):
+            if seconds == 300:
+                calls.append(("heartbeat-sleep", seconds))
+                return
+            return await original_sleep(seconds, *args, **kwargs)
+
+        def record_error(self, error):
+            recorded_errors.append(error)
+            calls.append("heartbeat-error-recorded")
+            original_record_error(self, error)
+
+        monkeypatch.setattr(feishu.asyncio, "sleep", sleep)
+        monkeypatch.setattr(feishu.BotRuntimeReporter, "record_error", record_error)
 
     async def run_watch_scheduler(self):
         try:
@@ -1266,6 +1289,12 @@ def test_websocket_dispatch_and_signal_shutdown(
         with_heartbeat=with_heartbeat, interval_minutes=5 if with_heartbeat else None,
     )
     heartbeat_calls = ["heartbeat", "heartbeat-cancelled"] if with_heartbeat else []
+    if heartbeat_mode == "retry":
+        assert recorded_errors == [heartbeat_error]
+        assert "Feishu heartbeat scheduler failed" in caplog.text
+        heartbeat_calls[:0] = [
+            "heartbeat-failed", "heartbeat-error-recorded", ("heartbeat-sleep", 300),
+        ]
     assert calls == heartbeat_calls + ["disconnect"]
     assert scheduler_calls == ["started", "cancelled"]
     assert db.get_watch_job(watch_job["id"])["enabled"] == 0

@@ -73,6 +73,33 @@ def transport():
         yield qq.QQTokenProvider("app", "secret", client), client, requests
 
 
+async def test_heartbeat_scheduler_retries_unexpected_errors(monkeypatch, caplog):
+    error = RuntimeError("offline heartbeat scheduler failure")
+    service = Mock(spec=feishu.FeishuBotService)
+    events = []
+
+    async def run_forever(*, interval_minutes, on_result, handle_signals, lock_between_runs):
+        assert interval_minutes == 5 and callable(on_result)
+        assert handle_signals is False and lock_between_runs is False
+        events.append("run")
+        if len(events) == 1:
+            raise error
+        raise asyncio.CancelledError
+
+    async def sleep(seconds):
+        service._record_error.assert_called_once_with(error)
+        events.append(("sleep", seconds))
+
+    heartbeat = Mock(run_forever=run_forever)
+    monkeypatch.setattr(qq.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await qq._run_heartbeat(heartbeat, service, interval=5)
+
+    assert events == ["run", ("sleep", 300), "run"]
+    service._record_error.assert_called_once_with(error)
+    assert "QQ heartbeat scheduler failed" in caplog.text
+
+
 def test_token_cache_refreshes_once_for_concurrent_callers(monkeypatch):
     now = 1000.0
     monkeypatch.setattr(qq.time, "monotonic", lambda: now)
