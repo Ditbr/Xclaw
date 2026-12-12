@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     dashboard_token: str = ""
     dashboard_chat_p95_warning_ms: float = Field(default=45_000.0, gt=0, allow_inf_nan=False)
     dashboard_llm_p95_warning_ms: float = Field(default=90_000.0, gt=0, allow_inf_nan=False)
+    dashboard_alert_enabled: bool = True
+    dashboard_alert_interval_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    dashboard_alert_grace_seconds: float = Field(default=60.0, ge=0.0, allow_inf_nan=False)
+    dashboard_alert_cooldown_seconds: float = Field(default=21600.0, ge=0.0, allow_inf_nan=False)
+    dashboard_alert_min_severity: Literal["warning", "critical"] = "warning"
+    dashboard_alert_probe_endpoints: bool = True
     generated_artifact_max_age_days: int = Field(default=14, ge=1)
     generated_artifact_max_files: int = Field(default=50, ge=1)
     generated_artifact_max_total_mb: int = Field(default=100, ge=1)
@@ -133,7 +139,7 @@ class Settings(BaseSettings):
     onebot_offline_alert_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
     onebot_alert_cooldown_seconds: float = Field(default=3600.0, ge=0.0, allow_inf_nan=False)
 
-    # Optional PushPlus delivery for OneBot alerts
+    # Optional PushPlus delivery for OneBot and dashboard alerts
     pushplus_token: str = Field(default="", repr=False)
     pushplus_topic: str = ""
     pushplus_channel: str = "wechat"

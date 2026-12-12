@@ -1,5 +1,8 @@
 """Read-only HTTP views for an initialized Xclaw workspace."""
 
+import asyncio
+import logging
+from contextlib import asynccontextmanager, suppress
 from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Literal
@@ -12,6 +15,7 @@ from xclaw.config import Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
+from xclaw.observability.alerts import build_diagnostic_alert_tracker, run_diagnostic_alert_loop
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
     evaluate_diagnostics,
@@ -23,13 +27,45 @@ from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 
 Limit = Annotated[int, Query(ge=1, le=500)]
+logger = logging.getLogger(__name__)
 
 
-def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
+def create_dashboard_app(
+    settings: Settings, db: Database, *, start_alert_monitor: bool = True,
+) -> FastAPI:
     db = Database(db.db_path, read_only=True)
     retriever = HybridRetriever(db, settings)
     hardware_monitor = HardwareMonitor()
-    app = FastAPI(title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+
+    async def evaluate_for_alerts():
+        probes = (
+            await probe_configured_endpoints(settings)
+            if settings.dashboard_alert_probe_endpoints else None
+        )
+        return await run_in_threadpool(collect_snapshot, False, probes)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if not start_alert_monitor or (tracker := build_diagnostic_alert_tracker(settings)) is None:
+            yield
+            return
+
+        interval = settings.dashboard_alert_interval_seconds
+        task = asyncio.create_task(run_diagnostic_alert_loop(
+            tracker, evaluate_for_alerts, interval_seconds=interval,
+            startup_delay_seconds=min(30.0, interval),
+        ))
+        logger.info("Dashboard diagnostic alert monitor started")
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(
+        title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
+    )
     page = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
 
     def authorize(
