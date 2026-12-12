@@ -57,6 +57,8 @@ def dashboard(
         raise typer.Exit(1) from error
 
     with _pipeline_errors():
+        import logging
+
         settings = Settings()
         db = Database(settings.db_path)
         if not db.db_path.exists():
@@ -66,6 +68,13 @@ def dashboard(
                 "[yellow]Warning: dashboard is binding outside localhost without "
                 "XCLAW_DASHBOARD_TOKEN.[/yellow]"
             )
+        obs_logger = logging.getLogger("xclaw.observability")
+        if not obs_logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s - %(message)s"))
+            obs_logger.addHandler(handler)
+        obs_logger.setLevel(logging.INFO)
+        obs_logger.propagate = False
         uvicorn.run(create_dashboard_app(settings, db), host=host, port=port, access_log=False)
 
 
