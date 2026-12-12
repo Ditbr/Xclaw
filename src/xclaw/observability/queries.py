@@ -21,6 +21,9 @@ from xclaw.observability.runtime import (
 )
 from xclaw.storage.db import Database
 
+_STUCK_AFTER = timedelta(minutes=30)
+_OVERDUE_AFTER = timedelta(minutes=15)
+
 
 def _decode(row: Row, **fields: str) -> dict[str, Any]:
     record = dict(row)
@@ -41,6 +44,14 @@ def _table_exists(conn: Connection, table_name: str) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _columns(conn: Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+
+
+def _optional(columns: set[str], name: str) -> str:
+    return name if name in columns else f"NULL AS {name}"
 
 
 def _stage7_counts(conn: Connection) -> dict[str, int]:
@@ -271,8 +282,22 @@ def _ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 0.0
 
 
+def _trace_source(conn: Connection) -> str | None:
+    """Keep available trace evidence on workspaces predating optional metrics."""
+    columns = _columns(conn, "traces")
+    if not {"created_at", "status"} <= columns:
+        return None
+    defaults = {
+        "id": "rowid", "run_id": "NULL", "span_name": "NULL", "model": "NULL",
+        "meta_json": "NULL", "latency_ms": "NULL", "prompt_tokens": "0",
+        "completion_tokens": "0", "cost_usd": "0.0",
+    }
+    extra = [f"{value} AS {name}" for name, value in defaults.items() if name not in columns]
+    return f"(SELECT *, {', '.join(extra)} FROM traces)" if extra else "traces"
+
+
 def _trace_rollups(
-    conn: Connection, windows: dict[str, str], *, by_channel: bool = False,
+    conn: Connection, windows: dict[str, str], source: str, *, by_channel: bool = False,
 ) -> dict[str | None, dict[str, Any]]:
     """Aggregate trace metrics and compute nearest-rank latency percentiles."""
     attribution = _TRACE_CHANNEL if by_channel else "NULL"
@@ -282,7 +307,7 @@ def _trace_rollups(
                    julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now) AS recent,
                    status != 'ok' AS failed, prompt_tokens + completion_tokens AS tokens,
                    cost_usd, latency_ms
-            FROM traces
+            FROM {source}
         ), ranked AS (
             SELECT channel, latency_ms, recent, failed,
                    ROW_NUMBER() OVER (PARTITION BY channel ORDER BY latency_ms) AS total_rank,
@@ -353,7 +378,7 @@ def _chat_activity(
 ) -> dict[str, Any]:
     hourly, daily = _activity_buckets(now)
     recent = []
-    if _table_exists(conn, "chat_messages"):
+    if {"chat_id", "role", "created_at"} <= _columns(conn, "chat_messages"):
         sessions = conn.execute("""
             SELECT chat_id, COUNT(*) AS message_count,
                    COUNT(*) FILTER (WHERE role = 'user') AS user_messages,
@@ -435,21 +460,21 @@ def bot_analytics(
         conn.execute("BEGIN")
         activity = _chat_activity(conn, bots, current, windows)
         rollups = {}
-        if _table_exists(conn, "traces"):
-            rollups = _trace_rollups(conn, windows, by_channel=True)
-        if _table_exists(conn, "watch_jobs"):
+        if source := _trace_source(conn):
+            rollups = _trace_rollups(conn, windows, source, by_channel=True)
+        if {"enabled", "chat_id"} <= _columns(conn, "watch_jobs"):
             for channel, count in conn.execute(f"""
                 SELECT {_CHAT_CHANNEL} AS channel, COUNT(*) FROM watch_jobs
                 WHERE enabled = 1 GROUP BY channel
             """):
                 bots[channel]["watch_jobs_active"] = count
-        if _table_exists(conn, "feedback_events"):
+        if "channel" in _columns(conn, "feedback_events"):
             for channel, count in conn.execute("""
                 SELECT channel, COUNT(*) FROM feedback_events GROUP BY channel
             """):
                 if channel in bots:
                     bots[channel]["feedback_count"] = count
-        if _table_exists(conn, "qq_group_members"):
+        if "group_openid" in _columns(conn, "qq_group_members"):
             counts = conn.execute("""
                 SELECT COUNT(*) FILTER (WHERE group_openid GLOB 'onebot:*') AS onebot,
                        COUNT(*) FILTER (WHERE NOT (group_openid GLOB 'onebot:*')) AS qq
@@ -496,17 +521,22 @@ def bot_analytics(
     return {"bots": list(bots.values()), "summary": summary, **activity}
 
 
-def _llm_latency_breakdown(conn: Connection, windows: dict[str, str]) -> dict[str, Any]:
-    row = conn.execute("""
+_LATENCY_CATEGORY = """
+    CASE WHEN run_id GLOB 'chat-*' OR run_id GLOB 'edit-*' OR run_id GLOB 'vision-*'
+              OR span_name = 'llm.stream' THEN 'interactive'
+         WHEN span_name != 'llm.embed' THEN 'pipeline' END
+"""
+_RECENT = "julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now)"
+_LATENCY_SAMPLE = f"status = 'ok' AND latency_ms IS NOT NULL AND {_RECENT}"
+
+
+def _llm_latency_breakdown(
+    conn: Connection, windows: dict[str, str], source: str,
+) -> dict[str, Any]:
+    row = conn.execute(f"""
         WITH samples AS (
-            SELECT latency_ms, CASE
-                WHEN run_id GLOB 'chat-*' OR run_id GLOB 'edit-*' OR run_id GLOB 'vision-*'
-                     OR span_name = 'llm.stream' THEN 'interactive'
-                WHEN span_name != 'llm.embed' THEN 'pipeline'
-            END AS category
-            FROM traces
-            WHERE status = 'ok' AND latency_ms IS NOT NULL
-                AND julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now)
+            SELECT latency_ms, {_LATENCY_CATEGORY} AS category
+            FROM {source} WHERE {_LATENCY_SAMPLE}
         ), ranked AS (
             SELECT category, latency_ms,
                    ROW_NUMBER() OVER (PARTITION BY category ORDER BY latency_ms) AS rank,
@@ -526,14 +556,16 @@ def _llm_latency_breakdown(conn: Connection, windows: dict[str, str]) -> dict[st
     return dict(row)
 
 
-def _model_analytics(conn: Connection, windows: dict[str, str]) -> list[dict[str, Any]]:
-    rows = conn.execute("""
+def _model_analytics(
+    conn: Connection, windows: dict[str, str], source: str,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(f"""
         WITH ranked AS (
             SELECT model, span_name, status, prompt_tokens, completion_tokens, cost_usd, latency_ms,
                    ROW_NUMBER() OVER (PARTITION BY model, span_name ORDER BY latency_ms) AS rank,
                    COUNT(*) OVER (PARTITION BY model, span_name) AS n,
                    julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now) AS recent
-            FROM traces
+            FROM {source}
         )
         SELECT model, span_name, COUNT(*) AS calls, COUNT(*) FILTER (WHERE recent) AS calls_24h,
                COUNT(*) FILTER (WHERE status != 'ok') AS errors,
@@ -566,6 +598,12 @@ def _error_summary(meta_json: str) -> str | None:
     return None
 
 
+def _trace_evidence(row: Row) -> dict[str, Any]:
+    record = dict(row)
+    record["error_summary"] = _error_summary(record.pop("meta_json"))
+    return record
+
+
 def llm_analytics(db: Database, *, now: datetime | None = None) -> dict[str, Any]:
     current = utc_now(now)
     windows = _windows(current)
@@ -579,16 +617,16 @@ def llm_analytics(db: Database, *, now: datetime | None = None) -> dict[str, Any
     errors = []
     with db.connect() as conn:
         conn.execute("BEGIN")
-        if _table_exists(conn, "traces"):
-            summary = _trace_rollups(conn, windows).get(None, summary)
-            summary.update(_llm_latency_breakdown(conn, windows))
-            models = _model_analytics(conn, windows)
-            for row in conn.execute("""
+        if source := _trace_source(conn):
+            summary = _trace_rollups(conn, windows, source).get(None, summary)
+            summary.update(_llm_latency_breakdown(conn, windows, source))
+            models = _model_analytics(conn, windows, source)
+            for row in conn.execute(f"""
                 SELECT date(created_at) AS date, COUNT(*) AS calls,
                        COUNT(*) FILTER (WHERE status != 'ok') AS errors,
                        SUM(prompt_tokens + completion_tokens) AS tokens,
                        SUM(cost_usd) AS cost_usd, AVG(latency_ms) AS avg_latency_ms
-                FROM traces
+                FROM {source}
                 WHERE julianday(created_at) BETWEEN julianday(:first_date) AND julianday(:now)
                 GROUP BY date
             """, windows):
@@ -597,19 +635,17 @@ def llm_analytics(db: Database, *, now: datetime | None = None) -> dict[str, Any
             for row in conn.execute(f"""
                 SELECT id, created_at, run_id, {_TRACE_CHANNEL} AS channel,
                        span_name, model, status, latency_ms, meta_json
-                FROM traces WHERE status != 'ok'
+                FROM {source} WHERE status != 'ok'
                 ORDER BY julianday(created_at) DESC, id DESC LIMIT 30
             """):
-                record = dict(row)
-                record["error_summary"] = _error_summary(record.pop("meta_json"))
-                errors.append(record)
+                errors.append(_trace_evidence(row))
     return {"summary": summary, "by_model": models, "daily_7d": list(daily.values()),
             "recent_errors": errors}
 
 
-def _source_errors(conn: Connection) -> list[dict[str, Any]]:
-    run = conn.execute("""
-        SELECT run_id, stats_json FROM pipeline_runs
+def _source_errors(conn: Connection, columns: set[str]) -> list[dict[str, Any]]:
+    run = conn.execute(f"""
+        SELECT run_id, {_optional(columns, "stats_json")} FROM pipeline_runs
         WHERE pipeline_type IN ('heartbeat', 'digest', 'collect')
         ORDER BY julianday(started_at) DESC, rowid DESC LIMIT 1
     """).fetchone()
@@ -621,10 +657,10 @@ def _source_errors(conn: Connection) -> list[dict[str, Any]]:
          if isinstance(stats.get(key), list)),
         None,
     )
-    if sources is None and _table_exists(conn, "checkpoints"):
+    if sources is None and {"run_id", "step_name", "state_json"} <= _columns(conn, "checkpoints"):
         checkpoint = conn.execute("""
             SELECT state_json FROM checkpoints WHERE run_id = ? AND step_name = 'collect'
-            ORDER BY id DESC LIMIT 1
+            ORDER BY rowid DESC LIMIT 1
         """, (run["run_id"],)).fetchone()
         if checkpoint:
             sources = _json_object(checkpoint["state_json"]).get("sources")
@@ -654,12 +690,15 @@ def pipeline_health(
     failed = overdue = searchable = embedded = 0
     with db.connect() as conn:
         conn.execute("BEGIN")
-        if _table_exists(conn, "pipeline_runs"):
-            latest_row = conn.execute("""
-                SELECT run_id, pipeline_type, started_at, finished_at FROM pipeline_runs
+        runs = _columns(conn, "pipeline_runs")
+        if {"run_id", "pipeline_type", "started_at", "status"} <= runs:
+            finished = "finished_at" if "finished_at" in runs else "NULL"
+            latest_row = conn.execute(f"""
+                SELECT run_id, pipeline_type, started_at, {finished} AS finished_at
+                FROM pipeline_runs
                 WHERE pipeline_type IN ('heartbeat', 'digest')
                   AND status IN ('completed', 'complete')
-                ORDER BY julianday(COALESCE(finished_at, started_at)) DESC, rowid DESC LIMIT 1
+                ORDER BY julianday(COALESCE({finished}, started_at)) DESC, rowid DESC LIMIT 1
             """).fetchone()
             if latest_row is not None:
                 latest = dict(latest_row)
@@ -672,36 +711,38 @@ def pipeline_health(
                     SELECT run_id, pipeline_type, started_at FROM pipeline_runs
                     WHERE status = 'running' AND julianday(started_at) < julianday(?)
                     ORDER BY julianday(started_at), run_id
-                """, ((current - timedelta(minutes=30)).isoformat(),))
+                """, ((current - _STUCK_AFTER).isoformat(),))
             ]
-            source_errors = _source_errors(conn)
-        if _table_exists(conn, "sources"):
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
+            source_errors = _source_errors(conn, runs)
+        columns = _columns(conn, "sources")
+        if {"id", "name", "enabled"} <= columns:
             enabled = (
                 "COALESCE(enabled_override, enabled)"
                 if "enabled_override" in columns else "enabled"
             )
             for row in conn.execute(f"""
-                SELECT id, name, last_fetched_at FROM sources WHERE {enabled} = 1 ORDER BY id
+                SELECT id, name, {_optional(columns, "last_fetched_at")}
+                FROM sources WHERE {enabled} = 1 ORDER BY id
             """):
                 fetched_at = parse_timestamp(row["last_fetched_at"])
                 stale = fetched_at is None or current - fetched_at > timedelta(days=1)
                 sources.append(dict(row, stale=stale))
-        if _table_exists(conn, "raw_items"):
+        if "status" in _columns(conn, "raw_items"):
             failed = conn.execute(
                 "SELECT COUNT(*) FROM raw_items WHERE status = 'failed'"
             ).fetchone()[0]
-        if _table_exists(conn, "watch_jobs"):
+        if {"enabled", "next_run_at"} <= _columns(conn, "watch_jobs"):
             overdue = conn.execute("""
                 SELECT COUNT(*) FROM watch_jobs
                 WHERE enabled = 1 AND julianday(next_run_at) < julianday(?)
-            """, ((current - timedelta(minutes=15)).isoformat(),)).fetchone()[0]
-        if _table_exists(conn, "chunks") and _table_exists(conn, "documents"):
+            """, ((current - _OVERDUE_AFTER).isoformat(),)).fetchone()[0]
+        chunks = _columns(conn, "chunks")
+        if "doc_id" in chunks and {"doc_id", "doc_tier"} <= _columns(conn, "documents"):
             searchable = conn.execute("""
                 SELECT COUNT(*) FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
                 WHERE d.doc_tier != 'inbox'
             """).fetchone()[0]
-            if searchable and _table_exists(conn, "chunk_embeddings"):
+            if searchable and _has_embeddings(conn, chunks):
                 embedded = conn.execute("""
                     SELECT COUNT(*) FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
                     WHERE d.doc_tier != 'inbox' AND EXISTS (
@@ -714,3 +755,133 @@ def pipeline_health(
         "embedded_chunks": embedded, "vector_coverage": _ratio(embedded, searchable),
         "recent_source_errors": source_errors,
     }
+
+
+def diagnostic_traces(
+    db: Database, now: datetime, *, channel: str | None = None, latency: str | None = None,
+) -> list[dict[str, Any]]:
+    """Select evidence before limiting, including older failures for channel checks."""
+    with db.connect() as conn:
+        source = _trace_source(conn)
+        if not source:
+            return []
+        where = f"status != 'ok' AND {_RECENT}"
+        order = "julianday(created_at) DESC, id DESC"
+        if channel is not None:
+            where = f"status != 'ok' AND ({_TRACE_CHANNEL}) = :channel"
+        elif latency is not None:
+            where = f"{_LATENCY_SAMPLE} AND ({_LATENCY_CATEGORY}) = :latency"
+            order = "latency_ms DESC, " + order
+        rows = conn.execute(f"""
+            SELECT created_at, run_id, span_name, model, status, latency_ms, meta_json
+            FROM {source} WHERE {where} ORDER BY {order} LIMIT 15
+        """, {**_windows(now), "channel": channel, "latency": latency})
+        return [_trace_evidence(row) for row in rows]
+
+
+def diagnostic_runs(
+    db: Database, now: datetime, *, stuck_first: bool,
+) -> tuple[list[dict[str, Any]], str | None]:
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        columns = _columns(conn, "pipeline_runs")
+        if not {"run_id", "pipeline_type", "status", "started_at"} <= columns:
+            return [], None
+        checkpoints = _columns(conn, "checkpoints")
+        last_step = "NULL"
+        resumable = None
+        if {"step_name", "run_id"} <= checkpoints:
+            order = "created_at DESC, rowid DESC" if "created_at" in checkpoints else "rowid DESC"
+            last_step = f"""(SELECT step_name FROM checkpoints
+                              WHERE run_id = r.run_id ORDER BY {order} LIMIT 1)"""
+            # The latest resumable run can be outside the ten displayed rows.
+            resumable = conn.execute("""
+                SELECT run_id FROM pipeline_runs r
+                WHERE pipeline_type IN ('heartbeat', 'digest')
+                  AND status IN ('failed', 'interrupted')
+                  AND EXISTS (SELECT 1 FROM checkpoints
+                              WHERE run_id = r.run_id AND step_name = 'collect')
+                ORDER BY julianday(started_at) DESC, rowid DESC LIMIT 1
+            """).fetchone()
+        rows = conn.execute(f"""
+            SELECT run_id, pipeline_type, status, started_at, {_optional(columns, "finished_at")},
+                   {last_step} AS last_checkpoint, {_optional(columns, "error")}
+            FROM pipeline_runs r WHERE pipeline_type IN ('heartbeat', 'digest')
+            ORDER BY (? AND status = 'running' AND julianday(started_at) < julianday(?)) DESC,
+                     julianday(started_at) DESC, rowid DESC LIMIT 10
+        """, (stuck_first, (now - _STUCK_AFTER).isoformat()))
+        return (
+            [dict(row, error=sanitize_error(row["error"])) for row in rows],
+            resumable["run_id"] if resumable else None,
+        )
+
+
+def diagnostic_failed_items(db: Database) -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        columns = _columns(conn, "raw_items")
+        if not {"id", "status"} <= columns:
+            return []
+        fields = ", ".join(_optional(columns, name) for name in (
+            "source_id", "title", "l1_reason", "fetched_at",
+        ))
+        rows = conn.execute(f"""
+            SELECT id, {fields} FROM raw_items WHERE status = 'failed'
+            ORDER BY fetched_at DESC, id DESC LIMIT 30
+        """)
+        return [dict(row, l1_reason=sanitize_error(row["l1_reason"])) for row in rows]
+
+
+def diagnostic_jobs(db: Database, now: datetime) -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        columns = _columns(conn, "watch_jobs")
+        if not {"id", "enabled", "next_run_at"} <= columns:
+            return []
+        fields = ", ".join(_optional(columns, name) for name in (
+            "title", "chat_id", "query_or_message", "schedule_kind", "schedule_value",
+            "last_run_at",
+        ))
+        rows = conn.execute(f"""
+            SELECT id, next_run_at, {fields}, julianday(next_run_at) < julianday(?) AS overdue
+            FROM watch_jobs WHERE enabled = 1 ORDER BY overdue DESC, julianday(next_run_at), id
+        """, ((now - _OVERDUE_AFTER).isoformat(),))
+        jobs = []
+        for row in rows:
+            chat_id, title, body = row["chat_id"], row["title"], row["query_or_message"]
+            # Like /jobs, suppress titles derived from private reminder content.
+            if not title or body is None or body.startswith(title) or (body and body in title):
+                title = "[redacted]"
+            elif chat_id:
+                title = title.replace(chat_id, mask_chat_id(chat_id))
+            jobs.append(dict(
+                id=row["id"], name=title, channel=classify_channel(chat_id) if chat_id else None,
+                schedule=" ".join(filter(None, (row["schedule_kind"], row["schedule_value"]))),
+                next_run_at=row["next_run_at"], last_run_at=row["last_run_at"],
+                status="逾期" if row["overdue"] else "正常",
+            ))
+        return jobs
+
+
+def _has_embeddings(conn: Connection, chunks: set[str]) -> bool:
+    return "id" in chunks and {"chunk_id", "model"} <= _columns(conn, "chunk_embeddings")
+
+
+def diagnostic_missing_vectors(db: Database, model: str) -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        chunks, docs = _columns(conn, "chunks"), _columns(conn, "documents")
+        if "doc_id" not in chunks or not {"doc_id", "doc_tier"} <= docs:
+            return []
+        missing = ""
+        if _has_embeddings(conn, chunks):
+            missing = """AND NOT EXISTS (
+                SELECT 1 FROM chunk_embeddings ce WHERE ce.chunk_id = c.id AND ce.model = :model
+            )"""
+        title = "d.title" if "title" in docs else "NULL"
+        created = "d.created_at" if "created_at" in docs else "NULL"
+        rows = conn.execute(f"""
+            SELECT d.doc_id, {title} AS title, d.doc_tier, COUNT(*) AS missing_chunks,
+                   {created} AS created_at
+            FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
+            WHERE d.doc_tier != 'inbox' {missing}
+            GROUP BY d.doc_id ORDER BY missing_chunks DESC, created_at DESC, d.doc_id LIMIT 20
+        """, {"model": model})
+        return [dict(row) for row in rows]

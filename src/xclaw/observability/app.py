@@ -12,7 +12,11 @@ from xclaw.config import Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
-from xclaw.observability.diagnostics import evaluate_diagnostics, probe_configured_endpoints
+from xclaw.observability.diagnostics import (
+    build_diagnostic_detail,
+    evaluate_diagnostics,
+    probe_configured_endpoints,
+)
 from xclaw.observability.hardware import HardwareMonitor
 from xclaw.observability.runtime import utc_now
 from xclaw.storage.db import Database
@@ -138,7 +142,7 @@ def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
     def analytics():
         return queries.llm_analytics(db)
 
-    def collect_snapshot(include_overview, probes):
+    def collect_snapshot(include_overview, probes, check_id: str | None = None):
         now = utc_now()
         hardware_data = hardware_monitor.sample(settings, now=now)
         bot_data = queries.bot_analytics(db, settings, now=now)
@@ -148,6 +152,14 @@ def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
             db, settings, hardware=hardware_data, bots=bot_data, llm=llm_data,
             pipeline=pipeline, probes=probes, now=now,
         )
+        if check_id is not None:
+            check = next((c for c in diagnostics_data["checks"] if c["id"] == check_id), None)
+            if check is None:
+                raise HTTPException(404, "Diagnostic check not found")
+            return build_diagnostic_detail(
+                db, settings, check, now=now, hardware=hardware_data, bots=bot_data,
+                llm=llm_data, pipeline=pipeline,
+            )
         if not include_overview:
             return diagnostics_data
         return {
@@ -163,6 +175,12 @@ def create_dashboard_app(settings: Settings, db: Database) -> FastAPI:
     async def diagnostics(probe: bool = False):
         probes = await probe_configured_endpoints(settings) if probe else None
         return await run_in_threadpool(collect_snapshot, False, probes)
+
+    @api.get("/diagnostics/{check_id}")
+    async def diagnostic_detail(check_id: str, probe: bool = False):
+        should_probe = probe or check_id.startswith("endpoint_")
+        probes = await probe_configured_endpoints(settings) if should_probe else None
+        return await run_in_threadpool(collect_snapshot, False, probes, check_id)
 
     @api.get("/snapshot")
     async def snapshot(probe: bool = False):

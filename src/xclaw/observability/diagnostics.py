@@ -1,16 +1,23 @@
 """Dashboard health checks and optional TCP reachability probes."""
 
 import asyncio
+import shlex
 from datetime import datetime
 from time import perf_counter
 from typing import Any
 from urllib.parse import urlsplit
 
 from xclaw.config import Settings
-from xclaw.observability.runtime import unresolved_bot_error, utc_now
+from xclaw.observability import queries
+from xclaw.observability.hardware import workspace_file_details
+from xclaw.observability.runtime import sanitize_error, unresolved_bot_error, utc_now
 from xclaw.storage.db import Database
 
 _CATEGORIES = ("hardware", "bots", "pipeline", "storage")
+_HARDWARE_THRESHOLDS = {
+    "ram": (85, 92), "swap": (50, 80), "disk": (80, 90), "cpu_load": (1.5, 2.5),
+}
+_LLM_ERROR_THRESHOLDS = (0.1, 0.25)
 _PENALTIES = {"critical": 20, "warning": 8, "info": 2}
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443,
                   "socks5": 1080, "socks5h": 1080}
@@ -64,10 +71,16 @@ def _threshold(
     return "warning" if value >= warning else "passed"
 
 
+def _ram_thresholds(total_mb: float | None) -> tuple[float, float]:
+    if total_mb is not None and total_mb > 0:
+        return min(500.0, total_mb * 0.20), min(300.0, total_mb * 0.10)
+    return 500.0, 300.0
+
+
 def _llm_error_level(metrics: dict[str, Any], minimum_calls: int) -> str:
     if metrics.get("calls_24h", 0) < minimum_calls:
         return "skipped"
-    return _threshold(metrics.get("error_rate_24h"), 0.1, 0.25)
+    return _threshold(metrics.get("error_rate_24h"), *_LLM_ERROR_THRESHOLDS)
 
 
 def _health_status(counts: dict[str, int], score: int = 100) -> str:
@@ -94,13 +107,8 @@ def evaluate_diagnostics(
 
     memory = hardware.get("memory", {})
     ram_available, ram_percent = memory.get("ram_available_mb"), memory.get("ram_percent")
-    ram_total = memory.get("ram_total_mb")
-    if ram_total is not None and ram_total > 0:
-        warning_mb = min(500.0, ram_total * 0.20)
-        critical_mb = min(300.0, ram_total * 0.10)
-    else:
-        warning_mb, critical_mb = 500.0, 300.0
-    ram_level = _threshold(ram_percent, 85, 92)
+    warning_mb, critical_mb = _ram_thresholds(memory.get("ram_total_mb"))
+    ram_level = _threshold(ram_percent, *_HARDWARE_THRESHOLDS["ram"])
     if ram_available is not None:
         if ram_available < critical_mb:
             ram_level = "critical"
@@ -112,14 +120,15 @@ def evaluate_diagnostics(
         "主机内存", "检查容器内存占用，必要时停用闲置通道或调低并发",
         available_mb=ram_available, percent=ram_percent)
     swap = memory.get("swap_percent") if (memory.get("swap_total_mb") or 0) > 0 else None
-    add("hardware", "swap", _threshold(swap, 50, 80), "Swap usage",
+    add("hardware", "swap", _threshold(swap, *_HARDWARE_THRESHOLDS["swap"]), "Swap usage",
         "交换空间", "检查高内存进程并降低并发，减少交换空间压力", percent=swap)
     disk = hardware.get("disk", {}).get("percent")
-    add("hardware", "disk", _threshold(disk, 80, 90), "Workspace disk usage",
+    add("hardware", "disk", _threshold(disk, *_HARDWARE_THRESHOLDS["disk"]), "Workspace disk usage",
         "工作区磁盘", "检查磁盘占用，清理旧日志和生成文件或扩容", percent=disk)
     load = hardware.get("cpu", {}).get("load_ratio")
-    add("hardware", "cpu_load", _threshold(load, 1.5, 2.5), "CPU load per core",
-        "每核 CPU 负载", "定位高 CPU 进程，降低并发或错开定时任务", ratio=load)
+    add("hardware", "cpu_load", _threshold(load, *_HARDWARE_THRESHOLDS["cpu_load"]),
+        "CPU load per core", "每核 CPU 负载",
+        "定位高 CPU 进程，降低并发或错开定时任务", ratio=load)
 
     for bot in bots.get("bots", []):
         if not bot["configured"]:
@@ -219,6 +228,7 @@ def evaluate_diagnostics(
         "Enabled watch jobs more than 15 minutes overdue",
         "监控任务逾期", "检查调度进程与任务的下次运行时间", count=overdue)
     for probe in probes or []:
+        probe = {**probe, "error": sanitize_error(probe.get("error"))}
         add("pipeline", f"endpoint_{probe['name']}", "passed" if probe["ok"] else "critical",
             f"TCP reachability for {probe['name']}", "外部端点连通性",
             "检查对应代理或 WebSocket 服务是否正在运行并监听目标端口", **probe)
@@ -273,3 +283,320 @@ def evaluate_diagnostics(
         "score": score, "summary": counts, "categories": categories, "issues": issues,
         "checks": checks, "probes": probes or [],
     }
+
+
+_TARGET_LABELS = {
+    "hardware": "查看硬件与存储", "bots": "查看机器人", "analytics": "查看模型分析",
+    "runs": "查看流水线运行", "jobs": "查看监控任务", "diagnostics": "查看诊断",
+}
+_TRACE_COLUMNS = [
+    ("created_at", "时间", "time"), ("run_id", "运行 ID", "code"),
+    ("span_name", "调用类型", "code"), ("model", "模型", "text"),
+    ("status", "状态", "badge"), ("latency_ms", "耗时", "ms"),
+    ("error_summary", "错误摘要", "text"),
+]
+_FILE_COLUMNS = [
+    ("name", "文件名", "text"), ("size_mb", "大小 (MB)", "num"),
+    ("modified_at", "修改时间", "time"),
+]
+
+
+def _display(value: Any, unit: str = "") -> str:
+    if value is None:
+        return "暂无数据"
+    if isinstance(value, float):
+        value = round(value, 2)
+    return f"{value}{unit}"
+
+
+def _kv(title: str, fields: dict[str, Any]) -> dict[str, Any]:
+    return dict(title=title, kind="kv", items=[
+        dict(label=label, value=_display(value)) for label, value in fields.items()
+    ])
+
+
+def _table(
+    title: str, columns: list[tuple[str, str, str]], rows: list[dict[str, Any]], empty_text: str,
+) -> dict[str, Any]:
+    return dict(
+        title=title, kind="table", rows=rows, empty_text=empty_text,
+        columns=[dict(key=key, label=label, format=fmt) for key, label, fmt in columns],
+    )
+
+
+def _evidence(
+    view: str, summary: str, sections: list[dict[str, Any]],
+    commands: tuple[tuple[str, str], ...] = (),
+) -> dict[str, Any]:
+    return dict(
+        target_view=view, target_label=_TARGET_LABELS[view], summary=summary, sections=sections,
+        commands=[dict(label=label, command=command) for label, command in commands],
+    )
+
+
+def _hardware_evidence(check: dict[str, Any], hardware: dict[str, Any]) -> dict[str, Any]:
+    key = check["id"]
+    warning, critical = _HARDWARE_THRESHOLDS[key]
+    unit = "" if key == "cpu_load" else "%"
+    fields = {
+        "警告阈值": f"≥ {warning}{unit}", "严重阈值": f"≥ {critical}{unit}",
+    }
+    commands = (("查看容器资源", "docker stats --no-stream"),)
+    if key in ("ram", "swap"):
+        memory = hardware["memory"]
+        total = memory.get(f"{key}_total_mb")
+        available = memory.get("ram_available_mb" if key == "ram" else "swap_free_mb")
+        percent = check["details"]["percent"]
+        fields.update({
+            "总量 (MB)": total, "已用 (MB)": memory.get(f"{key}_used_mb"),
+            "可用 (MB)": available, "使用率": _display(percent, "%"),
+        })
+        if key == "ram":
+            warn_mb, crit_mb = _ram_thresholds(total)
+            fields.update({
+                "可用内存警告阈值": f"< {warn_mb:g} MB", "可用内存严重阈值": f"< {crit_mb:g} MB",
+            })
+        summary = (f"{check['title']}可用 {_display(available, ' MB')}，"
+                   f"使用率 {_display(percent, '%')}。")
+        if key == "swap" and not total:
+            summary = "未检测到可用的交换空间，已跳过使用率检查。"
+        commands += (("查看内存", "free -h"),)
+    elif key == "disk":
+        disk = hardware["disk"]
+        fields.update({
+            "总量 (GB)": disk.get("total_gb"), "可用 (GB)": disk.get("free_gb"),
+            "已用 (GB)": disk.get("used_gb"), "使用率": _display(disk.get("percent"), "%"),
+        })
+        summary = (f"工作区磁盘使用率 {_display(disk.get('percent'), '%')}，"
+                   f"剩余 {_display(disk.get('free_gb'), ' GB')}。")
+        commands = (("查看磁盘空间", "df -h"),)
+    else:
+        cpu = hardware["cpu"]
+        fields.update({
+            "核心数": cpu.get("cores"), "使用率": _display(cpu.get("cpu_percent"), "%"),
+            "1 分钟负载": cpu.get("load_1m"), "5 分钟负载": cpu.get("load_5m"),
+            "15 分钟负载": cpu.get("load_15m"), "每核负载": cpu.get("load_ratio"),
+        })
+        summary = f"1 分钟每核负载为 {_display(cpu.get('load_ratio'))}，警告阈值为 {warning}。"
+        commands += (("查看系统负载", "uptime"),)
+    return _evidence("hardware", summary, [_kv(check["title"], fields)], commands)
+
+
+def _trace_metrics(metrics: dict[str, Any], minimum: int) -> dict[str, Any]:
+    warning, critical = _LLM_ERROR_THRESHOLDS
+    return {
+        "模型调用次数": metrics["calls_24h"], "失败次数": metrics["errors_24h"],
+        "错误率": f"{metrics['error_rate_24h']:.2%}", "最少调用次数": minimum,
+        "错误率警告阈值": f"≥ {warning:.0%}", "错误率严重阈值": f"≥ {critical:.0%}",
+        "令牌数": metrics["tokens_24h"], "平均耗时 (ms)": metrics["avg_latency_ms_24h"],
+        "成功调用 p95 (ms)": metrics["p95_latency_ms_24h"],
+    }
+
+
+def _bot_evidence(db: Database, bot: dict[str, Any], now: datetime) -> dict[str, Any]:
+    runtime, metrics = bot["runtime"], bot["traces"]
+    count, error = unresolved_bot_error(runtime, now)
+    status = runtime["effective_status"]
+    channel = bot["channel"]
+    summary = (
+        f"{bot['display_name']} 当前状态为 {status}，未解决错误 {count} 次。"
+        f"近 24 小时模型调用 {metrics['calls_24h']} 次，失败 {metrics['errors_24h']} 次。"
+    )
+    return _evidence("bots", summary, [
+        _kv("通道运行状态", {
+            "通道": channel, "状态": status, "模式": runtime["mode"],
+            "上次心跳": runtime["updated_at"], "距上次心跳 (秒)": runtime["heartbeat_age_seconds"],
+            "连续重连次数": runtime["consecutive_reconnects"],
+            "近 1 小时断开次数": runtime["disconnect_count_1h"],
+            "累计重连次数": runtime["reconnect_count"],
+            "上次连接": runtime["last_connected_at"], "上次断开": runtime["last_disconnected_at"],
+            "未解决错误数": count, "当前错误": error or "无",
+            "当前错误时间": runtime["active_error_at"], "上次错误时间": runtime["last_error_at"],
+        }),
+        _kv("近 24 小时活动", {
+            "消息数": bot["messages"]["last_24h"], "活跃会话": bot["sessions"]["active_24h"],
+            **_trace_metrics(metrics, 3),
+        }),
+        _table("通道最近失败的调用", _TRACE_COLUMNS,
+               queries.diagnostic_traces(db, now, channel=channel), "暂无失败调用"),
+    ])
+
+
+def _llm_evidence(
+    db: Database, settings: Settings, check: dict[str, Any], metrics: dict[str, Any], now: datetime,
+) -> dict[str, Any]:
+    fields = _trace_metrics(metrics, 5)
+    fields.update({
+        "实时对话调用次数": metrics["interactive_calls_24h"],
+        "实时对话 p95 (ms)": metrics["interactive_p95_latency_ms_24h"],
+        "实时对话警告阈值 (ms)": settings.dashboard_chat_p95_warning_ms,
+        "后台流水线调用次数": metrics["pipeline_calls_24h"],
+        "后台流水线 p95 (ms)": metrics["pipeline_p95_latency_ms_24h"],
+        "后台流水线警告阈值 (ms)": settings.dashboard_llm_p95_warning_ms,
+    })
+    latency = {"llm_chat_latency": "interactive", "llm_latency": "pipeline"}.get(check["id"])
+    if latency:
+        details = check["details"]
+        summary = (f"近 24 小时{check['title']}为 {_display(details['latency_ms'], ' ms')}，"
+                   f"超过 {details['threshold_ms']} ms 时告警。")
+        title = "实时对话最慢的成功调用" if latency == "interactive" else "后台流水线最慢的成功调用"
+    else:
+        summary = (f"近 24 小时共调用 {metrics['calls_24h']} 次，失败 {metrics['errors_24h']} 次，"
+                   f"错误率 {metrics['error_rate_24h']:.2%}。")
+        title = "最近失败的调用"
+    return _evidence("analytics", summary, [
+        _kv("近 24 小时模型调用", fields),
+        _table(title, _TRACE_COLUMNS, queries.diagnostic_traces(db, now, latency=latency),
+               "近 24 小时没有符合条件的调用"),
+    ])
+
+
+def _run_evidence(db: Database, check: dict[str, Any], now: datetime) -> dict[str, Any]:
+    stuck = check["id"] == "stuck_runs"
+    details = check["details"]
+    rows, resume_id = queries.diagnostic_runs(db, now, stuck_first=stuck)
+    commands = (("运行心跳", "xclaw run-heartbeat"),)
+    if resume_id:
+        commands += (("恢复流水线", f"xclaw resume {shlex.quote(resume_id)}"),)
+    if stuck:
+        summary = f"共有 {details['count']} 条流水线已运行超过 30 分钟。"
+    elif details["age_minutes"] is None:
+        summary = "暂无已完成的心跳或摘要运行时间记录。"
+    else:
+        summary = (f"距上次完成心跳或摘要已过去 {_display(details['age_minutes'])} 分钟，"
+                   f"警告阈值为 {details['max_age_minutes']} 分钟。")
+    return _evidence("runs", summary, [
+        _table("最近的心跳与摘要运行", [
+            ("run_id", "运行 ID", "code"), ("pipeline_type", "类型", "text"),
+            ("status", "状态", "badge"), ("started_at", "开始时间", "time"),
+            ("finished_at", "结束时间", "time"), ("last_checkpoint", "最后检查点", "code"),
+            ("error", "错误", "text"),
+        ], rows, "暂无心跳或摘要运行记录"),
+    ], commands)
+
+
+def _source_evidence(pipeline: dict[str, Any], count: int) -> dict[str, Any]:
+    errors = pipeline["recent_source_errors"]
+    by_id = {e["source_id"]: e for e in errors if e["source_id"]}
+    by_name = {e["name"]: e for e in errors if e["name"] and not e["source_id"]}
+    rows = []
+    for source in sorted(pipeline["enabled_sources"], key=lambda s: not s["stale"]):
+        issue = by_id.get(source["id"]) or by_name.get(source["name"], {})
+        error = issue.get("error")
+        if not error and issue.get("repo_errors_count"):
+            error = f"{issue['repo_errors_count']} 个仓库采集失败"
+        rows.append(dict(
+            id=source["id"], name=source["name"], last_fetched_at=source["last_fetched_at"],
+            status="过期" if source["stale"] else "正常", error=sanitize_error(error),
+        ))
+    summary = f"已启用 {len(rows)} 个信源，其中 {count} 个在近 24 小时内没有采集记录。"
+    return _evidence("runs", summary, [
+        _table("已启用的信源", [
+            ("id", "信源 ID", "code"), ("name", "名称", "text"), ("status", "状态", "badge"),
+            ("last_fetched_at", "上次采集", "time"), ("error", "最近采集错误", "text"),
+        ], rows, "暂无启用的信源"),
+    ], (("采集信源", "xclaw collect"),))
+
+
+def _storage_evidence(
+    db: Database, settings: Settings, key: str, storage: dict[str, Any], pipeline: dict[str, Any],
+) -> dict[str, Any]:
+    if key == "backup_freshness":
+        count = storage["backups_count"]
+        age = storage["latest_backup_age_hours"]
+        summary = (f"共 {count} 份备份，距最近备份已过去 {_display(age)} 小时。"
+                   if count else "工作区中尚无备份。")
+        return _evidence("hardware", summary, [
+            _kv("备份概况", {
+                "备份数": count, "总大小 (MB)": storage["backups_size_mb"],
+                "最新备份": storage["latest_backup_name"], "备份时间": storage["latest_backup_at"],
+                "距最近备份 (小时)": age, "警告阈值": "> 36 小时", "严重阈值": "> 72 小时",
+            }),
+            _table("最近的备份", _FILE_COLUMNS, workspace_file_details(settings, backups=True),
+                   "暂无备份文件"),
+        ], (("备份工作区", "xclaw backup"),))
+    if key == "sqlite_wal":
+        size = storage["db_wal_size_mb"]
+        return _evidence("hardware", f"SQLite WAL 当前为 {size} MB，超过 50 MB 时告警。", [
+            _kv("SQLite 文件大小", {
+                "数据库 (MB)": storage["db_size_mb"], "WAL (MB)": size,
+                "SHM (MB)": storage["db_shm_size_mb"],
+            }),
+        ], (("查看工作区状态", "xclaw status"),))
+    if key == "vector_coverage":
+        total, embedded = pipeline["searchable_chunks"], pipeline["embedded_chunks"]
+        coverage = f"{pipeline['vector_coverage']:.2%}" if total else "暂无数据"
+        summary = (f"可检索的 {total} 个分块中，已有 {embedded} 个具备当前模型的向量。"
+                   if total else "暂无可检索的文档分块。")
+        return _evidence("hardware", summary, [
+            _kv("向量覆盖率", {
+                "嵌入模型": settings.embed_model, "已嵌入分块": embedded,
+                "可检索分块": total, "覆盖率": coverage, "警告阈值": "< 90%",
+            }),
+            _table("缺少向量的文档", [
+                ("doc_id", "文档 ID", "code"), ("title", "标题", "text"),
+                ("doc_tier", "层级", "badge"), ("missing_chunks", "缺失分块", "num"),
+                ("created_at", "创建时间", "time"),
+            ], queries.diagnostic_missing_vectors(db, settings.embed_model), "暂无缺少向量的文档"),
+        ], (("补齐向量", "xclaw index-vectors"),))
+    percent = storage["generated_quota_percent"]
+    count = storage["generated_file_count"]
+    return _evidence("hardware", f"共 {count} 个生成文件，配额使用率为 {percent}%。", [
+        _kv("生成文件配额", {
+            "已用空间 (MB)": storage["generated_size_mb"],
+            "容量上限 (MB)": storage["generated_max_total_mb"], "配额使用率": f"{percent}%",
+            "文件数": count, "文件数上限": storage["generated_max_files"], "警告阈值": "≥ 85%",
+        }),
+        _table("最大的生成文件", _FILE_COLUMNS, workspace_file_details(settings, backups=False),
+               "暂无生成文件"),
+    ])
+
+
+def build_diagnostic_detail(
+    db: Database, settings: Settings, check: dict[str, Any], *, now: datetime,
+    hardware: dict[str, Any], bots: dict[str, Any], llm: dict[str, Any], pipeline: dict[str, Any],
+) -> dict[str, Any]:
+    """Enrich a single evaluated check using the same sample and time boundaries."""
+    key, details = check["id"], check["details"]
+    if check["category"] == "hardware":
+        evidence = _hardware_evidence(check, hardware)
+    elif check["category"] == "bots":
+        channel = key.split("_", 1)[0]
+        bot = next(bot for bot in bots["bots"] if bot["channel"] == channel)
+        evidence = _bot_evidence(db, bot, now)
+    elif check["category"] == "storage":
+        evidence = _storage_evidence(db, settings, key, hardware["storage"], pipeline)
+    elif key.startswith("llm_"):
+        evidence = _llm_evidence(db, settings, check, llm["summary"], now)
+    elif key in ("stuck_runs", "heartbeat_freshness"):
+        evidence = _run_evidence(db, check, now)
+    elif key == "stale_sources":
+        evidence = _source_evidence(pipeline, details["count"])
+    elif key == "failed_raw_items":
+        evidence = _evidence("runs", f"当前有 {details['count']} 条原始条目处理失败。", [
+            _table("最近失败的原始条目", [
+                ("id", "条目 ID", "num"), ("source_id", "信源 ID", "code"),
+                ("title", "标题", "text"), ("l1_reason", "失败原因", "text"),
+                ("fetched_at", "采集时间", "time"),
+            ], queries.diagnostic_failed_items(db), "暂无失败条目"),
+        ])
+    elif key == "overdue_watch_jobs":
+        evidence = _evidence("jobs", f"有 {details['count']} 个启用的监控任务逾期超过 15 分钟。", [
+            _table("已启用的监控任务", [
+                ("id", "任务 ID", "num"), ("name", "名称", "text"), ("channel", "通道", "text"),
+                ("schedule", "计划", "text"), ("next_run_at", "下次运行", "time"),
+                ("last_run_at", "上次运行", "time"), ("status", "状态", "badge"),
+            ], queries.diagnostic_jobs(db, now), "暂无启用的监控任务"),
+        ])
+    elif key.startswith("endpoint_"):
+        result = "成功" if details["ok"] else "失败"
+        evidence = _evidence("diagnostics", f"{details['name']} 的 TCP 连接测试{result}。", [
+            _kv("端点探测", {
+                "端点": details["name"], "目标": details["target_masked"], "连接结果": result,
+                "耗时 (ms)": details["latency_ms"],
+                "错误": sanitize_error(details["error"]) or "无",
+            }),
+        ])
+    else:
+        raise ValueError(f"Unsupported diagnostic check: {key}")
+    return {"checked_at": now.isoformat(), "check": check, **evidence}

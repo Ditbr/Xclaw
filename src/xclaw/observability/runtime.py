@@ -32,6 +32,10 @@ _CHAT_TYPES = {
     "onebot:group:": "group",
     "onebot:private:": "private",
 }
+_CHAT_ID = re.compile(
+    r"""(?i)(\bchat_id["']?\s*[:=]\s*["']?)([\w-]+)(?![\w:-])"""
+    r"|\b((?:(?:qq|onebot):(?:group|c2c|private):|oc_)[a-zA-Z0-9_-]+)"
+)
 _CREDENTIAL = re.compile(
     r"""(?i)(\b(?:[\w-]*[_-])?(?:token|secret|key|password)["']?\s*[:=]\s*)"""
     r"""(?:"[^"]*"|'[^']*'|[^\s&,;]+)"""
@@ -68,6 +72,9 @@ def sanitize_error(text: str | Exception | None, max_len: int = 240) -> str | No
     cleaned = _URL.sub("[url redacted]", str(text))
     cleaned = _BEARER.sub("Bearer [redacted]", cleaned)
     cleaned = _CREDENTIAL.sub(r"\g<1>[redacted]", cleaned)
+    cleaned = _CHAT_ID.sub(
+        lambda match: (match[1] or "") + mask_chat_id(match[2] or match[3]), cleaned,
+    )
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:
         cleaned = (cleaned[:max_len - 1].rstrip() + "…") if max_len > 1 else cleaned[:1]

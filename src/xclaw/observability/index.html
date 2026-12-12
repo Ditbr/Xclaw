@@ -203,6 +203,7 @@ button:disabled { opacity: .5; cursor: default; }
 .btn.ghost:hover:not(:disabled) { background: var(--brand-soft); border-color: transparent; color: var(--brand); }
 .btn.link { border: 0; background: none; padding: 0; height: auto; color: var(--brand); font-size: 13px; }
 .btn.link:hover { text-decoration: underline; background: none; }
+.btn[hidden] { display: none; }
 
 .toolbar-field { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
 .toolbar-field select, .toolbar-field input, .field input, .field select {
@@ -440,6 +441,137 @@ pre {
 }
 .scrim { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.32); z-index: 35; }
 
+/* ---------- interactive cards ---------- */
+.is-clickable { cursor: pointer; transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
+.is-clickable:hover { border-color: var(--brand); box-shadow: var(--shadow-md); transform: translateY(-1px); }
+.is-clickable:active { transform: none; }
+.issue.is-clickable:hover, .check-card.is-clickable:hover { border-left-color: var(--tone, var(--brand)); }
+.detail-hint {
+  margin-left: auto; font-size: 12px; font-weight: 550; color: var(--brand); opacity: .72;
+  white-space: nowrap; transition: opacity .16s ease;
+}
+.is-clickable:hover .detail-hint, .is-clickable:focus-visible .detail-hint { opacity: 1; }
+button.cat-card {
+  text-align: left; cursor: pointer;
+  transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+button.cat-card:hover { border-color: var(--brand); background: var(--surface); box-shadow: var(--shadow-md); }
+button.cat-card[aria-pressed=true] {
+  border-color: var(--brand); background: var(--brand-soft); box-shadow: inset 0 0 0 1px var(--brand);
+}
+
+/* ---------- detail drawer ---------- */
+.detail-scrim {
+  position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, 0.32);
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity .22s cubic-bezier(.2, 0, 0, 1), visibility 0s linear .22s;
+}
+.detail-scrim.is-open {
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transition: opacity .22s cubic-bezier(.2, 0, 0, 1), visibility 0s linear 0s;
+}
+.detail-drawer {
+  position: fixed; top: 0; right: 0; z-index: 70;
+  width: min(680px, 94vw); height: 100vh; height: 100dvh;
+  display: flex; flex-direction: column;
+  background: var(--surface); border-left: 1px solid var(--border);
+  box-shadow: -16px 0 40px rgba(15, 23, 42, 0.12);
+  transform: translateX(100%); visibility: hidden;
+  transition: transform .26s cubic-bezier(.2, 0, 0, 1), visibility 0s linear .26s;
+}
+.detail-drawer.is-open {
+  transform: none; visibility: visible;
+  transition: transform .26s cubic-bezier(.2, 0, 0, 1), visibility 0s linear 0s;
+}
+body.detail-lock { overflow: hidden; }
+.detail-head {
+  position: sticky; top: 0; z-index: 2; flex: none;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 16px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.detail-head-main { display: grid; gap: 6px; min-width: 0; }
+.detail-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.detail-title { font-size: 16px; font-weight: 650; color: var(--text); letter-spacing: -.01em;
+  overflow-wrap: anywhere; }
+.detail-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.detail-head-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.detail-body {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 18px 20px 24px;
+  display: grid; gap: 14px; align-content: start;
+}
+.detail-foot {
+  flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 12px 20px; background: var(--surface); border-top: 1px solid var(--border);
+}
+.detail-foot[hidden] { display: none; }
+.detail-card {
+  display: grid; gap: 10px; min-width: 0; padding: 14px 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+}
+.detail-card-title { font-size: 13px; font-weight: 650; color: var(--text); }
+.detail-summary {
+  display: grid; gap: 8px; padding: 14px 16px; border-radius: 10px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--info));
+  background: var(--tone-soft, var(--info-soft));
+}
+.detail-summary-text { font-size: 13.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.detail-suggestion {
+  padding: 8px 10px; border-radius: 8px; font-size: 12.5px; overflow-wrap: anywhere;
+  background: var(--surface); border: 1px solid var(--border); color: var(--tone, var(--info));
+}
+.detail-kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; }
+.detail-kv > div { display: grid; gap: 2px; min-width: 0; }
+.detail-kv dt { font-size: 11.5px; color: var(--muted); }
+.detail-kv dd { margin: 0; font-size: 13px; color: var(--text-2);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.detail-card .table { border-radius: 8px; }
+.detail-code {
+  padding: 1px 6px; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--surface-3); border: 1px solid var(--border); color: var(--text-2);
+}
+.detail-command {
+  display: grid; gap: 6px; padding: 10px 12px; border-radius: 9px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.detail-command-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.detail-command-label { font-size: 12.5px; font-weight: 550; color: var(--text-2); }
+.detail-command-code {
+  display: block; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; white-space: pre-wrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.btn.detail-copy { height: 26px; padding: 0 10px; font-size: 12px; }
+.btn.copied { border-color: var(--good); background: var(--good-soft); color: var(--good); }
+.detail-loading { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+.detail-spinner {
+  width: 16px; height: 16px; flex: none; border-radius: 50%;
+  border: 2px solid var(--track); border-top-color: var(--brand);
+  animation: detail-spin .8s linear infinite;
+}
+.detail-skeleton span {
+  display: block; height: 10px; border-radius: 6px;
+  background: linear-gradient(90deg, var(--surface-3) 25%, var(--track) 37%, var(--surface-3) 63%);
+  background-size: 400% 100%; animation: detail-shimmer 1.4s ease infinite;
+}
+.detail-error {
+  display: grid; gap: 8px; padding: 14px 16px; border-radius: 10px; font-size: 13px;
+  background: var(--bad-soft); border: 1px solid #FECACA; color: #B42318;
+}
+.detail-error strong { font-size: 13.5px; font-weight: 650; }
+.detail-error .btn { justify-self: start; }
+@keyframes detail-spin { to { transform: rotate(360deg); } }
+@keyframes detail-shimmer { from { background-position: 100% 50%; } to { background-position: 0 50%; } }
+@media (prefers-reduced-motion: reduce) {
+  .is-clickable, .detail-hint, button.cat-card, .detail-scrim, .detail-drawer { transition: none; }
+  .detail-spinner, .detail-skeleton span { animation: none; }
+}
+@media (max-width: 520px) {
+  .detail-kv { grid-template-columns: minmax(0, 1fr); }
+  .detail-head { padding: 14px 16px; }
+  .detail-body { padding: 14px 16px 20px; }
+  .detail-foot { padding: 10px 16px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .app, .sidebar, .sidebar > *,
   #sidebar-collapse .sidebar-pane, #sidebar-collapse .sidebar-chevron { transition: none; }
@@ -602,6 +734,13 @@ pre {
   </div>
 </div>
 <div class="scrim" id="scrim"></div>
+<div class="detail-scrim" id="detail-scrim"></div>
+<aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="true"
+       aria-labelledby="detail-title" aria-hidden="true">
+  <header class="detail-head" id="detail-head"></header>
+  <div class="detail-body" id="detail-body"></div>
+  <footer class="detail-foot" id="detail-foot" hidden></footer>
+</aside>
 <script>
 const NS = 'http://www.w3.org/2000/svg';
 const view = document.querySelector('#view');
@@ -613,7 +752,7 @@ const locationURL = new URL(location.href);
 const encoded = encodeURIComponent;
 let token = locationURL.searchParams.get('token') || '';
 let current = 'monitor', requestId = 0, pending = false, timer, retry, lastProbe, detailOpen = false;
-let sessionChannel = '', severityFilter = '';
+let sessionChannel = '', severityFilter = '', categoryFilter = '';
 if (locationURL.searchParams.has('token')) {
   locationURL.searchParams.delete('token');
   history.replaceState(null, '', locationURL);
@@ -915,17 +1054,38 @@ function healthPanel(parent, data, {stacked = false, categories = true, summary 
   }
   return block;
 }
-function categoryCards(parent, data) {
+function categoryCards(parent, data, active, onSelect) {
   const grid = add(parent, 'div', undefined, 'cat-cards');
+  const nodes = [];
   for (const [key, name] of Object.entries(categoryLabels)) {
     const counts = data.categories[key];
     const [label, tone] = healthStates[counts?.status] ?? mutedState;
-    const card = add(grid, 'div', undefined, 'cat-card');
+    const card = add(grid, 'button', undefined, 'cat-card');
+    card.type = 'button';
+    card.title = '按「' + name + '」分类筛选检查项';
+    card.setAttribute('aria-pressed', String(key === active));
     add(card, 'strong', name);
     pill(card, label, tone, true);
     add(card, 'span', '严重 ' + num(counts?.critical) + ' · 警告 ' + num(counts?.warning) +
       ' · 提示 ' + num(counts?.info) + ' · 正常 ' + num(counts?.passed), 'cat-counts');
+    card.onclick = () => onSelect(key);
+    nodes.push([key, card]);
   }
+  return nodes;
+}
+function interactiveCard(node, check) {
+  if (!check || !check.id) return node;
+  node.classList.add('is-clickable');
+  node.tabIndex = 0;
+  node.setAttribute('role', 'button');
+  node.setAttribute('aria-haspopup', 'dialog');
+  node.onclick = () => openDiagnosticDrawer(check, node);
+  node.onkeydown = event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    openDiagnosticDrawer(check, node);
+  };
+  return node;
 }
 function issueCard(parent, issue, withSuggestion = true) {
   const [label, tone] = severities[issue.severity] ?? mutedState;
@@ -933,6 +1093,7 @@ function issueCard(parent, issue, withSuggestion = true) {
   const head = add(card, 'div', undefined, 'issue-head');
   pill(head, label, tone, true);
   add(head, 'small', categoryLabels[issue.category] ?? issue.category);
+  add(head, 'span', '查看详情 →', 'detail-hint');
   add(card, 'h4', issue.title || issue.message);
   const detail = Object.entries(issue.details || {})
     .map(([key, value]) => {
@@ -942,7 +1103,7 @@ function issueCard(parent, issue, withSuggestion = true) {
     .join(' · ');
   if (detail) add(card, 'p', detail, 'issue-detail');
   if (withSuggestion && issue.suggestion) add(card, 'p', issue.suggestion, 'issue-suggestion');
-  return card;
+  return interactiveCard(card, issue);
 }
 function legend(parent, items) {
   const line = add(parent, 'div', undefined, 'legend');
@@ -1206,7 +1367,10 @@ function renderDiagnostics(parent, data, analytics) {
   };
   updateHealth(data);
   healthPanel(parent, data, {summary: true});
-  categoryCards(parent, data);
+  const categoryNodes = categoryCards(parent, data, categoryFilter, key => {
+    categoryFilter = categoryFilter === key ? '' : key;
+    render();
+  });
   if (lastProbe) {
     const block = panel(parent,'端点探测结果','panel','探测时间 ' + time(lastProbe.checked_at));
     if (lastProbe.rows.length) {
@@ -1221,24 +1385,40 @@ function renderDiagnostics(parent, data, analytics) {
   }
   const section = panel(parent,'诊断检查','panel',
     '共 ' + num(data.checks.length) + ' 项检查 · 待处理问题 ' + num(data.issues.length));
+  const note = section.head.querySelector('.panel-sub');
   const segment = add(section.head,'div',undefined,'segments');
   segment.setAttribute('role','group');
   segment.setAttribute('aria-label','按严重程度筛选');
+  const clearCategory = add(section.head,'button',undefined,'btn ghost');
+  clearCategory.type = 'button';
+  clearCategory.onclick = () => { categoryFilter = ''; render(); };
   const cards = add(section,'div',undefined,'checks');
   const buttons = [];
   const render = () => {
     for (const [key,button] of buttons) button.setAttribute('aria-pressed',String(key === severityFilter));
+    for (const [key,node] of categoryNodes) node.setAttribute('aria-pressed',String(key === categoryFilter));
+    clearCategory.hidden = !categoryFilter;
+    clearCategory.textContent = categoryFilter
+      ? '分类：' + (categoryLabels[categoryFilter] ?? categoryFilter) + ' · 清除' : '';
     cards.replaceChildren();
     const priority = Object.keys(severities);
-    const checks = data.checks.filter(check => !severityFilter || check.severity === severityFilter)
+    const checks = data.checks
+      .filter(check => (!severityFilter || check.severity === severityFilter) &&
+        (!categoryFilter || check.category === categoryFilter))
       .sort((a,b) => priority.indexOf(a.severity) - priority.indexOf(b.severity));
-    if (!checks.length) add(cards,'p','该严重度下没有检查项。','chart-empty');
+    note.textContent = '共 ' + num(checks.length) +
+      (checks.length === data.checks.length ? '' : ' / ' + num(data.checks.length)) +
+      ' 项检查 · 待处理问题 ' + num(data.issues.length);
+    if (!checks.length) {
+      add(cards,'p',categoryFilter ? '该分类下没有符合当前严重度的检查项。' : '该严重度下没有检查项。','chart-empty');
+    }
     for (const check of checks) {
       const [label,tone] = severities[check.severity] ?? mutedState;
       const card = add(cards,'article',undefined,'card check-card ' + tone);
       const meta = add(card,'div',undefined,'check-head');
       pill(meta,label,tone,true);
       add(meta,'small',categoryLabels[check.category] ?? check.category);
+      add(meta,'span','查看详情 →','detail-hint');
       add(card,'h4',check.title || check.message);
       const entries = Object.entries(check.details).map(([key,value]) => {
         const [name,format] = detailFields[key] ?? [key,display];
@@ -1246,6 +1426,7 @@ function renderDiagnostics(parent, data, analytics) {
       });
       if (entries.length) metrics(card,entries);
       if (check.suggestion) add(card,'p',check.suggestion,'issue-suggestion ' + tone);
+      interactiveCard(card, check);
     }
   };
   for (const [key,[label]] of [['',['全部']],...Object.entries(severities)]) {
@@ -1257,6 +1438,247 @@ function renderDiagnostics(parent, data, analytics) {
   render();
   table(panel(parent,'近期异常链路','panel','最近 30 条状态非正常的链路记录'),analytics.recent_errors,errorColumns);
 }
+
+/* ---------- diagnostic detail drawer ---------- */
+const detailScrim = document.querySelector('#detail-scrim');
+const detailDrawer = document.querySelector('#detail-drawer');
+const detailHead = document.querySelector('#detail-head');
+const detailBody = document.querySelector('#detail-body');
+const detailFoot = document.querySelector('#detail-foot');
+let detailHeadMain, detailRefresh, detailClose;
+let detailSeq = 0, detailCheck = null, detailTrigger = null, detailDrawerOpen = false;
+const badgeTones = {
+  ok:'good', '正常':'good', completed:'good', passed:'good', note:'good',
+  '过期':'warn', '逾期':'warn', warning:'warn', interrupted:'warn',
+  error:'bad', failed:'bad', critical:'bad', invalid_output:'bad'
+};
+const numeric = value => typeof value === 'string' && value.trim() !== '' &&
+  Number.isFinite(Number(value)) ? Number(value) : value;
+
+function ensureDetailHeader() {
+  if (detailHeadMain) return;
+  detailHead.replaceChildren();
+  detailHeadMain = add(detailHead, 'div', undefined, 'detail-head-main');
+  const actions = add(detailHead, 'div', undefined, 'detail-head-actions');
+  detailRefresh = add(actions, 'button', '刷新', 'btn');
+  detailRefresh.type = 'button';
+  detailRefresh.onclick = () => fetchDiagnosticDetail();
+  detailClose = add(actions, 'button', '关闭', 'btn');
+  detailClose.type = 'button';
+  detailClose.onclick = () => closeDiagnosticDrawer();
+}
+function updateDetailHead(check, checkedAt) {
+  detailHeadMain.replaceChildren();
+  const meta = add(detailHeadMain, 'div', undefined, 'detail-meta');
+  const [label, tone] = severities[check.severity] ?? mutedState;
+  pill(meta, label, tone, true);
+  add(meta, 'small', categoryLabels[check.category] ?? check.category);
+  if (checkedAt) add(meta, 'span', '检查于 ' + time(checkedAt), 'detail-time');
+  add(detailHeadMain, 'h2', check.title || check.message, 'detail-title').id = 'detail-title';
+}
+function renderDetailLoading() {
+  detailBody.replaceChildren();
+  const row = add(detailBody, 'div', undefined, 'detail-loading');
+  row.setAttribute('role', 'status');
+  add(row, 'span', undefined, 'detail-spinner').setAttribute('aria-hidden', 'true');
+  add(row, 'span', '正在获取实时证据…');
+  for (const lines of [3, 4]) {
+    const card = add(detailBody, 'div', undefined, 'detail-card detail-skeleton');
+    for (let index = 0; index < lines; index++) {
+      const line = add(card, 'span');
+      if (index === lines - 1) line.style.width = '62%';
+    }
+  }
+}
+function renderDetailError(message) {
+  detailBody.replaceChildren();
+  const banner = add(detailBody, 'div', undefined, 'detail-error');
+  banner.setAttribute('role', 'alert');
+  add(banner, 'strong', '无法加载诊断详情');
+  add(banner, 'p', message);
+  const retry = add(banner, 'button', '重试', 'btn');
+  retry.type = 'button';
+  retry.onclick = () => fetchDiagnosticDetail();
+}
+function detailKv(parent, section) {
+  const card = add(parent, 'section', undefined, 'detail-card');
+  add(card, 'h4', section.title, 'detail-card-title');
+  const grid = add(card, 'dl', undefined, 'detail-kv');
+  for (const item of section.items || []) {
+    const cell = add(grid, 'div');
+    add(cell, 'dt', item.label);
+    add(cell, 'dd', display(item.value));
+  }
+}
+function detailCell(cell, raw, column) {
+  if (column.format === 'badge') {
+    cell.append(badge(display(raw), badgeTones[raw] ?? 'neutral'));
+    return;
+  }
+  if (column.format === 'code') {
+    if (!present(raw)) { cell.textContent = blank; return; }
+    add(cell, 'code', String(raw), 'detail-code');
+    return;
+  }
+  const formatter = {time, ms, num}[column.format];
+  cell.textContent = formatter ? formatter(numeric(raw)) : display(raw);
+}
+function detailTable(parent, section) {
+  const card = add(parent, 'section', undefined, 'detail-card');
+  add(card, 'h4', section.title, 'detail-card-title');
+  const rows = section.rows || [];
+  if (!rows.length) { add(card, 'p', section.empty_text || blank, 'chart-empty'); return; }
+  const grid = add(add(card, 'div', undefined, 'table'), 'table');
+  const head = add(add(grid, 'thead'), 'tr');
+  for (const column of section.columns) add(head, 'th', column.label).scope = 'col';
+  const body = add(grid, 'tbody');
+  for (const row of rows) {
+    const line = add(body, 'tr');
+    for (const column of section.columns) detailCell(add(line, 'td'), row[column.key], column);
+  }
+}
+function copyText(text, button) {
+  const finish = ok => {
+    button.textContent = ok ? '已复制' : '复制失败';
+    button.classList.toggle('copied', ok);
+    clearTimeout(button.copyTimer);
+    button.copyTimer = setTimeout(() => {
+      button.textContent = '复制';
+      button.classList.remove('copied');
+    }, 1600);
+  };
+  const fallback = () => {
+    const area = add(document.body, 'textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-1000px';
+    area.style.opacity = '0';
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch {}
+    area.remove();
+    return ok;
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => finish(true), () => finish(fallback()));
+  } else {
+    finish(fallback());
+  }
+}
+function detailCommands(parent, commands) {
+  const card = add(parent, 'section', undefined, 'detail-card');
+  add(card, 'h4', '排障命令参考', 'detail-card-title');
+  for (const item of commands) {
+    const row = add(card, 'div', undefined, 'detail-command');
+    const head = add(row, 'div', undefined, 'detail-command-head');
+    add(head, 'span', item.label, 'detail-command-label');
+    const copy = add(head, 'button', '复制', 'btn detail-copy');
+    copy.type = 'button';
+    copy.onclick = () => copyText(item.command, copy);
+    add(row, 'code', item.command, 'detail-command-code');
+  }
+}
+function renderDetailBody(data) {
+  const check = data.check || detailCheck;
+  const [, tone] = severities[check.severity] ?? mutedState;
+  const summary = add(detailBody, 'div', undefined, 'detail-summary ' + tone);
+  add(summary, 'p', display(data.summary), 'detail-summary-text');
+  if (check.suggestion) add(summary, 'p', check.suggestion, 'detail-suggestion');
+  for (const section of data.sections || []) {
+    if (section.kind === 'kv') detailKv(detailBody, section);
+    else if (section.kind === 'table') detailTable(detailBody, section);
+  }
+  if (data.commands?.length) detailCommands(detailBody, data.commands);
+}
+function renderDetailFooter(data) {
+  detailFoot.replaceChildren();
+  const target = data.target_view;
+  if (!target || target === current) { detailFoot.hidden = true; return; }
+  detailFoot.hidden = false;
+  const jump = add(detailFoot, 'button', data.target_label || '前往关联视图', 'btn primary');
+  jump.type = 'button';
+  jump.onclick = () => {
+    closeDiagnosticDrawer({focus: false});
+    selectView(target);
+  };
+}
+function fetchDiagnosticDetail() {
+  const check = detailCheck;
+  if (!check) return;
+  const seq = ++detailSeq;
+  detailRefresh.disabled = true;
+  detailFoot.hidden = true;
+  detailFoot.replaceChildren();
+  renderDetailLoading();
+  const path = 'diagnostics/' + encoded(check.id) + (check.id.startsWith('endpoint_') ? '?probe=true' : '');
+  api(path).then(data => {
+    if (seq !== detailSeq) return;
+    detailRefresh.disabled = false;
+    detailBody.replaceChildren();
+    updateDetailHead(data.check || check, data.checked_at);
+    renderDetailBody(data);
+    renderDetailFooter(data);
+  }, error => {
+    if (seq !== detailSeq) return;
+    detailRefresh.disabled = false;
+    renderDetailError(error.message);
+  });
+}
+function openDiagnosticDrawer(check, trigger) {
+  if (!check || !check.id) return;
+  const opening = !detailDrawerOpen;
+  ensureDetailHeader();
+  detailCheck = check;
+  if (trigger) detailTrigger = trigger;
+  updateDetailHead(check);
+  if (opening) {
+    detailDrawerOpen = true;
+    detailScrim.classList.add('is-open');
+    detailDrawer.classList.add('is-open');
+    detailDrawer.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('detail-lock');
+  }
+  detailBody.scrollTop = 0;
+  fetchDiagnosticDetail();
+  if (opening) detailClose.focus({preventScroll: true});
+}
+function closeDiagnosticDrawer({focus = true} = {}) {
+  if (!detailDrawerOpen) return;
+  detailDrawerOpen = false;
+  detailSeq++;
+  detailCheck = null;
+  detailScrim.classList.remove('is-open');
+  detailDrawer.classList.remove('is-open');
+  detailDrawer.setAttribute('aria-hidden', 'true');
+  document.body.classList.remove('detail-lock');
+  const trigger = detailTrigger;
+  detailTrigger = null;
+  if (focus && trigger?.isConnected) trigger.focus({preventScroll: true});
+}
+detailScrim.onclick = () => closeDiagnosticDrawer();
+document.addEventListener('keydown', event => {
+  if (!detailDrawerOpen) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeDiagnosticDrawer();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusable = [...detailDrawer.querySelectorAll('button:not(:disabled)')];
+  if (!focusable.length) return;
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (!detailDrawer.contains(document.activeElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  } else if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
 
 function sparkline(parent, history, key, label, fixedMax) {
   const card = add(parent,'div',undefined,'card trend-card');
@@ -1582,6 +2004,7 @@ function closeDrawer() {
   document.querySelector('#menu-toggle').setAttribute('aria-expanded','false');
 }
 function selectView(name) {
+  closeDiagnosticDrawer({focus: false});
   ++requestId;
   pending = false;
   current = name;
@@ -1597,7 +2020,7 @@ function selectView(name) {
   else pages[name]();
 }
 function isEditing() {
-  if (detailOpen) return true;
+  if (detailOpen || detailDrawerOpen) return true;
   const active = document.activeElement;
   if (!active || active === document.body) return false;
   return view.contains(active) || document.querySelector('#auth').contains(active) ||

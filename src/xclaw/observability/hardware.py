@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import suppress
 from datetime import UTC, datetime
+from heapq import nlargest
 from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
@@ -19,6 +20,7 @@ from typing import Any
 from xclaw.config import Settings
 from xclaw.observability.runtime import process_rss_mb, utc_now
 
+_BACKUP_PATTERN = "xclaw-backup-*.tar.gz"
 _MIB = 1024 ** 2
 _GIB = 1024 ** 3
 
@@ -153,6 +155,20 @@ def _files(path: Path, *, recursive: bool = False) -> Iterator[tuple[Path, os.st
             break
 
 
+def workspace_file_details(settings: Settings, *, backups: bool) -> list[dict[str, Any]]:
+    """Rank the same regular files counted in the storage sample."""
+    directory = settings.data_dir / ("backups" if backups else "generated")
+    files = (
+        (info.st_mtime if backups else info.st_size, file.name, info)
+        for file, info in _files(directory) if not backups or file.match(_BACKUP_PATTERN)
+    )
+    return [
+        dict(name=name, size_mb=round(info.st_size / _MIB, 3),
+             modified_at=datetime.fromtimestamp(info.st_mtime, UTC).isoformat())
+        for _, name, info in nlargest(10 if backups else 15, files)
+    ]
+
+
 def collect_workspace_storage(settings: Settings, now: datetime | None = None) -> dict[str, Any]:
     def size_mb(size: int) -> float:
         return round(size / _MIB, 2)
@@ -183,7 +199,7 @@ def collect_workspace_storage(settings: Settings, now: datetime | None = None) -
     latest_name = None
     latest_mtime = None
     for file, info in _files(data_dir / "backups"):
-        if not file.match("xclaw-backup-*.tar.gz"):
+        if not file.match(_BACKUP_PATTERN):
             continue
         backups_count += 1
         backups_size += info.st_size

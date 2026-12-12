@@ -91,6 +91,10 @@ def test_sanitize_error():
     assert runtime.sanitize_error("abc", 0) is None
     assert runtime.sanitize_error("   ") is None
     assert runtime.sanitize_error(None) is None
+    for chat_id in ("oc_abcdefgh", "onebot:group:12345678", "qq:c2c:abc", "legacy-chat"):
+        masked = runtime.mask_chat_id(chat_id)
+        assert runtime.sanitize_error(f"chat_id={chat_id}") == f"chat_id={masked}"
+        assert runtime.sanitize_error(f"chat_id={masked}") == f"chat_id={masked}"
 
 
 def runtime_file(reporter):
@@ -1302,7 +1306,7 @@ def test_overview_and_snapshot_without_chunk_embeddings(db, settings, drop_enabl
     assert data["by_source"][0]["enabled"] == int(drop_enabled_override)
 
 
-@pytest.mark.parametrize("route", ["diagnostics", "snapshot"])
+@pytest.mark.parametrize("route", ["diagnostics", "snapshot", "diagnostics/endpoint_onebot_ws"])
 async def test_endpoint_probe_flag(db, settings, route):
     from httpx import ASGITransport, AsyncClient
 
@@ -1321,7 +1325,15 @@ async def test_endpoint_probe_flag(db, settings, route):
         ) as client,
     ):
         port = server.sockets[0].getsockname()[1]
-        settings.onebot_ws_url = f"ws://localhost:{port}/callback"
+        settings.onebot_ws_url = f"ws://localhost:{port}/callback?token=private"
+        if route == "diagnostics/endpoint_onebot_ws":
+            response = await client.get(f"/api/{route}")
+            assert response.status_code == 200 and stats == [True]
+            assert "private" not in response.text and "callback" not in response.text
+            check = response.json()["check"]
+            assert check["severity"] == "passed" and check["details"]["ok"]
+            assert check["details"]["target_masked"] == f"ws://localhost:{port}"
+            return
 
         def diagnostics(response):
             assert response.status_code == 200
@@ -1571,3 +1583,386 @@ async def test_websocket_clients_report_connect_disconnect_and_reconnect(
     assert states[2]["last_disconnected_at"] and states[-1]["last_connected_at"]
     assert states[-1]["errors_count"] == 1
     drained.assert_awaited_once()
+
+
+@pytest.fixture
+def detail_client(db, settings, monkeypatch, diagnostic_inputs):
+    monkeypatch.setattr("xclaw.observability.app.utc_now", lambda: NOW)
+
+    def sample(self, settings, *, now):
+        return {**diagnostic_inputs["hardware"],
+                "storage": hardware.collect_workspace_storage(settings, now)}
+
+    monkeypatch.setattr(hardware.HardwareMonitor, "sample", sample)
+    with TestClient(create_dashboard_app(settings, db)) as client:
+        yield client
+
+
+def detail(client, check_id, view, *, probe=False):
+    response = client.get(f"/api/diagnostics/{check_id}", params={"probe": probe})
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) == {
+        "checked_at", "check", "summary", "target_view", "target_label", "commands", "sections",
+    }
+    assert data["checked_at"] == NOW.isoformat()
+    assert data["check"]["id"] == check_id
+    assert data["target_view"] == view
+    for field in ("summary", "target_label"):
+        assert any("\u4e00" <= char <= "\u9fff" for char in data[field])
+    for command in data["commands"]:
+        assert command["label"] and command["command"]
+    assert data["sections"]
+    for section in data["sections"]:
+        assert section["title"]
+        if section["kind"] == "kv":
+            assert section["items"]
+            for item in section["items"]:
+                assert item["label"] and isinstance(item["value"], str)
+        else:
+            assert section["kind"] == "table" and section["empty_text"]
+            for column in section["columns"]:
+                assert column["key"] and column["label"]
+                assert column["format"] in {"text", "time", "ms", "num", "badge", "code"}
+            keys = {column["key"] for column in section["columns"]}
+            assert all(set(row) == keys for row in section["rows"])
+    return data
+
+
+def kv_fields(data):
+    return {
+        item["label"]: item["value"]
+        for section in data["sections"] if section["kind"] == "kv" for item in section["items"]
+    }
+
+
+def commands(data):
+    return {item["command"] for item in data["commands"]}
+
+
+def test_diagnostic_detail_auth_read_only_and_unknown(detail_client, settings, db, monkeypatch):
+    settings.dashboard_token = uuid4().hex
+    url = "/api/diagnostics/llm_errors"
+    contents = db.db_path.read_bytes()
+    connect = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    probe = AsyncMock(return_value=[])
+    monkeypatch.setattr("xclaw.observability.app.probe_configured_endpoints", probe)
+    assert detail_client.get("/api/diagnostics/endpoint_onebot_ws").status_code == 401
+    assert detail_client.get(url, params={"token": "wrong"}).status_code == 401
+    probe.assert_not_awaited()
+    connect.assert_not_called()
+    detail_client.headers["Authorization"] = f"Bearer {settings.dashboard_token}"
+    assert detail_client.post(url).status_code == 405
+    response = detail_client.get(url)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert connect.call_count >= 4
+    for call in connect.call_args_list:
+        assert call.args[0] == db.db_path.resolve().as_uri() + "?mode=ro"
+        assert call.kwargs["uri"] is True
+    assert db.db_path.read_bytes() == contents
+    response = detail_client.get("/api/diagnostics/not_a_check")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Diagnostic check not found"}
+    probe.assert_not_awaited()
+
+
+def test_diagnostic_detail_hardware(detail_client, diagnostic_inputs):
+    memory = diagnostic_inputs["hardware"]["memory"]
+    memory.update(ram_total_mb=1024, ram_available_mb=120, ram_percent=80)
+    checks = {c["id"]: c for c in detail_client.get("/api/diagnostics").json()["checks"]}
+    for key, warning, critical, command in [
+        ("ram", "85%", "92%", "free -h"), ("swap", "50%", "80%", "free -h"),
+        ("disk", "80%", "90%", "df -h"), ("cpu_load", "1.5", "2.5", "docker stats --no-stream"),
+    ]:
+        data = detail(detail_client, key, "hardware")
+        assert data["check"] == checks[key]
+        assert command in commands(data)
+        fields = kv_fields(data)
+        assert warning in fields["警告阈值"] and critical in fields["严重阈值"]
+        if key == "ram":
+            assert data["check"]["severity"] == "warning"
+            assert fields["可用内存警告阈值"] == "< 204.8 MB"
+            assert fields["可用内存严重阈值"] == "< 102.4 MB"
+            assert "120" in data["summary"]
+
+
+def test_diagnostic_detail_bot_checks(detail_client, settings, db):
+    settings.onebot_ws_url = "ws://localhost"
+    chat_id = f"onebot:private:{uuid4().hex}"
+    updated = (NOW - timedelta(seconds=12)).isoformat()
+    reporter = runtime.BotRuntimeReporter(settings.data_dir, "onebot")
+    reporter.path.parent.mkdir(exist_ok=True)
+    reporter.path.write_text(json.dumps(dict(
+        updated_at=updated, status="degraded", mode="full", consecutive_reconnects=6,
+        disconnect_count_1h=8, reconnect_count=31, active_errors_count=1,
+        active_error=f"{chat_id} token=private-value", active_error_at=updated,
+        last_error="historical-secret",
+    )))
+    db.append_chat_turn(chat_id, "private question", "private reply")
+    with db.connect() as conn:
+        conn.execute("UPDATE chat_messages SET created_at=?", (updated,))
+    trace(db, "edit-onebot-ok", NOW, 10)
+    trace(db, "vision-onebot-bad", NOW, 20, status="error", error="Bearer private-value")
+    trace(db, "chat-onebot-old", NOW - timedelta(days=2), 15, status="invalid_output")
+    for i in range(35):
+        trace(db, f"chat-qq-{i}", NOW, 100, status="error", error="other")
+    for check in ("runtime", "reconnects", "errors", "llm_errors"):
+        data = detail(detail_client, f"onebot_{check}", "bots")
+        encoded = json.dumps(data)
+        for secret in (chat_id, "private-value", "historical-secret", "private question"):
+            assert secret not in encoded
+        fields = kv_fields(data)
+        assert fields["状态"] == "degraded" and fields["模式"] == "full"
+        assert fields["当前错误时间"] == updated
+        assert runtime.mask_chat_id(chat_id) in fields["当前错误"]
+        assert float(fields["距上次心跳 (秒)"]) == 12
+        assert [fields[k] for k in ("连续重连次数", "近 1 小时断开次数", "累计重连次数")] == [
+            "6", "8", "31",
+        ]
+        assert fields["模型调用次数"] == fields["消息数"] == "2" and fields["失败次数"] == "1"
+        rows = data["sections"][-1]["rows"]
+        assert [r["run_id"] for r in rows] == ["vision-onebot-bad", "chat-onebot-old"]
+        assert rows[0]["error_summary"] == "Bearer [redacted]"
+
+
+def test_diagnostic_detail_llm_windows_and_rankings(detail_client, db, settings):
+    settings.dashboard_chat_p95_warning_ms = 100
+    settings.dashboard_llm_p95_warning_ms = 500
+    for i in range(17):
+        trace(db, f"chat-qq-{i}", NOW, i)
+        trace(db, f"pipeline-{i}", NOW, 100 + i)
+        trace(db, f"failed-{i}", NOW, 9999, status="invalid_output", error="api_key=secret-value")
+    trace(db, "edit-feishu-1", NOW - timedelta(days=1), 300)
+    trace(db, "vision-onebot-2", NOW, 250)
+    trace(db, None, NOW, 400, span="llm.stream")
+    trace(db, None, NOW, 600)
+    trace(db, "embedding", NOW, 5000, span="llm.embed")
+    for when in [NOW - timedelta(days=1, seconds=1), NOW + timedelta(seconds=1)]:
+        trace(db, "chat-outside", when, 8000)
+        trace(db, "outside", when, 8000)
+        trace(db, "failed-outside", when, 8000, status="error")
+
+    checks = {c["id"]: c for c in detail_client.get("/api/diagnostics").json()["checks"]}
+    for key in ("llm_chat_latency", "llm_latency", "llm_errors"):
+        data = detail(detail_client, key, "analytics")
+        assert data["check"] == checks[key]
+        fields = kv_fields(data)
+        assert fields["实时对话调用次数"] == "20"
+        assert fields["后台流水线调用次数"] == "18"
+        assert fields["失败次数"] == "17"
+        rows = data["sections"][-1]["rows"]
+        assert len(rows) == 15
+        if key == "llm_errors":
+            assert [r["run_id"] for r in rows] == [f"failed-{i}" for i in range(16, 1, -1)]
+            assert all(r["error_summary"] == "api_key=[redacted]" for r in rows)
+        else:
+            chat = key == "llm_chat_latency"
+            assert float(fields["实时对话警告阈值 (ms)"]) == 100
+            assert float(fields["后台流水线警告阈值 (ms)"]) == 500
+            expected = [400, 300, 250, *range(16, 4, -1)] if chat else [600, *range(116, 102, -1)]
+            assert [r["latency_ms"] for r in rows] == expected
+            assert all(r["status"] == "ok" for r in rows)
+
+
+def test_diagnostic_detail_run_order_checkpoints_and_resume(detail_client, db):
+    db.record_pipeline_run("stuck", "heartbeat", "running")
+    db.record_pipeline_run("retry", "digest", "interrupted", initial_checkpoint=("collect", {}))
+    db.save_checkpoint("retry", "triage", {})
+    for index in range(10):
+        db.record_pipeline_run(f"done-{index}", "digest", "completed")
+    db.record_pipeline_run("failed", "heartbeat", "failed", error="token=run-secret")
+    db.record_pipeline_run("ignored", "collect", "failed", initial_checkpoint=("collect", {}))
+    with db.connect() as conn:
+        conn.execute("UPDATE pipeline_runs SET started_at=?, finished_at=NULL", (NOW.isoformat(),))
+        conn.execute("UPDATE pipeline_runs SET started_at=? WHERE run_id='stuck'",
+                     ((NOW - timedelta(minutes=31)).isoformat(),))
+    for key in ("heartbeat_freshness", "stuck_runs"):
+        data = detail(detail_client, key, "runs")
+        assert commands(data) == {"xclaw resume retry", "xclaw run-heartbeat"}
+        rows = data["sections"][0]["rows"]
+        assert len(rows) == 10 and all(r["run_id"] != "ignored" for r in rows)
+        stuck = key == "stuck_runs"
+        assert (rows[0]["run_id"] == "stuck") == stuck
+        assert rows[int(stuck)]["error"] == "token=[redacted]"
+    with db.connect() as conn:
+        conn.execute("DELETE FROM pipeline_runs WHERE status='completed'")
+        conn.execute("UPDATE pipeline_runs SET status='completed' WHERE run_id='retry'")
+    data = detail(detail_client, "heartbeat_freshness", "runs")
+    assert commands(data) == {"xclaw run-heartbeat"}
+    assert data["sections"][0]["rows"][1]["last_checkpoint"] == "triage"
+
+
+def test_diagnostic_detail_sources_and_failed_items(detail_client, db):
+    for name in ("fresh", "old", "never", "disabled"):
+        db.upsert_source(SourceConfig(id=name, name=name.title(), type="rss", enabled=True))
+    db.record_pipeline_run("latest", "heartbeat", "completed")
+    db.save_checkpoint("latest", "collect", {"sources": [
+        {"source_id": "old", "error": "token=source-secret"},
+        {"source_name": "Never", "error": "https://private.example/path"},
+    ]})
+    with db.connect() as conn:
+        conn.execute("UPDATE sources SET enabled_override=0 WHERE id='disabled'")
+        conn.execute("UPDATE sources SET last_fetched_at=? WHERE id='fresh'",
+                     ((NOW - timedelta(days=1)).isoformat(),))
+        conn.execute("UPDATE sources SET last_fetched_at=? WHERE id='old'",
+                     ((NOW - timedelta(days=2)).isoformat(),))
+        conn.executemany("""
+            INSERT INTO raw_items (source_id, source_type, external_id, url, normalized_url,
+                                   url_hash, title, fetched_at, status, l1_reason)
+            VALUES ('old', 'rss', ?, 'url', 'url', ?, ?, ?, 'failed', 'password=raw-secret')
+        """, [(str(i), str(i), f"title {i}", NOW.isoformat()) for i in range(31)])
+    data = detail(detail_client, "stale_sources", "runs")
+    assert commands(data) == {"xclaw collect"}
+    assert "source-secret" not in json.dumps(data) and "private.example" not in json.dumps(data)
+    rows = data["sections"][0]["rows"]
+    assert [(r["id"], r["status"], r["error"]) for r in rows] == [
+        ("never", "过期", "[url redacted]"), ("old", "过期", "token=[redacted]"),
+        ("fresh", "正常", None),
+    ]
+    data = detail(detail_client, "failed_raw_items", "runs")
+    assert data["check"]["details"]["count"] == 31
+    rows = data["sections"][0]["rows"]
+    assert len(rows) == 30 and rows[0]["title"] == "title 30"
+    assert all(r["source_id"] == "old" and r["l1_reason"] == "password=[redacted]" for r in rows)
+
+
+def test_diagnostic_detail_jobs_privacy_and_overdue_boundary(detail_client, db):
+    chat_id = f"qq:group:{uuid4().hex}"
+    job(db, "onebot:private:disabled", NOW - timedelta(hours=3), enabled=False)
+    job(db, "oc_private", NOW - timedelta(minutes=15))
+    job(db, chat_id, NOW - timedelta(minutes=16))
+    with db.connect() as conn:
+        conn.execute("UPDATE watch_jobs SET title=query_or_message WHERE chat_id='oc_private'")
+        conn.execute("UPDATE watch_jobs SET title='Feed ' || chat_id WHERE chat_id=?", (chat_id,))
+    data = detail(detail_client, "overdue_watch_jobs", "jobs")
+    assert data["check"]["details"]["count"] == 1
+    assert "topic" not in json.dumps(data) and chat_id not in json.dumps(data)
+    overdue, current = data["sections"][0]["rows"]
+    assert overdue["name"] == f"Feed {runtime.mask_chat_id(chat_id)}"
+    assert overdue["channel"] == "qq" and overdue["status"] == "逾期"
+    assert current["name"] == "[redacted]" and current["channel"] == "feishu"
+    assert current["status"] == "正常" and current["schedule"] == "daily 09:00"
+
+
+def test_diagnostic_detail_probe_policy(detail_client, monkeypatch, settings):
+    result = dict(name="llm_proxy", target_masked="https://proxy.example:443", ok=False,
+                  latency_ms=10, error="Bearer endpoint-secret")
+    probe = AsyncMock(return_value=[result])
+    monkeypatch.setattr("xclaw.observability.app.probe_configured_endpoints", probe)
+    detail(detail_client, "ram", "hardware")
+    probe.assert_not_awaited()
+    detail(detail_client, "ram", "hardware", probe=True)
+    probe.assert_awaited_once_with(settings)
+    for flag in (False, True):
+        data = detail(detail_client, "endpoint_llm_proxy", "diagnostics", probe=flag)
+        assert data["check"]["severity"] == "critical"
+        assert "endpoint-secret" not in json.dumps(data)
+        fields = kv_fields(data)
+        assert fields["目标"] == result["target_masked"] and fields["耗时 (ms)"] == "10"
+        assert fields["错误"] == "Bearer [redacted]"
+    assert detail_client.get("/api/diagnostics/endpoint_unknown").status_code == 404
+    assert probe.await_count == 4
+
+
+def test_diagnostic_detail_storage_files_and_wal(detail_client, settings):
+    backups, generated = settings.data_dir / "backups", settings.data_dir / "generated"
+    for directory in (backups, generated):
+        directory.mkdir(exist_ok=True)
+    for i in range(17):
+        with (generated / f"{i}.txt").open("wb") as file:
+            file.truncate(i * MIB)
+        path = backups / f"xclaw-backup-{i}.tar.gz"
+        path.write_bytes(b"backup")
+        stamp = (NOW - timedelta(hours=i + 1)).timestamp()
+        os.utime(path, (stamp, stamp))
+    (backups / "unrelated.tar.gz").touch()
+    (generated / "link").symlink_to(generated / "16.txt")
+    (backups / "xclaw-backup-link.tar.gz").symlink_to(backups / "unrelated.tar.gz")
+    data = detail(detail_client, "backup_freshness", "hardware")
+    assert commands(data) == {"xclaw backup"} and kv_fields(data)["备份数"] == "17"
+    rows = data["sections"][-1]["rows"]
+    assert [r["name"] for r in rows] == [f"xclaw-backup-{i}.tar.gz" for i in range(10)]
+    assert rows[0]["modified_at"] == (NOW - timedelta(hours=1)).isoformat()
+    data = detail(detail_client, "generated_quota", "hardware")
+    fields = kv_fields(data)
+    assert fields["文件数"] == "17" and float(fields["容量上限 (MB)"]) == 4
+    rows = data["sections"][-1]["rows"]
+    assert [r["size_mb"] for r in rows] == list(range(16, 1, -1))
+    assert rows[0]["name"] == "16.txt"
+    data = detail(detail_client, "sqlite_wal", "hardware")
+    assert commands(data) == {"xclaw status"}
+    assert set(kv_fields(data)) == {"数据库 (MB)", "WAL (MB)", "SHM (MB)"}
+
+
+def test_diagnostic_detail_vectors_grouped_by_document(detail_client, db, settings):
+    for i in range(21):
+        document(db, f"missing-{i}")
+    document(db, "indexed")
+    document(db, "inbox", DocumentTier.INBOX)
+    document(db, "partial")
+    db.upsert_document_with_chunks(db.get_document_record("partial"), ["a", "b", "c"])
+    with db.connect() as conn:
+        chunks = dict(conn.execute("SELECT doc_id, id FROM chunks"))
+    db.save_chunk_embeddings(
+        settings.embed_model, {chunks["indexed"]: [1, 0], chunks["partial"]: [1, 0]},
+    )
+    db.save_chunk_embeddings("previous-model", {chunks["missing-0"]: [1, 0]})
+    data = detail(detail_client, "vector_coverage", "hardware")
+    assert commands(data) == {"xclaw index-vectors"}
+    fields = kv_fields(data)
+    assert fields["嵌入模型"] == settings.embed_model
+    assert fields["可检索分块"] == "25" and fields["已嵌入分块"] == "2"
+    assert fields["覆盖率"] == "8.00%"
+    rows = data["sections"][-1]["rows"]
+    assert len(rows) == 20
+    assert rows[0]["doc_id"] == "partial" and rows[0]["missing_chunks"] == 2
+    assert all(r["doc_id"].startswith("missing-") and r["missing_chunks"] == 1 for r in rows[1:])
+
+
+def test_diagnostic_detail_legacy_partial_tables(detail_client, db, settings):
+    settings.onebot_ws_url = "ws://localhost"
+    document(db, "no-vector-table")
+    with db.connect() as conn:
+        conn.executescript("""
+            DROP TABLE chunk_embeddings;
+            DROP TABLE checkpoints;
+            DROP TABLE chat_messages;
+            DROP TABLE feedback_events;
+            DROP TABLE qq_group_members;
+            DROP TABLE traces;
+            CREATE TABLE traces (run_id TEXT, created_at TEXT, status TEXT);
+            DROP TABLE pipeline_runs;
+            CREATE TABLE pipeline_runs (
+                run_id TEXT, pipeline_type TEXT, status TEXT, started_at TEXT
+            );
+            DROP TABLE watch_jobs;
+            CREATE TABLE watch_jobs (id INTEGER, enabled INTEGER, next_run_at TEXT);
+            ALTER TABLE sources DROP COLUMN enabled_override;
+            ALTER TABLE raw_items DROP COLUMN l1_reason;
+        """)
+        conn.execute("INSERT INTO traces VALUES ('chat-onebot-test', ?, 'error')",
+                     (NOW.isoformat(),))
+        conn.execute("INSERT INTO pipeline_runs VALUES ('old', 'digest', 'failed', ?)",
+                     (NOW.isoformat(),))
+        conn.execute("INSERT INTO watch_jobs VALUES (1, 1, ?)", (NOW.isoformat(),))
+    for key, view in [("llm_errors", "analytics"), ("onebot_errors", "bots")]:
+        data = detail(detail_client, key, view)
+        [row] = data["sections"][-1]["rows"]
+        assert row["run_id"] == "chat-onebot-test" and row["error_summary"] is None
+    data = detail(detail_client, "heartbeat_freshness", "runs")
+    [run] = data["sections"][0]["rows"]
+    assert run["last_checkpoint"] is run["error"] is run["finished_at"] is None
+    assert commands(data) == {"xclaw run-heartbeat"}
+    data = detail(detail_client, "vector_coverage", "hardware")
+    assert data["sections"][-1]["rows"][0]["doc_id"] == "no-vector-table"
+    assert detail(detail_client, "overdue_watch_jobs", "jobs")["sections"][0]["rows"]
+    with db.connect() as conn:
+        for table in ("traces", "pipeline_runs", "watch_jobs", "raw_items", "sources", "chunks"):
+            conn.execute(f"DROP TABLE {table}")
+    for key, view in [
+        ("llm_errors", "analytics"), ("llm_latency", "analytics"), ("onebot_runtime", "bots"),
+        ("stuck_runs", "runs"), ("stale_sources", "runs"), ("failed_raw_items", "runs"),
+        ("overdue_watch_jobs", "jobs"), ("vector_coverage", "hardware"),
+    ]:
+        assert detail(detail_client, key, view)["sections"][-1]["rows"] == []

@@ -88,22 +88,30 @@ async def run_triage(
                 },
             ]
             async with semaphore:
-                try:
-                    decision = await router.complete_structured(
-                        messages,
-                        TriageDecision,
-                        tier="fast",
-                        response_format={"type": "json_object"},
-                        run_id=run_id,
-                    )
-                except (APIError, ValidationError, StructuredOutputError) as error:
-                    db.save_triage_result(
-                        item["id"],
-                        status=RawItemStatus.FAILED,
-                        score=None,
-                        reason=type(error).__name__,
-                    )
-                    return
+                for attempt in range(2):
+                    try:
+                        decision = await router.complete_structured(
+                            messages,
+                            TriageDecision,
+                            tier="fast",
+                            response_format={"type": "json_object"},
+                            run_id=run_id,
+                        )
+                        break
+                    except (APIError, ValidationError, StructuredOutputError) as error:
+                        if attempt == 0 and not isinstance(error, APIError):
+                            messages.append({
+                                "role": "user",
+                                "content": "Return only valid JSON matching the requested schema.",
+                            })
+                            continue
+                        db.save_triage_result(
+                            item["id"],
+                            status=RawItemStatus.FAILED,
+                            score=None,
+                            reason=type(error).__name__,
+                        )
+                        return
                 status = (
                     RawItemStatus.NEW
                     if decision.score >= settings.l1_min_score

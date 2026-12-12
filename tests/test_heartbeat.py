@@ -8,6 +8,7 @@ import json
 import signal
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -190,9 +191,14 @@ async def test_resume_repairs_digest_publication_without_recollecting(
     assert heartbeat.db.get_stats()["pipeline_runs_count"] == 1
 
 
-@pytest.mark.parametrize("needs_resume", [False, True])
-async def test_heartbeat_embeds_note_and_digest_chunks(heartbeat, monkeypatch, needs_resume):
+@pytest.mark.parametrize(
+    ("needs_resume", "backlog"), [(False, False), (True, False), (False, True)],
+)
+async def test_heartbeat_embeds_note_and_digest_chunks(
+    heartbeat, monkeypatch, needs_resume, backlog,
+):
     from xclaw.llm.router import ModelRouter
+    from xclaw.models import DocumentRecord
     from xclaw.pipeline import heartbeat as pipeline
 
     db = heartbeat.db
@@ -200,6 +206,15 @@ async def test_heartbeat_embeds_note_and_digest_chunks(heartbeat, monkeypatch, n
     note_id = _insert(db, 1)
     index = pipeline.index_document_chunks
     embedding_batches = []
+    if backlog:
+        db.upsert_document_with_chunks(
+            DocumentRecord(
+                doc_id="prior", title="Prior note", source_type="rss",
+                source_url="https://example.test", summary="Old", body_markdown="Old",
+                vault_path="prior.md",
+            ),
+            ["First", "Second"],
+        )
 
     class Embedder:
         async def embed(self, texts, *, run_id):
@@ -231,7 +246,9 @@ async def test_heartbeat_embeds_note_and_digest_chunks(heartbeat, monkeypatch, n
         missing = db.list_unembedded_chunks(model)
         assert {chunk["doc_id"] for chunk in missing} == {f"digest-{run_id}"}
         embedding_batches.clear()
-        monkeypatch.setattr(pipeline, "index_document_chunks", index)
+    track_index = AsyncMock(wraps=index)
+    monkeypatch.setattr(pipeline, "index_document_chunks", track_index)
+    if needs_resume:
         result = await heartbeat.resume()
         assert sum(map(len, embedding_batches)) == len(missing)
     else:
@@ -239,6 +256,10 @@ async def test_heartbeat_embeds_note_and_digest_chunks(heartbeat, monkeypatch, n
 
     assert [note.doc_id for note in result.notes] == [note_id]
     assert result.digest is not None
+    expected = [[note_id, result.digest.doc_id]]
+    if backlog:
+        expected.append(["prior"])
+    assert [call.kwargs["doc_ids"] for call in track_index.await_args_list] == expected
     stats = overview(db, model)
     assert stats["embedded_chunks"] == stats["searchable_chunks"] >= 2
     assert stats["vector_coverage"] == 1.0
@@ -647,3 +668,77 @@ async def test_dedup_checkpoint_commits_with_cluster_changes(heartbeat, monkeypa
     run = db.get_latest_resumable_run()
     assert db.list_raw_items()[0]["cluster_id"] is None
     assert set(db.load_checkpoints(run["run_id"])) == {"collect"}
+
+
+@pytest.mark.parametrize("failure", [None, "lookup", "provider", "index", "unconfigured"])
+async def test_heartbeat_backfills_residual_vectors_on_empty_run(
+    heartbeat, monkeypatch, caplog, failure,
+):
+    from xclaw.models import DocumentRecord, DocumentTier
+    from xclaw.pipeline import heartbeat as pipeline
+
+    db = heartbeat.db
+    model = heartbeat.settings.embed_model
+    for doc_id, tier in [("inbox", DocumentTier.INBOX), ("b", "note"), ("a", "note")]:
+        db.upsert_document_with_chunks(
+            DocumentRecord(
+                doc_id=doc_id, doc_tier=tier, title=doc_id, source_type="rss",
+                source_url="https://example.test", summary="Text", body_markdown="Text",
+                vault_path=f"{doc_id}.md",
+            ),
+            ["First", "Second"],
+        )
+
+    lookups, providers, calls = [], [], []
+    lookup = db.list_unembedded_chunks
+    index = pipeline.index_document_chunks
+
+    def missing(model, **kwargs):
+        if "doc_ids" not in kwargs:
+            lookups.append((model, kwargs))
+            if failure == "lookup":
+                raise RuntimeError("lookup failed")
+        return lookup(model, **kwargs)
+
+    class Embedder:
+        async def embed(self, texts, *, run_id):
+            db.record_trace(
+                run_id=run_id, span_name="llm.embed", model=model, prompt_tokens=42,
+                latency_ms=1, metadata={},
+            )
+            if failure == "index":
+                raise RuntimeError("embedding failed")
+            return [[1.0, 0.0] for _ in texts]
+
+    @asynccontextmanager
+    async def embeddings(settings, db, *, has_items):
+        if has_items:
+            providers.append(True)
+            if failure == "provider":
+                raise RuntimeError("provider failed")
+        yield Embedder() if has_items and failure != "unconfigured" else None
+
+    async def record_index(db, embed, model, *, run_id, doc_ids):
+        calls.append((model, run_id, doc_ids))
+        return await index(db, embed, model, run_id=run_id, doc_ids=doc_ids)
+
+    monkeypatch.setattr(db, "list_unembedded_chunks", missing)
+    monkeypatch.setattr(pipeline, "intake_embeddings", embeddings)
+    monkeypatch.setattr(pipeline, "index_document_chunks", record_index)
+    result = await heartbeat.run_once()
+    assert not result.notes and result.digest is None
+    run = db.get_pipeline_run(result.run_id)
+    assert run["status"] == "completed"
+    assert lookups == [(model, {"include_inbox": False, "limit": 64})]
+    assert len(providers) == int(failure != "lookup")
+    if failure in (None, "index"):
+        assert calls == [(model, result.run_id, ["b", "a"])]
+        assert result.stats.prompt_tokens == json.loads(run["stats_json"])["prompt_tokens"] == 42
+    else:
+        assert calls == []
+    assert ("backfill failed" in caplog.text) == (failure in ("lookup", "provider", "index"))
+    if failure is None:
+        assert {r["doc_id"] for r in lookup(model, include_inbox=True)} == {"inbox"}
+        await heartbeat.run_once()
+        assert len(providers) == len(calls) == 1
+        assert len(lookups) == 2

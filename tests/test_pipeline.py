@@ -178,7 +178,48 @@ async def test_l1_filters_selects_and_isolates_invalid_outputs(
         db, MockRouter(), settings, cluster_ids=dedup.cluster_ids, run_id="l1"
     )
     assert resumed.selected_cluster_ids == result.selected_cluster_ids
-    assert len(calls) == 4
+    assert len(calls) == 5
+    assert calls.count("Malformed") == 2
+
+
+@pytest.mark.parametrize("failure", ["ValidationError", "StructuredOutputError", "APIError"])
+@pytest.mark.parametrize("recover", [True, False])
+async def test_l1_retries_only_schema_errors_once(tmp_path, failure, recover):
+    openai = pytest.importorskip("openai")
+    import httpx
+
+    from xclaw.llm.router import StructuredOutputError
+
+    db = Database(tmp_path / "db.sqlite")
+    db.init_schema()
+    raw_item(db, "Schema drift")
+    settings = Settings(_env_file=None, profile_path=tmp_path / "profile.md", l1_min_score=6)
+    dedup = await run_dedup(db, None, model="test", run_id="retry")
+    calls = []
+
+    async def complete(messages, schema, **options):
+        calls.append(options["run_id"])
+        if recover and len(calls) == 2:
+            return schema(relevance=9, novelty=9, reason="Recovered", tags=["agent"])
+        if failure == "APIError":
+            request = httpx.Request("POST", "https://example.test")
+            raise openai.APIError("offline", request, body=None)
+        if failure == "StructuredOutputError":
+            raise StructuredOutputError("Empty response")
+        return schema(relevance="9", novelty=9, reason="Invalid", tags=[])
+
+    result = await run_triage(
+        db, SimpleNamespace(complete_structured=complete), settings,
+        cluster_ids=dedup.cluster_ids, run_id="retry",
+    )
+    [row] = result.items
+    assert calls == ["retry"] * (1 if failure == "APIError" else 2)
+    if recover and failure != "APIError":
+        assert result.failed == 0 and result.selected_cluster_ids == dedup.cluster_ids
+        assert (row["status"], row["l1_score"], row["l1_reason"]) == ("new", 9, "Recovered")
+    else:
+        assert result.failed == 1 and not result.selected_cluster_ids
+        assert (row["status"], row["l1_score"], row["l1_reason"]) == ("failed", None, failure)
 
 
 @pytest.mark.parametrize("concurrency", [1, 3])

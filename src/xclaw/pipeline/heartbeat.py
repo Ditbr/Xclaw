@@ -338,6 +338,7 @@ class Heartbeat:
                         )
                         stats = stats.model_copy(update=self.db.get_run_usage(run_id))
 
+            stats = await self._backfill_vectors(run_id, stats)
             self.db.record_pipeline_run(
                 run_id, pipeline_type, "completed", stats={**stats.model_dump(), **digest_state}
             )
@@ -352,6 +353,29 @@ class Heartbeat:
             error.add_note(f"Continue this run with xclaw resume {run_id}.")
             raise
         return DigestResult(run_id, digest, notes, stats, source_errors=source_errors)
+
+    async def _backfill_vectors(self, run_id: str, stats: DigestStats) -> DigestStats:
+        try:
+            missing = self.db.list_unembedded_chunks(
+                self.settings.embed_model, include_inbox=False, limit=64
+            )
+            if not missing:
+                return stats
+            backfill_doc_ids = list(dict.fromkeys(row["doc_id"] for row in missing))
+            async with intake_embeddings(self.settings, self.db, has_items=True) as embed:
+                if embed is None:
+                    return stats
+                try:
+                    await index_document_chunks(
+                        self.db, embed, self.settings.embed_model,
+                        run_id=run_id, doc_ids=backfill_doc_ids,
+                    )
+                finally:
+                    # A partial batch may have incurred usage before failing.
+                    stats = stats.model_copy(update=self.db.get_run_usage(run_id))
+        except Exception as error:
+            logger.warning("Vector backfill failed for run %s (%s)", run_id, type(error).__name__)
+        return stats
 
     async def _collect(self, run_id: str, limit: int | None, pipeline_type: str) -> dict[str, Any]:
         collection = []
