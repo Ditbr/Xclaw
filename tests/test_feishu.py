@@ -1710,7 +1710,8 @@ async def test_watch_slash_commands_and_chat_ownership(workspace, monkeypatch):
     await send("/remind 24:00 Invalid")
     assert "HH:MM" in messenger.texts[-1][1]
     await send("/watch mon 09:00")
-    assert "用法" in messenger.texts[-1][1]
+    usage = messenger.texts[-1][1]
+    assert "用法" in usage and "1–31 HH:MM" in usage and "LAST HH:MM" in usage
     await send("/remind 09:00 Send application", chat_id="")
     assert "chat_id" in messenger.texts[-1][1]
 
@@ -1756,7 +1757,42 @@ async def test_watch_slash_commands_and_chat_ownership(workspace, monkeypatch):
     help_body = messenger.replies[-1][1]["elements"][0]["content"]
     assert all(cmd in help_body for cmd in ("/jobs", "/remind", "/watch", "/runjob", "/unjob"))
     assert "明天早上 9 点" in help_body
+    assert "`15 09:00` / `LAST 09:00`（每月）" in help_body
     assert not db.list_recent_chat_messages("chat")
+
+
+async def test_monthly_watch_slash_commands_and_jobs_card(workspace):
+    db, settings, _ = workspace
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger)
+
+    examples = [
+        ("/remind 01 09:00 Review notes", "reminder", "1 09:00", "Review notes"),
+        ("/remind 15 09:00 Send update", "reminder", "15 09:00", "Send update"),
+        ("/watch 31 08:30 Project updates", "watch", "31 08:30", "Project updates"),
+        ("/watch lAsT 19:45 月度动态", "watch", "LAST 19:45", "月度动态"),
+    ]
+    for index, (command, _, _, _) in enumerate(examples):
+        handled = await service.handle_text_message(
+            chat_id="chat", message_id=str(index), text=command,
+        )
+        assert handled and "已创建任务" in messenger.texts[-1][1]
+    jobs = db.list_watch_jobs("chat")
+    assert len(jobs) == len(examples)
+    for job, (_, kind, value, message) in zip(jobs, examples, strict=True):
+        assert (job["kind"], job["schedule_kind"]) == (kind, "monthly")
+        assert (job["schedule_value"], job["query_or_message"]) == (value, message)
+
+    assert await service.handle_text_message(chat_id="chat", message_id="jobs", text="/jobs")
+    elements = messenger.replies[-1][1]["elements"]
+    rows = [element["text"]["content"] for element in elements if element["tag"] == "div"]
+    for row, (_, _, value, message) in zip(rows, examples, strict=True):
+        assert f"每月 {value}" in row and message in row
+    action_rows = [element["actions"] for element in elements if element["tag"] == "action"]
+    for actions, job in zip(action_rows, jobs, strict=True):
+        assert {"action": "pause_job", "job_id": job["id"]} in [
+            button["value"] for button in actions
+        ]
 
 
 async def test_watch_card_actions_validate_ownership_and_deduplicate_run(workspace, monkeypatch):
@@ -1814,24 +1850,35 @@ async def test_agent_creates_natural_language_jobs_with_local_time(workspace):
         "kind": "watch", "title": "LangGraph", "query_or_message": "LangGraph 最新动态",
         "schedule_kind": "daily", "schedule_value": "09:00",
     }
+    monthly = {
+        "kind": "reminder", "title": "月度回顾", "query_or_message": "回顾本月笔记",
+        "schedule_kind": "monthly", "schedule_value": "LAST 09:00",
+    }
     router = ScriptedRouter([
         call_chunks("create_watch_job", json.dumps(once), "remind"),
         [choice({"content": "已创建提醒。"}, "stop")],
         call_chunks("create_watch_job", json.dumps(daily), "watch"),
         [choice({"content": "已创建主题关注。"}, "stop")],
+        call_chunks("create_watch_job", json.dumps(monthly), "monthly"),
+        [choice({"content": "已创建月度提醒。"}, "stop")],
     ])
     service = FeishuBotService(db, settings, Messenger(), router=router)
-    prompts = ("明天早上 9 点提醒我投递简历", "每天 9 点关注 LangGraph 最新动态")
+    prompts = (
+        "明天早上 9 点提醒我投递简历", "每天 9 点关注 LangGraph 最新动态",
+        "每月最后一天早上 9 点提醒我回顾本月笔记",
+    )
     for index, prompt in enumerate(prompts):
         await service.handle_text_message(chat_id="chat", message_id=str(index), text=prompt)
 
     jobs = db.list_watch_jobs("chat")
     assert [(job["kind"], job["schedule_value"]) for job in jobs] == [
         ("reminder", once["schedule_value"]), ("watch", daily["schedule_value"]),
+        ("reminder", monthly["schedule_value"]),
     ]
-    for index in (0, 2):
+    for index in (0, 2, 4):
         prompt = router.requests[index][0][0]["content"]
         assert "当前北京时间：" in prompt and f"(周{'一二三四五六日'[now.weekday()]})" in prompt
+        assert "每月用 monthly（1–31 HH:MM 或 LAST HH:MM，小月自动落到月末）。" in prompt
         result = json.loads(router.requests[index + 1][0][-1]["content"])
         assert result["ok"] and result["result"]["next_run_local"].endswith("09:00")
 

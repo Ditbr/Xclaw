@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import json
 import logging
 import re
 from dataclasses import asdict
-from datetime import UTC, datetime, time, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from xclaw.channels.math_format import format_math_for_chat
 from xclaw.config import has_api_key
 from xclaw.pipeline.export import cleanup_chat_artifacts
 from xclaw.storage.retrieval import HybridRetriever
@@ -61,6 +61,19 @@ def _local_occurrence(wall_time: datetime, zone: tzinfo) -> datetime | None:
     return None
 
 
+def parse_monthly_schedule(value: str) -> tuple[str, str]:
+    """Split a monthly schedule into a normalized day token and a clock token."""
+    parts = value.split()
+    if len(parts) == 2:
+        day, clock = parts
+        if day.isascii() and day.upper() == "LAST":
+            return "LAST", clock
+        day = day.lstrip("0")
+        if re.fullmatch(r"[0-9]{1,2}", day) and 1 <= int(day) <= 31:
+            return day, clock
+    raise ValueError("每月任务时间须为 1–31 HH:MM 或 LAST HH:MM。")
+
+
 def compute_next_run(
     schedule_kind: str,
     schedule_value: str,
@@ -90,13 +103,16 @@ def compute_next_run(
             raise ValueError("一次性任务时间必须在未来。")
         return candidate
 
-    day = None
+    weekday = None
+    monthly_day = None
     if schedule_kind == "weekly":
         parts = value.upper().split()
         if len(parts) != 2 or parts[0] not in _WEEKDAYS:
             raise ValueError("每周任务时间须为 MON–SUN HH:MM。")
-        day = _WEEKDAYS.index(parts[0])
+        weekday = _WEEKDAYS.index(parts[0])
         value = parts[1]
+    elif schedule_kind == "monthly":
+        monthly_day, value = parse_monthly_schedule(value)
     elif schedule_kind != "daily":
         raise ValueError(f"不支持的调度类型：{schedule_kind}")
 
@@ -107,16 +123,30 @@ def compute_next_run(
     except ValueError as error:
         raise ValueError("时间须为 00:00–23:59 范围内的 HH:MM。") from error
 
-    date = reference.astimezone(zone).date()
+    local_date = reference.astimezone(zone).date()
+    if monthly_day is not None:
+        day_number = None if monthly_day == "LAST" else int(monthly_day)
+        year, month = local_date.year, local_date.month
+        while True:
+            month_last_day = calendar.monthrange(year, month)[1]
+            day = month_last_day if day_number is None else min(day_number, month_last_day)
+            candidate = _local_occurrence(datetime.combine(date(year, month, day), clock), zone)
+            if candidate is not None and candidate > reference:
+                return candidate
+            if month == 12:
+                year, month = year + 1, 1
+            else:
+                month += 1
+
     step = timedelta(days=1)
-    if day is not None:
-        date += timedelta(days=(day - date.weekday()) % 7)
+    if weekday is not None:
+        local_date += timedelta(days=(weekday - local_date.weekday()) % 7)
         step = timedelta(days=7)
     while True:
-        candidate = _local_occurrence(datetime.combine(date, clock), zone)
+        candidate = _local_occurrence(datetime.combine(local_date, clock), zone)
         if candidate is not None and candidate > reference:
             return candidate
-        date += step
+        local_date += step
 
 
 def format_local_time(utc_iso: str, timezone_name: str = DEFAULT_TIMEZONE) -> str:
@@ -180,6 +210,9 @@ def build_watch_briefing_card(
     local_hits: list[RetrievalHit],
     web_hits: list[WebSearchHit],
 ) -> dict[str, Any]:
+    # The channels package imports this scheduler through Feishu.
+    from xclaw.channels.math_format import format_math_for_chat
+
     sources = format_math_for_chat("\n".join(_source_lines(local_hits, web_hits)))
     body = (
         format_math_for_chat(briefing)[:2500] if briefing else sources or "本次未检索到相关资料。"

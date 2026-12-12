@@ -62,6 +62,7 @@ from xclaw.pipeline.watchlist import (
     WatchScheduler,
     format_local_time,
     job_action_row,
+    parse_monthly_schedule,
     resolve_timezone,
 )
 from xclaw.pipeline.weekly import WeeklyResult, run_weekly_synthesis
@@ -145,6 +146,7 @@ _KNOWLEDGE_COMMANDS = {
 }
 _UNKNOWN_COMMAND_REPLY = "未知命令，请用 /help 查看可用命令。"
 _WEEKLY_PREFIX_RE = re.compile(r"(?:MON|TUE|WED|THU|FRI|SAT|SUN)\s", re.IGNORECASE)
+_MONTHLY_PREFIX_RE = re.compile(r"(?:[0-9]+|LAST)\s", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"[0-9]{1,19}")
 _MEMORY_MAX_LENGTH = 300
 _CHAT_MATH_PROMPT = (
@@ -186,7 +188,8 @@ _ASSISTANT_TOOL_PROMPT = (
     "只有用户明确请求时才执行修改或记录反馈。"
     "用户要求定时提醒或关注主题时，用 create_watch_job，kind 分别为 reminder 或 watch。"
     "按当前北京时间推算相对日期；一次用 once（YYYY-MM-DDTHH:MM），"
-    "每天用 daily（HH:MM），每周用 weekly（MON–SUN HH:MM）。"
+    "每天用 daily（HH:MM），每周用 weekly（MON–SUN HH:MM），"
+    "每月用 monthly（1–31 HH:MM 或 LAST HH:MM，小月自动落到月末）。"
     "用 list_watch_jobs 查询，用 manage_watch_job 暂停、恢复或删除当前会话的任务。"
     "创建后告知任务 ID 和下次运行时间。"
     "工具可用时，用户要求创建全新图片就调用 generate_image；"
@@ -582,6 +585,7 @@ def build_help_card() -> dict[str, Any]:
         "- `/jobs`：查看当前会话的提醒和主题关注\n"
         "- `/remind <时间> <提醒内容>` · `/watch <时间> <主题>`\n"
         "- 时间格式：`09:00`（每天）、`MON 09:00`（每周）、"
+        "`15 09:00` / `LAST 09:00`（每月）、"
         "`YYYY-MM-DDTHH:MM`（一次），均为北京时间\n"
         "- `/runjob <ID>`：立即执行 · `/unjob <ID>`：删除任务\n"
         "- 发送「恢复任务 #ID」可恢复已暂停的任务。",
@@ -592,13 +596,16 @@ def build_jobs_list_card(jobs: list[dict[str, Any]]) -> dict[str, Any]:
     card = _markdown_card("定时提醒与主题关注", "当前会话的任务" if jobs else "当前会话暂无任务。")
     for job in jobs:
         label = "提醒" if job["kind"] == "reminder" else "主题关注"
-        frequency = {"once": "一次", "daily": "每天", "weekly": "每周"}[job["schedule_kind"]]
+        schedule_kind = job["schedule_kind"]
+        frequency = {"once": "一次", "daily": "每天", "weekly": "每周", "monthly": "每月"}.get(
+            schedule_kind, schedule_kind,
+        )
         when = f"{frequency} {job['schedule_value']} · {job['timezone']}"
         if job["enabled"]:
             next_run = format_local_time(job["next_run_at"], job["timezone"])
             status = f"启用 · 下次 {next_run}"
         else:
-            status = "已完成" if job["schedule_kind"] == "once" and job["last_run_at"] else "已暂停"
+            status = "已完成" if schedule_kind == "once" and job["last_run_at"] else "已暂停"
         card["elements"].extend(
             [
                 {"tag": "hr"},
@@ -668,6 +675,10 @@ def _parse_job_schedule(argument: str) -> tuple[ScheduleKind, str, str]:
     if _WEEKLY_PREFIX_RE.match(argument):
         weekday, clock, message = argument.split(maxsplit=2)
         return "weekly", f"{weekday.upper()} {clock}", message
+    if _MONTHLY_PREFIX_RE.match(argument):
+        day, clock, message = argument.split(maxsplit=2)
+        schedule = " ".join(parse_monthly_schedule(f"{day} {clock}"))
+        return "monthly", schedule, message
     schedule, message = argument.split(maxsplit=1)
     return ("once" if "T" in schedule else "daily"), schedule, message
 
@@ -1440,7 +1451,8 @@ class FeishuBotService:
                     schedule_kind, schedule_value, message = _parse_job_schedule(argument)
                 except ValueError as error:
                     raise ToolError(
-                        f"用法：{cmd} <HH:MM | MON HH:MM | YYYY-MM-DDTHH:MM> <内容>"
+                        f"用法：{cmd} <HH:MM | MON HH:MM | 1–31 HH:MM | LAST HH:MM | "
+                        "YYYY-MM-DDTHH:MM> <内容>"
                     ) from error
                 result = await asyncio.to_thread(
                     create_watch_job, self._db, chat_id,

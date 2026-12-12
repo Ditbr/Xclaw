@@ -47,6 +47,26 @@ CREATE TABLE IF NOT EXISTS chunk_embeddings (
 CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model ON chunk_embeddings(model, chunk_id);
 """
 
+_WATCH_JOBS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS watch_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('reminder', 'watch')),
+    title TEXT NOT NULL,
+    query_or_message TEXT NOT NULL,
+    schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('once', 'daily', 'weekly', 'monthly')),
+    schedule_value TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at TEXT NOT NULL,
+    last_run_at TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+_WATCH_JOBS_DUE_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_watch_jobs_due ON watch_jobs(enabled, next_run_at);
+"""
+
 
 def _load_sqlite_vec(conn: sqlite3.Connection) -> bool:
     """Load sqlite-vec C extension when installed and supported by sqlite3."""
@@ -245,22 +265,6 @@ CREATE TABLE IF NOT EXISTS user_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope_key, id DESC);
 
-CREATE TABLE IF NOT EXISTS watch_jobs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('reminder', 'watch')),
-    title TEXT NOT NULL,
-    query_or_message TEXT NOT NULL,
-    schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('once', 'daily', 'weekly')),
-    schedule_value TEXT NOT NULL,
-    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    next_run_at TEXT NOT NULL,
-    last_run_at TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_watch_jobs_due ON watch_jobs(enabled, next_run_at);
-
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -280,7 +284,7 @@ CREATE TABLE IF NOT EXISTS traces (
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
-""" + _RAW_EMBEDDINGS_SCHEMA
+""" + _RAW_EMBEDDINGS_SCHEMA + _WATCH_JOBS_SCHEMA + _WATCH_JOBS_DUE_INDEX
 
 _INSERT_CHAT_MESSAGE = """
     INSERT INTO chat_messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)
@@ -385,6 +389,7 @@ class Database:
                 if name not in raw_columns:
                     conn.execute(f"ALTER TABLE raw_items ADD COLUMN {name} {kind}")
             self._migrate_raw_embeddings(conn)
+            self._migrate_watch_jobs(conn)
             member_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(qq_group_members)")
             }
@@ -449,6 +454,36 @@ class Database:
                 """
             )
             conn.execute("DROP TABLE raw_item_embeddings_legacy")
+
+    @staticmethod
+    def _migrate_watch_jobs(conn: sqlite3.Connection) -> None:
+        table = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_jobs'"
+        ).fetchone()
+        if table is None or "monthly" in table["sql"].lower():
+            return
+
+        conn.execute("ALTER TABLE watch_jobs RENAME TO watch_jobs_legacy")
+        conn.execute(_WATCH_JOBS_SCHEMA)
+        conn.execute(
+            """
+            INSERT INTO watch_jobs (
+                id, chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
+                timezone, enabled, next_run_at, last_run_at, created_at
+            )
+            SELECT id, chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
+                   timezone, enabled, next_run_at, last_run_at, created_at
+            FROM watch_jobs_legacy
+            """
+        )
+        # Keep the original high-water mark even if the highest IDs were deleted.
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'watch_jobs'")
+        conn.execute(
+            "INSERT INTO sqlite_sequence (name, seq) "
+            "SELECT 'watch_jobs', seq FROM sqlite_sequence WHERE name = 'watch_jobs_legacy'"
+        )
+        conn.execute("DROP TABLE watch_jobs_legacy")
+        conn.execute(_WATCH_JOBS_DUE_INDEX)
 
     @staticmethod
     def _rebuild_fts(conn: sqlite3.Connection) -> None:

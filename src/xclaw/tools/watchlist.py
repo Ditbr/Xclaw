@@ -7,13 +7,18 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from xclaw.pipeline.watchlist import DEFAULT_TIMEZONE, compute_next_run, format_local_time
+from xclaw.pipeline.watchlist import (
+    DEFAULT_TIMEZONE,
+    compute_next_run,
+    format_local_time,
+    parse_monthly_schedule,
+)
 from xclaw.storage.db import Database
 from xclaw.tools.knowledge import ToolArguments
 from xclaw.tools.registry import ToolError, ToolRegistry
 
 JobKind = Literal["reminder", "watch"]
-ScheduleKind = Literal["once", "daily", "weekly"]
+ScheduleKind = Literal["once", "daily", "weekly", "monthly"]
 JobAction = Literal["pause", "resume", "delete"]
 MAX_JOB_ID = 2**63 - 1
 
@@ -68,6 +73,8 @@ def create_watch_job(
         raise ToolError("任务标题和内容不能为空。")
     try:
         next_run = compute_next_run(schedule_kind, schedule_value, timezone)
+        if schedule_kind == "monthly":
+            schedule_value = " ".join(parse_monthly_schedule(schedule_value))
     except (ValueError, OverflowError) as error:
         raise ToolError(str(error)) from error
     job = db.create_watch_job(
@@ -144,7 +151,8 @@ def register_watchlist_tools(
     registry.register(
         "create_watch_job",
         "Create a requested personal reminder or recurring topic briefing for this chat. "
-        "Use once with YYYY-MM-DDTHH:MM, daily with HH:MM, or weekly with MON–SUN HH:MM.",
+        "Use once with YYYY-MM-DDTHH:MM, daily with HH:MM, weekly with MON–SUN HH:MM, "
+        "or monthly with 1–31 HH:MM (or LAST HH:MM).",
         CreateJobArguments,
         create,
     )

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from calendar import monthrange
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -106,6 +107,47 @@ def test_next_run(kind, value, expected):
 
 
 @pytest.mark.parametrize(
+    ("value", "after", "expected"),
+    [
+        ("03 09:00", "2026-12-03T00:59Z", "2026-12-03T01:00Z"),
+        ("05 09:00", "2026-12-03T01:00Z", "2026-12-05T01:00Z"),
+        ("1 09:00", "2026-12-01T01:01Z", "2027-01-01T01:00Z"),
+        ("15 09:00", "2026-06-15T01:01Z", "2026-07-15T01:00Z"),
+        ("31 09:00", "2027-01-31T01:00Z", "2027-02-28T01:00Z"),
+        ("31 09:00", "2027-02-28T01:00Z", "2027-03-31T01:00Z"),
+        ("31 09:00", "2027-03-31T01:00Z", "2027-04-30T01:00Z"),
+        ("31 09:00", "2027-04-30T01:00Z", "2027-05-31T01:00Z"),
+        ("31 09:00", "2028-02-01T01:00Z", "2028-02-29T01:00Z"),
+        ("  last\t09:00  ", "2027-01-01T01:00Z", "2027-01-31T01:00Z"),
+        ("LAST 09:00", "2027-01-31T01:00Z", "2027-02-28T01:00Z"),
+        ("LAST 09:00", "2027-04-01T01:00Z", "2027-04-30T01:00Z"),
+        ("LAST 09:00", "2028-02-01T01:00Z", "2028-02-29T01:00Z"),
+    ],
+)
+def test_monthly_next_run(value, after, expected):
+    result = compute_next_run("monthly", value, after=datetime.fromisoformat(after))
+    assert result == datetime.fromisoformat(expected) and result.tzinfo is UTC
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "", "LAST", "1 09:00 extra", "0 09:00", "00 09:00", "32 09:00", "-1 09:00",
+        "+1 09:00", "15th 09:00", "１ 09:00", "١ 09:00",
+    ],
+)
+def test_invalid_monthly_day_or_format(value):
+    with pytest.raises(ValueError, match="^每月任务时间须为 1–31 HH:MM 或 LAST HH:MM。$"):
+        compute_next_run("monthly", value, after=NOW)
+
+
+@pytest.mark.parametrize("clock", ["24:00", "09:60", "9:00", "09:00:00"])
+def test_invalid_monthly_clock(clock):
+    with pytest.raises(ValueError, match="^时间须为 00:00–23:59 范围内的 HH:MM。$"):
+        compute_next_run("monthly", f"15 {clock}", after=NOW)
+
+
+@pytest.mark.parametrize(
     ("kind", "value"),
     [
         ("once", "2026-12-03"),
@@ -150,12 +192,21 @@ def test_dst_gap_and_fold():
     assert compute_next_run(
         "daily", "02:30", "America/New_York", after=transition
     ) == datetime(2026, 3, 9, 6, 30, tzinfo=UTC)
+    assert compute_next_run(
+        "monthly", "8 02:30", "America/New_York", after=transition
+    ) == datetime(2026, 4, 8, 6, 30, tzinfo=UTC)
+    assert compute_next_run(
+        "monthly", "LAST 23:59", "America/New_York", after=datetime(2026, 2, 1, tzinfo=UTC)
+    ) == datetime(2026, 2, 1, 4, 59, tzinfo=UTC)
     with pytest.raises(ValueError):
         compute_next_run("once", "2026-03-08T02:30", "America/New_York", after=transition)
     folded = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
     assert compute_next_run(
         "daily", "01:30", "America/New_York", after=folded
     ) == datetime(2026, 11, 2, 6, 30, tzinfo=UTC)
+    assert compute_next_run(
+        "monthly", "1 01:30", "America/New_York", after=folded
+    ) == datetime(2026, 12, 1, 6, 30, tzinfo=UTC)
 
 
 def test_database_persists_and_scopes_due_jobs(workspace):
@@ -176,6 +227,53 @@ def test_database_persists_and_scopes_due_jobs(workspace):
     assert reopened.list_due_watch_jobs(NOW.isoformat()) == [due]
     assert reopened.delete_watch_job(due["id"], chat_id="chat")
     assert reopened.get_watch_job(due["id"]) is None
+
+
+def test_migrate_legacy_watch_jobs(tmp_path):
+    db = Database(tmp_path / "legacy.sqlite3")
+    with db.connect() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE watch_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('reminder', 'watch')),
+                title TEXT NOT NULL,
+                query_or_message TEXT NOT NULL,
+                schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('once', 'daily', 'weekly')),
+                schedule_value TEXT NOT NULL,
+                timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at TEXT NOT NULL,
+                last_run_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_watch_jobs_due ON watch_jobs(enabled, next_run_at);
+            """
+        )
+    daily = add_job(db)
+    weekly = add_job(db, schedule_kind="weekly", schedule_value="MON 09:00", timezone="UTC")
+    db.mark_watch_job_ran(
+        weekly["id"], last_run_at=NOW.isoformat(),
+        next_run_at=(NOW + timedelta(days=7)).isoformat(), enabled=False,
+    )
+    deleted = add_job(db)
+    assert db.delete_watch_job(deleted["id"])
+    legacy_jobs = db.list_watch_jobs(include_disabled=True)
+
+    db.init_schema()
+
+    assert db.list_watch_jobs(include_disabled=True) == legacy_jobs
+    assert db.list_due_watch_jobs(NOW.isoformat()) == [daily]
+    with db.connect() as conn:
+        index_columns = conn.execute("PRAGMA index_info(idx_watch_jobs_due)").fetchall()
+    assert [row["name"] for row in index_columns] == ["enabled", "next_run_at"]
+    monthly = add_job(db, schedule_kind="monthly", schedule_value="LAST 09:00")
+    assert monthly["id"] == deleted["id"] + 1
+
+    db.init_schema()
+
+    assert db.list_watch_jobs(include_disabled=True) == [*legacy_jobs, monthly]
 
 
 async def test_tools_validate_and_manage_chat_owned_jobs(workspace):
@@ -224,6 +322,36 @@ async def test_tools_validate_and_manage_chat_owned_jobs(workspace):
         assert not result["ok"] and "chat_id" in result["error"]
 
 
+@pytest.mark.parametrize(
+    ("value", "normalized"), [("  last\t09:00 ", "LAST 09:00"), ("05 09:00", "5 09:00")],
+)
+async def test_tools_create_pause_and_resume_monthly_jobs(workspace, value, normalized):
+    db, _ = workspace
+    registry = ToolRegistry()
+    register_watchlist_tools(registry, db=db, chat_id="chat", default_timezone="UTC")
+    before = datetime.now(UTC)
+    created = await registry.call("create_watch_job", {
+        "kind": "reminder", "title": "Monthly reminder", "query_or_message": "Review notes",
+        "schedule_kind": "monthly", "schedule_value": value,
+    })
+    assert created["ok"]
+    job_id = created["result"]["id"]
+    assert created["result"]["schedule_value"] == normalized
+    assert db.get_watch_job(job_id)["schedule_value"] == normalized
+
+    paused = await registry.call("manage_watch_job", {"job_id": job_id, "action": "pause"})
+    assert paused["ok"] and db.get_watch_job(job_id)["enabled"] == 0
+    db.set_watch_job_enabled(job_id, False, next_run_at="2000-01-01T00:00:00Z")
+    resumed = await registry.call("manage_watch_job", {"job_id": job_id, "action": "resume"})
+    assert resumed["ok"]
+    job = db.get_watch_job(job_id)
+    next_run = datetime.fromisoformat(job["next_run_at"])
+    day = normalized.split()[0]
+    expected_day = monthrange(next_run.year, next_run.month)[1] if day == "LAST" else int(day)
+    assert job["enabled"] == 1 and next_run > before
+    assert (next_run.day, next_run.hour, next_run.minute) == (expected_day, 9, 0)
+
+
 async def test_tick_advances_and_isolates_failing_deliveries(workspace, caplog):
     db, settings = workspace
     once = add_job(db, schedule_kind="once", schedule_value="2026-12-03T09:00")
@@ -252,6 +380,27 @@ async def test_tick_advances_and_isolates_failing_deliveries(workspace, caplog):
     assert all(job["last_run_at"] == now.isoformat() for job in (completed, advanced, weekly_job))
     assert advanced["next_run_at"] == (now + timedelta(days=1)).isoformat()
     assert weekly_job["next_run_at"] == (NOW + timedelta(days=7)).isoformat()
+    assert await scheduler.tick(now=now) == 0
+
+
+async def test_tick_advances_monthly_job_and_keeps_it_enabled(workspace):
+    db, settings = workspace
+    now = datetime(2027, 2, 28, 1, tzinfo=UTC)
+    job = add_job(
+        db, schedule_kind="monthly", schedule_value="31 09:00", next_run_at=now.isoformat(),
+    )
+    cards = []
+    messenger = SimpleNamespace(send_card=lambda chat_id, card: cards.append(card))
+    scheduler = WatchScheduler(db, settings, messenger)
+
+    assert await scheduler.tick(now=now) == 1
+    updated = db.get_watch_job(job["id"])
+    assert updated["last_run_at"] == now.isoformat()
+    assert updated["next_run_at"] == datetime(2027, 3, 31, 1, tzinfo=UTC).isoformat()
+    assert updated["enabled"] == 1
+    assert [button["value"]["action"] for button in cards[0]["elements"][-1]["actions"]] == [
+        "pause_job", "delete_job",
+    ]
     assert await scheduler.tick(now=now) == 0
 
 
