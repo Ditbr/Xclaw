@@ -253,7 +253,7 @@ class _DiagnosticAlertState:
 class DiagnosticAlertTracker:
     def __init__(
         self, notifier: PushPlusNotifier, *, data_dir: Path, grace_seconds: float = 60.0,
-        cooldown_seconds: float = 21600.0, min_severity: Literal["warning", "critical"] = "warning",
+        cooldown_seconds: float = 0.0, min_severity: Literal["warning", "critical"] = "warning",
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._notifier = notifier

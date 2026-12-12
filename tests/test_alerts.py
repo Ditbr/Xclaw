@@ -334,7 +334,7 @@ def test_diagnostic_alert_settings_and_factory(tmp_path, monkeypatch):
     assert settings.dashboard_alert_enabled is True
     assert settings.dashboard_alert_interval_seconds == 300
     assert settings.dashboard_alert_grace_seconds == 60
-    assert settings.dashboard_alert_cooldown_seconds == 21600
+    assert settings.dashboard_alert_cooldown_seconds == 0
     assert settings.dashboard_alert_min_severity == "warning"
     assert settings.dashboard_alert_probe_endpoints is True
     assert build_diagnostic_alert_tracker(settings) is None
@@ -345,13 +345,14 @@ def test_diagnostic_alert_settings_and_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_ENABLED", "false")
     monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_INTERVAL_SECONDS", "2.5")
     monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_GRACE_SECONDS", "0")
-    monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_COOLDOWN_SECONDS", "120")
     monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_MIN_SEVERITY", "critical")
     monkeypatch.setenv("XCLAW_DASHBOARD_ALERT_PROBE_ENDPOINTS", "false")
     settings = Settings(_env_file=None, data_dir=tmp_path, pushplus_topic="group")
     assert build_diagnostic_alert_tracker(settings) is None
     assert settings.dashboard_alert_interval_seconds == 2.5
-    assert settings.dashboard_alert_grace_seconds == settings.dashboard_alert_cooldown_seconds == 0
+    assert settings.dashboard_alert_grace_seconds == 0
+    assert settings.dashboard_alert_cooldown_seconds == 120
     assert settings.dashboard_alert_min_severity == "critical"
     assert settings.dashboard_alert_probe_endpoints is False
 
@@ -366,7 +367,7 @@ def test_diagnostic_alert_settings_and_factory(tmp_path, monkeypatch):
     notifier_factory.assert_called_once_with(token, channel="wechat", topic="group")
     tracker_factory.assert_called_once_with(
         notifier_factory.return_value, data_dir=tmp_path,
-        grace_seconds=0, cooldown_seconds=0, min_severity="critical",
+        grace_seconds=0, cooldown_seconds=120, min_severity="critical",
     )
 
 

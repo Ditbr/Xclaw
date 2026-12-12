@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     dashboard_alert_enabled: bool = True
     dashboard_alert_interval_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     dashboard_alert_grace_seconds: float = Field(default=60.0, ge=0.0, allow_inf_nan=False)
-    dashboard_alert_cooldown_seconds: float = Field(default=21600.0, ge=0.0, allow_inf_nan=False)
+    dashboard_alert_cooldown_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     dashboard_alert_min_severity: Literal["warning", "critical"] = "warning"
     dashboard_alert_probe_endpoints: bool = True
     generated_artifact_max_age_days: int = Field(default=14, ge=1)
