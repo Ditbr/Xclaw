@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-1025%20passed-2ea44f)
+![Tests](https://img.shields.io/badge/tests-1033%20passed-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 Xclaw is a local-first Python AI agent that turns recurring technical feeds into a searchable knowledge base, serves multi-channel assistants (Feishu, QQ Official Bot v2, Personal QQ via OneBot v11), and ships with zero-dependency production observability and reproducible 3-track evaluations.
@@ -191,7 +191,7 @@ Isolate a track with `eval triage`, `eval rag`, or `eval trajectory` (`--sample 
 
 ## Development
 
-CI runs Ruff linting, the full offline test suite (**1,025 passed**), and deterministic 3-track offline evaluation on every push to `main`.
+CI runs Ruff linting, the full offline test suite (**1,033 passed**), and deterministic 3-track offline evaluation on every push to `main`.
 
 ```bash
 uv run ruff check src tests

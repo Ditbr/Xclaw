@@ -229,6 +229,85 @@ def structured_provider(tmp_path, monkeypatch):
     return make_router, provider, db
 
 
+@pytest.mark.parametrize(
+    ("tier", "cache_usage", "cached_rate", "expected_cached", "expected_cost"),
+    [
+        pytest.param(
+            "fast", {"prompt_tokens_details": {"cached_tokens": 40}}, 0.5, 40, 0.00020,
+            id="openai",
+        ),
+        pytest.param(
+            "strong", {"prompt_cache_hit_tokens": 40}, 0.5, 40, 0.00020,
+            id="deepseek",
+        ),
+        pytest.param(
+            "fast", {"prompt_tokens_details": {"cached_tokens": 40}}, None, 40, 0.00026,
+            id="no-cached-rate",
+        ),
+        pytest.param(
+            "fast", {"prompt_tokens_details": {"cached_tokens": 150}}, 0.5, 100, 0.00011,
+            id="clamped",
+        ),
+        pytest.param("fast", {}, 0.5, None, 0.00026, id="no-cache-usage"),
+    ],
+)
+async def test_model_router_bills_cached_prompt_tokens(
+    structured_provider, tier, cache_usage, cached_rate, expected_cached, expected_cost,
+):
+    make_router, provider, db = structured_provider
+    provider.return_value = httpx.Response(200, json={
+        "id": "cached-completion",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            **cache_usage,
+        },
+    })
+    prefix = "l1" if tier == "fast" else "l2"
+    async with make_router(l2_api_key="test", **{
+        f"{prefix}_input_usd_per_million": 2.0,
+        f"{prefix}_output_usd_per_million": 3.0,
+        f"{prefix}_cached_input_usd_per_million": cached_rate,
+    }) as router:
+        await router.complete([], tier=tier)
+
+    with db.connect() as conn:
+        trace = conn.execute("SELECT * FROM traces").fetchone()
+    assert (trace["prompt_tokens"], trace["completion_tokens"]) == (100, 20)
+    assert trace["cost_usd"] == pytest.approx(expected_cost)
+    metadata = json.loads(trace["meta_json"])
+    assert metadata["cost_known"] is True
+    if expected_cached is None:
+        assert "cached_prompt_tokens" not in metadata
+    else:
+        assert metadata["cached_prompt_tokens"] == expected_cached
+
+
+@pytest.mark.parametrize("invalid_count", ["40", True, -1])
+def test_cached_prompt_tokens_ignores_invalid_counts(invalid_count):
+    pytest.importorskip("openai")
+    from openai.types import CompletionUsage
+    from openai.types.completion_usage import PromptTokensDetails
+
+    from xclaw.llm.router import _cached_prompt_tokens
+
+    details = PromptTokensDetails()
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=20,
+        total_tokens=120,
+        prompt_tokens_details=details,
+    )
+    # Assign after construction to bypass the SDK's coercion.
+    details.cached_tokens = invalid_count
+    assert _cached_prompt_tokens(usage) == 0
+
+
 def _structured_response(content: str | None) -> httpx.Response:
     return httpx.Response(200, json={
         "id": "test",

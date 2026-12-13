@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -39,6 +39,7 @@ class ModelConfig:
     api_key: str = field(repr=False)
     input_rate: float | None
     output_rate: float | None
+    cached_input_rate: float | None = None
 
 
 class CompletionOptions(TypedDict, total=False):
@@ -67,6 +68,23 @@ class CompletionTrace:
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.I | re.S)
+
+
+def _cached_prompt_tokens(usage: CompletionUsage) -> int:
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = (
+        details.get("cached_tokens")
+        if isinstance(details, Mapping)
+        else getattr(details, "cached_tokens", None)
+    )
+    for count in (
+        cached,
+        getattr(usage, "prompt_cache_hit_tokens", None),
+        (getattr(usage, "model_extra", None) or {}).get("prompt_cache_hit_tokens"),
+    ):
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            return min(count, usage.prompt_tokens)
+    return 0
 
 
 def _validate_structured_json(content: str, schema: type[StructuredResult]) -> StructuredResult:
@@ -111,6 +129,7 @@ class ModelRouter:
                 settings.l1_api_key,
                 settings.l1_input_usd_per_million,
                 settings.l1_output_usd_per_million,
+                cached_input_rate=settings.l1_cached_input_usd_per_million,
             ),
             "strong": ModelConfig(
                 settings.l2_model,
@@ -118,6 +137,7 @@ class ModelRouter:
                 settings.l2_api_key,
                 settings.l2_input_usd_per_million,
                 settings.l2_output_usd_per_million,
+                cached_input_rate=settings.l2_cached_input_usd_per_million,
             ),
         }
         self._clients: dict[ModelTier, AsyncOpenAI] = {}
@@ -199,16 +219,28 @@ class ModelRouter:
             raise
         finally:
             usage = trace.usage
+            cached = _cached_prompt_tokens(usage) if usage is not None else 0
             cost = None
             if (
                 usage is not None
                 and config.input_rate is not None
                 and config.output_rate is not None
             ):
-                cost = (
-                    usage.prompt_tokens * config.input_rate
-                    + usage.completion_tokens * config.output_rate
-                ) / 1_000_000
+                if cached > 0 and config.cached_input_rate is not None:
+                    uncached = usage.prompt_tokens - cached
+                    prompt_cost = uncached * config.input_rate + cached * config.cached_input_rate
+                else:
+                    prompt_cost = usage.prompt_tokens * config.input_rate
+                cost = (prompt_cost + usage.completion_tokens * config.output_rate) / 1_000_000
+            metadata = {
+                "tier": tier,
+                "usage_reported": usage is not None,
+                "cost_known": cost is not None,
+                "error_type": trace.error_type,
+                **(extra_metadata or {}),
+            }
+            if cached > 0:
+                metadata["cached_prompt_tokens"] = cached
             self._db.record_trace(
                 run_id=run_id,
                 span_name=span_name,
@@ -218,13 +250,7 @@ class ModelRouter:
                 cost_usd=cost if cost is not None else 0.0,
                 latency_ms=(time.perf_counter() - started_at) * 1000,
                 status=trace.status,
-                metadata={
-                    "tier": tier,
-                    "usage_reported": usage is not None,
-                    "cost_known": cost is not None,
-                    "error_type": trace.error_type,
-                    **(extra_metadata or {}),
-                },
+                metadata=metadata,
             )
 
     async def complete(
