@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from math import fsum, hypot, isfinite
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from xclaw.models import (
     MANUAL_SOURCE_ID,
@@ -453,6 +453,17 @@ class Database:
             if not fts or "content='chunks'" in fts["sql"]:
                 self._rebuild_fts(conn)
 
+    def checkpoint_wal(
+        self, mode: Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"] = "TRUNCATE"
+    ) -> dict[str, int]:
+        if mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError("Invalid WAL checkpoint mode")
+        if self._read_only:
+            raise sqlite3.OperationalError("Cannot checkpoint a read-only database")
+        with self.connect() as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        return {"busy": int(row[0]), "log_frames": int(row[1]), "checkpointed_frames": int(row[2])}
+
     @staticmethod
     def _migrate_raw_embeddings(conn: sqlite3.Connection) -> None:
         primary_key = {
@@ -865,6 +876,16 @@ class Database:
                 cluster_ids,
             )
             return [dict(row) for row in rows]
+
+    def reset_failed_raw_items(self) -> int:
+        if self._read_only:
+            raise sqlite3.OperationalError("Cannot reset failed items in a read-only database")
+        with self.connect() as conn:
+            return conn.execute("""
+                UPDATE raw_items SET status = 'new', l1_score = NULL, l1_reason = NULL,
+                    l1_relevance = NULL, l1_novelty = NULL, l1_tags_json = NULL, l1_scored_at = NULL
+                WHERE status = 'failed'
+            """).rowcount
 
     def list_unscored_raw_items(self, *, limit: int | None = None) -> list[dict[str, Any]]:
         """Read the new-item budget independently of the pending L2 queue."""

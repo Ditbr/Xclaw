@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from xclaw.config import Settings
 from xclaw.observability import queries
+from xclaw.observability.actions import actions_for_check
 from xclaw.observability.hardware import workspace_file_details
 from xclaw.observability.runtime import sanitize_error, unresolved_bot_error, utc_now
 from xclaw.storage.db import Database
@@ -613,4 +614,5 @@ def build_diagnostic_detail(
         ])
     else:
         raise ValueError(f"Unsupported diagnostic check: {key}")
-    return {"checked_at": now.isoformat(), "check": check, **evidence}
+    return {"checked_at": now.isoformat(), "check": check, **evidence,
+            "actions": actions_for_check(key, settings)}

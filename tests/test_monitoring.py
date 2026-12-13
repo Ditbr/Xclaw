@@ -1605,6 +1605,7 @@ def detail(client, check_id, view, *, probe=False):
     data = response.json()
     assert set(data) == {
         "checked_at", "check", "summary", "target_view", "target_label", "commands", "sections",
+        "actions",
     }
     assert data["checked_at"] == NOW.isoformat()
     assert data["check"]["id"] == check_id

@@ -196,9 +196,11 @@ class Heartbeat:
                         )
                 await asyncio.sleep(interval * 60)
 
-    async def resume(self, run_id: str | None = None) -> DigestResult:
+    async def resume(
+        self, run_id: str | None = None, *, handle_signals: bool = True
+    ) -> DigestResult:
         """Resume an explicit run, or the newest unfinished checkpointed run."""
-        with self._lock(), _handle_stop_signals():
+        with self._lock(), (_handle_stop_signals() if handle_signals else nullcontext()):
             return await self._resume_unlocked(run_id)
 
     async def _resume_unlocked(self, run_id: str | None = None) -> DigestResult:

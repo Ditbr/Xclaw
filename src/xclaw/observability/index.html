@@ -212,7 +212,14 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .toolbar-field select { padding-right: 6px; }
 .toolbar-field input[type=password] { width: 132px; }
-.auth { display: inline-flex; align-items: center; gap: 8px; }
+.auth { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.toolbar-check {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; min-width: 0;
+  font-size: 12.5px; color: var(--muted); white-space: nowrap; cursor: pointer;
+}
+.toolbar-check input {
+  width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--brand);
+}
 
 .pill {
   display: inline-flex; align-items: center; gap: 6px; width: fit-content;
@@ -542,6 +549,26 @@ body.detail-lock { overflow: hidden; }
 }
 .btn.detail-copy { height: 26px; padding: 0 10px; font-size: 12px; }
 .btn.copied { border-color: var(--good); background: var(--good-soft); color: var(--good); }
+.detail-action {
+  display: grid; gap: 6px; padding: 10px 12px; border-radius: 9px; min-width: 0;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.detail-action-label { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.detail-action-desc { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.detail-action-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.detail-action-note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.detail-action-confirm {
+  display: grid; gap: 8px; padding: 10px 12px; border-radius: 9px; min-width: 0;
+  background: var(--warn-soft); border: 1px solid #FDE68A;
+}
+.detail-action-confirm-text { font-size: 12.5px; color: #92400E; overflow-wrap: anywhere; }
+.detail-action-confirm-buttons { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.detail-action-notice {
+  display: grid; gap: 4px; padding: 10px 12px; border-radius: 9px; font-size: 12.5px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--info));
+  background: var(--tone-soft, var(--info-soft)); color: var(--text-2); overflow-wrap: anywhere;
+}
+.detail-action-notice strong { font-size: 13px; font-weight: 650; color: var(--tone, var(--info)); }
 .detail-loading { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
 .detail-spinner {
   width: 16px; height: 16px; flex: none; border-radius: 50%;
@@ -597,6 +624,8 @@ body.detail-lock { overflow: hidden; }
 @container main (max-width: 520px) {
   .top-right, .auth { width: 100%; }
   .toolbar-field input[type=password] { width: 100%; }
+  .auth .toolbar-field { flex: 1 1 100%; min-width: 0; }
+  .auth .toolbar-field input[type=password] { min-width: 0; }
 }
 
 /* ---------- narrow phones: floating drawer instead of the push layout ---------- */
@@ -620,6 +649,12 @@ body.detail-lock { overflow: hidden; }
   .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
   .top-right, .auth { width: 100%; }
   .toolbar-field input[type=password] { width: 100%; }
+  .auth .toolbar-field { flex: 1 1 100%; min-width: 0; }
+  .auth .toolbar-field input[type=password] { min-width: 0; }
+  .btn { min-height: 36px; padding: 0 14px; }
+  .toolbar-check { min-height: 36px; }
+  .toolbar-field select, .toolbar-field input { height: 36px; }
+  .detail-action-row .btn, .detail-action-confirm-buttons .btn { flex: 1 1 auto; justify-content: center; }
 }
 </style>
 </head>
@@ -723,7 +758,9 @@ body.detail-lock { overflow: hidden; }
         <button class="btn" type="button" id="export">导出诊断 JSON</button>
         <form class="auth" id="auth">
           <label class="toolbar-field">Dashboard token<input id="token" type="password" autocomplete="off" placeholder="可选"></label>
+          <label class="toolbar-check"><input id="remember-token" type="checkbox">记住</label>
           <button class="btn primary" type="submit">连接</button>
+          <button class="btn ghost" type="button" id="clear-token" hidden>清除</button>
         </form>
       </div>
     </header>
@@ -746,8 +783,25 @@ const NS = 'http://www.w3.org/2000/svg';
 const view = document.querySelector('#view');
 const notice = document.querySelector('#status');
 const tokenBox = document.querySelector('#token');
+const rememberBox = document.querySelector('#remember-token');
+const clearTokenButton = document.querySelector('#clear-token');
 const intervalBox = document.querySelector('#interval');
 const healthPill = document.querySelector('#health-pill');
+const savedTokenKey = "xclaw-dashboard-token";
+const sessionTokenKey = "xclaw-dashboard-token-session";
+function storageRead(store, key) {
+  try { return window[store].getItem(key) || ''; } catch { return ''; }
+}
+function storageWrite(store, key, value) {
+  try {
+    if (value) window[store].setItem(key, value);
+    else window[store].removeItem(key);
+  } catch {}
+}
+function syncClearToken() {
+  clearTokenButton.hidden = !(token || tokenBox.value ||
+    storageRead('localStorage', savedTokenKey) || storageRead('sessionStorage', sessionTokenKey));
+}
 const locationURL = new URL(location.href);
 const encoded = encodeURIComponent;
 let token = locationURL.searchParams.get('token') || '';
@@ -757,7 +811,17 @@ if (locationURL.searchParams.has('token')) {
   locationURL.searchParams.delete('token');
   history.replaceState(null, '', locationURL);
 }
+const urlToken = token;
+if (urlToken) {
+  storageWrite('sessionStorage', sessionTokenKey, urlToken);
+  rememberBox.checked = storageRead('localStorage', savedTokenKey) === urlToken;
+} else {
+  const persistentToken = storageRead('localStorage', savedTokenKey);
+  token = persistentToken || storageRead('sessionStorage', sessionTokenKey);
+  rememberBox.checked = Boolean(persistentToken);
+}
 tokenBox.value = token;
+syncClearToken();
 
 const blank = '—';
 const numberFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
@@ -943,6 +1007,17 @@ async function api(path) {
   const response = await fetch('/api/' + path, {headers, cache:'no-store'});
   if (!response.ok) throw new Error(response.status === 401 ?
     '请输入 Dashboard token 后连接。' : '请求失败 (' + response.status + ')。');
+  return response.json();
+}
+async function apiPost(path) {
+  const headers = token ? {Authorization:'Bearer ' + token} : {};
+  const response = await fetch('/api/' + path, {method:'POST', headers, cache:'no-store'});
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    const fallback = response.status === 401 ?
+      '请输入 Dashboard token 后执行修复动作。' : '请求失败 (' + response.status + ')。';
+    throw new Error(body?.detail || fallback);
+  }
   return response.json();
 }
 async function load(paths, render, {automatic = false, remember = true} = {}) {
@@ -1437,6 +1512,23 @@ function renderDiagnostics(parent, data, analytics) {
   }
   render();
   table(panel(parent,'近期异常链路','panel','最近 30 条状态非正常的链路记录'),analytics.recent_errors,errorColumns);
+  const auditHost = add(parent,'div');
+  const auditRequest = requestId;
+  api('actions').then(payload => {
+    const rows = payload?.recent_audit;
+    if (auditRequest !== requestId || !auditHost.isConnected || !Array.isArray(rows) || !rows.length) {
+      auditHost.remove();
+      return;
+    }
+    table(panel(auditHost,'最近自愈操作审计','panel','最近 15 条白名单修复执行记录'),rows.map(entry => ({
+      timestamp:entry.timestamp, label:entry.label, status:entry.status,
+      result:entry.error || entry.summary
+    })),[
+      ['timestamp','时间',time], ['label','动作'],
+      ['status','状态',value => badge(display(value), badgeTones[value] ?? 'neutral')],
+      ['result','结果摘要']
+    ]);
+  }, () => auditHost.remove());
 }
 
 /* ---------- diagnostic detail drawer ---------- */
@@ -1447,8 +1539,10 @@ const detailBody = document.querySelector('#detail-body');
 const detailFoot = document.querySelector('#detail-foot');
 let detailHeadMain, detailRefresh, detailClose;
 let detailSeq = 0, detailCheck = null, detailTrigger = null, detailDrawerOpen = false;
+let lastActionNotice = null;
 const badgeTones = {
   ok:'good', '正常':'good', completed:'good', passed:'good', note:'good',
+  started:'info', noop:'neutral',
   '过期':'warn', '逾期':'warn', warning:'warn', interrupted:'warn',
   error:'bad', failed:'bad', critical:'bad', invalid_output:'bad'
 };
@@ -1579,12 +1673,91 @@ function detailCommands(parent, commands) {
     add(row, 'code', item.command, 'detail-command-code');
   }
 }
+function detailActions(parent, check, actions) {
+  const card = add(parent, 'section', undefined, 'detail-card');
+  add(card, 'h4', '一键自愈修复', 'detail-card-title');
+  const bannerHost = add(card, 'div', undefined, 'detail-action-banner');
+  bannerHost.hidden = true;
+  const showNotice = () => {
+    bannerHost.replaceChildren();
+    const last = lastActionNotice;
+    bannerHost.hidden = !last || last.checkId !== check.id;
+    if (bannerHost.hidden) return;
+    const tone = last.tone || 'info';
+    const banner = add(bannerHost, 'div', undefined, 'detail-action-notice ' + tone);
+    banner.setAttribute('role', tone === 'bad' ? 'alert' : 'status');
+    add(banner, 'strong', last.title);
+    add(banner, 'p', last.message);
+  };
+  showNotice();
+  for (const action of actions) {
+    const item = add(card, 'div', undefined, 'detail-action');
+    add(item, 'strong', action.label, 'detail-action-label');
+    if (action.description) add(item, 'p', action.description, 'detail-action-desc');
+    const row = add(item, 'div', undefined, 'detail-action-row');
+    const run = add(row, 'button', action.label, 'btn primary');
+    run.type = 'button';
+    if (!action.available) {
+      run.disabled = true;
+      add(item, 'p', action.disabled_reason || '当前未启用一键修复', 'detail-action-note');
+      continue;
+    }
+    if (!token) add(item, 'p', '请先在顶部输入 Dashboard token 并连接后再执行修复。', 'detail-action-note');
+    const execute = async () => {
+      run.disabled = true;
+      if (detailRefresh) detailRefresh.disabled = true;
+      row.replaceChildren();
+      const busy = add(row, 'div', undefined, 'detail-loading');
+      busy.setAttribute('role', 'status');
+      add(busy, 'span', undefined, 'detail-spinner').setAttribute('aria-hidden', 'true');
+      add(busy, 'span', '正在执行…');
+      try {
+        const result = await apiPost('actions/' + encoded(action.id));
+        lastActionNotice = {
+          checkId: check.id,
+          tone: result.status === 'noop' ? 'neutral' : 'good',
+          title: result.label || action.label,
+          message: result.summary
+        };
+        updateHealth();
+        if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);
+        fetchDiagnosticDetail();
+      } catch (error) {
+        lastActionNotice = {checkId:check.id, tone:'bad', title:action.label, message:error.message};
+        row.replaceChildren();
+        row.append(run);
+        run.disabled = false;
+        if (detailRefresh) detailRefresh.disabled = false;
+        showNotice();
+      }
+    };
+    if (action.confirm) {
+      run.onclick = () => {
+        row.replaceChildren();
+        const bar = add(row, 'div', undefined, 'detail-action-confirm');
+        add(bar, 'p', action.confirm, 'detail-action-confirm-text');
+        const buttons = add(bar, 'div', undefined, 'detail-action-confirm-buttons');
+        const yes = add(buttons, 'button', '确认执行', 'btn primary');
+        yes.type = 'button';
+        yes.onclick = () => execute();
+        const no = add(buttons, 'button', '取消', 'btn');
+        no.type = 'button';
+        no.onclick = () => { row.replaceChildren(); row.append(run); };
+      };
+    } else {
+      run.onclick = () => execute();
+    }
+  }
+}
 function renderDetailBody(data) {
   const check = data.check || detailCheck;
   const [, tone] = severities[check.severity] ?? mutedState;
   const summary = add(detailBody, 'div', undefined, 'detail-summary ' + tone);
   add(summary, 'p', display(data.summary), 'detail-summary-text');
   if (check.suggestion) add(summary, 'p', check.suggestion, 'detail-suggestion');
+  if (Array.isArray(data.actions) && data.actions.length) {
+    detailActions(detailBody, check, data.actions);
+  }
   for (const section of data.sections || []) {
     if (section.kind === 'kv') detailKv(detailBody, section);
     else if (section.kind === 'table') detailTable(detailBody, section);
@@ -1629,6 +1802,7 @@ function openDiagnosticDrawer(check, trigger) {
   if (!check || !check.id) return;
   const opening = !detailDrawerOpen;
   ensureDetailHeader();
+  if (lastActionNotice && lastActionNotice.checkId !== check.id) lastActionNotice = null;
   detailCheck = check;
   if (trigger) detailTrigger = trigger;
   updateDetailHead(check);
@@ -1648,6 +1822,7 @@ function closeDiagnosticDrawer({focus = true} = {}) {
   detailDrawerOpen = false;
   detailSeq++;
   detailCheck = null;
+  lastActionNotice = null;
   detailScrim.classList.remove('is-open');
   detailDrawer.classList.remove('is-open');
   detailDrawer.setAttribute('aria-hidden', 'true');
@@ -2065,7 +2240,33 @@ document.querySelector('#health-pill').onclick = () => selectView('diagnostics')
 document.querySelector('#side-health').onclick = () => selectView('diagnostics');
 document.querySelector('#auth').onsubmit = event => {
   event.preventDefault();
-  token = tokenBox.value;
+  token = tokenBox.value.trim();
+  tokenBox.value = token;
+  if (token) {
+    storageWrite('sessionStorage', sessionTokenKey, token);
+    storageWrite('localStorage', savedTokenKey, rememberBox.checked ? token : '');
+  } else {
+    storageWrite('sessionStorage', sessionTokenKey, '');
+    storageWrite('localStorage', savedTokenKey, '');
+    rememberBox.checked = false;
+  }
+  syncClearToken();
+  lastProbe = undefined;
+  updateHealth();
+  selectView(current);
+};
+rememberBox.onchange = () => {
+  if (!rememberBox.checked) storageWrite('localStorage', savedTokenKey, '');
+  syncClearToken();
+};
+tokenBox.oninput = syncClearToken;
+clearTokenButton.onclick = () => {
+  token = '';
+  tokenBox.value = '';
+  rememberBox.checked = false;
+  storageWrite('localStorage', savedTokenKey, '');
+  storageWrite('sessionStorage', sessionTokenKey, '');
+  syncClearToken();
   lastProbe = undefined;
   updateHealth();
   selectView(current);

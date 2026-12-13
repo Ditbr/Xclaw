@@ -1,4 +1,4 @@
-"""Read-only HTTP views for an initialized Xclaw workspace."""
+"""HTTP views and opt-in remediation for an initialized Xclaw workspace."""
 
 import asyncio
 import logging
@@ -7,7 +7,7 @@ from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 
@@ -15,6 +15,15 @@ from xclaw.config import Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
+from xclaw.observability.actions import (
+    ActionConflictError,
+    ActionExecutionError,
+    ActionPreconditionError,
+    DashboardActionRunner,
+    UnknownActionError,
+    action_capability,
+    list_actions,
+)
 from xclaw.observability.alerts import build_diagnostic_alert_tracker, run_diagnostic_alert_loop
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
@@ -36,6 +45,7 @@ def create_dashboard_app(
     db = Database(db.db_path, read_only=True)
     retriever = HybridRetriever(db, settings)
     hardware_monitor = HardwareMonitor()
+    runner = DashboardActionRunner(settings)
 
     async def evaluate_for_alerts():
         probes = (
@@ -46,22 +56,24 @@ def create_dashboard_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if not start_alert_monitor or (tracker := build_diagnostic_alert_tracker(settings)) is None:
-            yield
-            return
-
-        interval = settings.dashboard_alert_interval_seconds
-        task = asyncio.create_task(run_diagnostic_alert_loop(
-            tracker, evaluate_for_alerts, interval_seconds=interval,
-            startup_delay_seconds=min(30.0, interval),
-        ))
-        logger.info("Dashboard diagnostic alert monitor started")
+        task = None
         try:
+            if start_alert_monitor and (tracker := build_diagnostic_alert_tracker(settings)):
+                interval = settings.dashboard_alert_interval_seconds
+                task = asyncio.create_task(run_diagnostic_alert_loop(
+                    tracker, evaluate_for_alerts, interval_seconds=interval,
+                    startup_delay_seconds=min(30.0, interval),
+                ))
+                logger.info("Dashboard diagnostic alert monitor started")
             yield
         finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            try:
+                if task is not None:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+            finally:
+                await runner.aclose()
 
     app = FastAPI(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
@@ -74,7 +86,7 @@ def create_dashboard_app(
     ) -> None:
         expected = settings.dashboard_token.encode()
         scheme, _, bearer = authorization.partition(" ")
-        if not expected:
+        if not settings.dashboard_token.strip():
             return
         candidates = (bearer if scheme.lower() == "bearer" else "", token)
         if not any(compare_digest(expected, candidate.encode()) for candidate in candidates):
@@ -92,6 +104,51 @@ def create_dashboard_app(
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return page
+
+    @api.get("/actions")
+    async def actions():
+        available, reason = action_capability(settings)
+        running_action = runner.running_action
+        recent_audit = await run_in_threadpool(runner.recent_audit, limit=15)
+        return {
+            "enabled": settings.dashboard_enable_actions,
+            "token_configured": bool(settings.dashboard_token.strip()),
+            "available": available,
+            "disabled_reason": reason,
+            "running_action": running_action,
+            "actions": list_actions(settings),
+            "recent_audit": recent_audit,
+        }
+
+    @app.post("/api/actions/{action_id}")
+    async def perform_action(
+        action_id: str, request: Request, response: Response,
+        authorization: Annotated[str, Header()] = "",
+    ):
+        if settings.dashboard_token.strip():
+            scheme, _, bearer = authorization.partition(" ")
+            if (
+                "token" in request.query_params or scheme.lower() != "bearer"
+                or not compare_digest(settings.dashboard_token.encode(), bearer.encode())
+            ):
+                raise HTTPException(401, "Dashboard Bearer header required",
+                                    {"WWW-Authenticate": "Bearer"})
+        available, reason = action_capability(settings)
+        if not available:
+            raise HTTPException(403, reason)
+        try:
+            result = await runner.run(action_id)
+        except UnknownActionError as error:
+            raise HTTPException(404, str(error)) from error
+        except ActionPreconditionError as error:
+            raise HTTPException(400, str(error)) from error
+        except ActionConflictError as error:
+            raise HTTPException(409, str(error)) from error
+        except ActionExecutionError as error:
+            raise HTTPException(500, str(error)) from error
+        if result["status"] == "started":
+            response.status_code = 202
+        return result
 
     @api.get("/overview")
     def overview():

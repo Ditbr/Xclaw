@@ -21,13 +21,15 @@ docker compose up -d
 docker compose ps
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The dashboard initializes a missing SQLite database and uses read-only database connections to serve requests. It can start without provider keys. For a fresh workspace, use the following commands to sync sources and collect data into the bind mounts. Configure L1 and L2 keys in `.env` before generating a digest.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The dashboard initializes a missing SQLite database and uses read-only connections for its views. It can start without provider keys. For a fresh workspace, use the following commands to sync sources and collect data into the bind mounts. Configure L1 and L2 keys in `.env` before generating a digest.
 
 ```bash
 docker compose run --rm dashboard xclaw init
 docker compose run --rm dashboard xclaw collect
 docker compose run --rm dashboard xclaw digest
 ```
+
+Set `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` to enable the whitelisted remediation API. It defaults to `false` and requires a non-empty `XCLAW_DASHBOARD_TOKEN` sent in the `Authorization: Bearer` header on every action request. Action outcomes are recorded in `data/runtime/dashboard_actions.jsonl`.
 
 ### Feishu bot
 

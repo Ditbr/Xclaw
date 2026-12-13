@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None
     dashboard_token: str = ""
+    dashboard_enable_actions: bool = False
     dashboard_chat_p95_warning_ms: float = Field(default=45_000.0, gt=0, allow_inf_nan=False)
     dashboard_llm_p95_warning_ms: float = Field(default=90_000.0, gt=0, allow_inf_nan=False)
     dashboard_alert_enabled: bool = True
