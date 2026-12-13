@@ -23,7 +23,7 @@ from xclaw.llm.router import ModelRouter
 from xclaw.models import DigestStats, DocumentRecord, RawItemStatus
 from xclaw.pipeline.dedup import DedupResult, run_dedup
 from xclaw.pipeline.intake import intake_embeddings
-from xclaw.pipeline.synthesize import run_synthesis
+from xclaw.pipeline.synthesize import _run_synthesis_workers, run_synthesis
 from xclaw.pipeline.triage import run_triage
 from xclaw.storage.db import Database, raw_item_from_row
 from xclaw.storage.retrieval import index_document_chunks
@@ -471,10 +471,16 @@ class Heartbeat:
         now: datetime,
         provider: EmbeddingProvider | None,
     ) -> None:
-        for cluster_id in selected:
-            key = str(cluster_id)
-            if key in completed:
-                continue
+        if not selected:
+            self.db.save_checkpoint(run_id, "synthesize", {"completed_clusters": completed})
+            return
+
+        pending = [
+            cluster_id for cluster_id in dict.fromkeys(selected) if str(cluster_id) not in completed
+        ]
+        checkpoint_lock = asyncio.Lock()
+
+        async def synthesize(cluster_id: int) -> None:
             if self.settings.l2_api_key.strip() in _MISSING_KEYS:
                 row = self.db.get_cluster_representative(cluster_id)
                 if row is not None and not self.db.has_document(
@@ -485,10 +491,13 @@ class Heartbeat:
                 self.db, self.vault, router, cluster_ids=[cluster_id], run_id=run_id, now=now,
                 settings=self.settings, provider=provider,
             )
-            completed[key] = note.doc_id
-            self.db.save_checkpoint(run_id, "synthesize", {"completed_clusters": completed})
-        if not selected:
-            self.db.save_checkpoint(run_id, "synthesize", {"completed_clusters": completed})
+            async with checkpoint_lock:
+                completed[str(cluster_id)] = note.doc_id
+                self.db.save_checkpoint(
+                    run_id, "synthesize", {"completed_clusters": dict(completed)}
+                )
+
+        await _run_synthesis_workers(pending, synthesize, max_workers=self.settings.l2_concurrency)
 
     def _publish_digest(
         self, run_id: str, notes: list[DocumentRecord], stats: DigestStats, now: datetime

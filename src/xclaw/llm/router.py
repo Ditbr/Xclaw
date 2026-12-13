@@ -121,6 +121,7 @@ class ModelRouter:
         self._timeout = settings.llm_timeout_seconds
         self._max_retries = settings.llm_max_retries
         self._structured_max_retries = settings.llm_structured_max_retries
+        self._l2_stream_structured = settings.l2_stream_structured
         self._proxy_url = settings.llm_proxy_url.strip()
         self._models: dict[ModelTier, ModelConfig] = {
             "fast": ModelConfig(
@@ -318,6 +319,7 @@ class ModelRouter:
         run_id: str | None = None,
         response_format: ResponseFormat | None = None,
         repair_attempts: int | None = None,
+        stream: bool | None = None,
     ) -> StructuredResult:
         """Request JSON and repair invalid output within the configured retry budget."""
         instruction: ChatCompletionMessageParam = {
@@ -332,6 +334,7 @@ class ModelRouter:
         retries = max(
             0, self._structured_max_retries if repair_attempts is None else repair_attempts
         )
+        use_stream = (tier == "strong" and self._l2_stream_structured) if stream is None else stream
         config = self._models[tier]
         client = await self._client(tier, config)
         options: CompletionOptions = {}
@@ -339,20 +342,42 @@ class ModelRouter:
             options["response_format"] = response_format
         for attempt in range(retries + 1):
             content = None
+            extra_metadata: dict[str, object] = {"streamed": True} if use_stream else {}
+            if attempt:
+                extra_metadata["structured_repair"] = True
             try:
                 async with self._trace(
-                    tier,
-                    run_id,
-                    "llm.complete",
-                    extra_metadata={"structured_repair": True} if attempt else None,
+                    tier, run_id, "llm.complete", extra_metadata=extra_metadata
                 ) as trace:
-                    result = await client.chat.completions.create(
-                        model=config.model, messages=attempt_messages, **options
-                    )
-                    trace.update(result)
-                    if result.choices:
-                        content = result.choices[0].message.content
-                    if content is None:
+                    if use_stream:
+                        response = await client.chat.completions.create(
+                            model=config.model,
+                            messages=attempt_messages,
+                            stream=True,
+                            stream_options={"include_usage": True},
+                            **options,
+                        )
+                        parts: list[str] = []
+                        async with response:
+                            async for chunk in response:
+                                trace.update(chunk)
+                                if chunk.choices:
+                                    choice = next(
+                                        (choice for choice in chunk.choices if choice.index == 0),
+                                        chunk.choices[0],
+                                    )
+                                    delta = choice.delta.content
+                                    if isinstance(delta, str) and delta:
+                                        parts.append(delta)
+                        content = "".join(parts) if parts else None
+                    else:
+                        result = await client.chat.completions.create(
+                            model=config.model, messages=attempt_messages, **options
+                        )
+                        trace.update(result)
+                        if result.choices:
+                            content = result.choices[0].message.content
+                    if content is None or (use_stream and not content.strip()):
                         raise StructuredOutputError("Model returned no structured content")
                     return _validate_structured_json(content, schema)
             except (ValidationError, StructuredOutputError) as error:

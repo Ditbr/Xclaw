@@ -136,6 +136,7 @@ async def test_model_router_retries_validates_and_records_usage(
             l2_base_url=f"{host}/strong",
             l2_api_key="test",
             l2_model="strong-model",
+            l2_stream_structured=False,
             l2_input_usd_per_million=None,
             l2_output_usd_per_million=None,
         )
@@ -209,6 +210,7 @@ def structured_provider(tmp_path, monkeypatch):
     from xclaw.llm import router as router_module
 
     monkeypatch.delenv("XCLAW_LLM_STRUCTURED_MAX_RETRIES", raising=False)
+    monkeypatch.delenv("XCLAW_L2_STREAM_STRUCTURED", raising=False)
     provider = Mock()
 
     def make_client(**options):
@@ -384,6 +386,153 @@ async def test_complete_structured_repairs_with_feedback(
     assert "structured_repair" not in initial_meta
     assert repair_meta["error_type"] is None
     assert repair_meta["structured_repair"] is True
+
+
+def _structured_stream(*events):
+    chunks = [
+        "data: " + json.dumps({
+            "id": "structured-stream",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "streamed-model",
+            **event,
+        })
+        for event in events
+    ]
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="\n\n".join([*chunks, "data: [DONE]", ""]),
+    )
+
+
+def _content_chunk(content, *, index=0):
+    return {"choices": [{"index": index, "delta": {"content": content}}]}
+
+
+async def test_complete_structured_streams_choice_zero_and_records_usage(structured_provider):
+    make_router, provider, db = structured_provider
+    provider.return_value = _structured_stream(
+        {"choices": [{"index": 0, "delta": {"reasoning_content": "Ignore this draft."}}]},
+        {"choices": [
+            {"index": 1, "delta": {"content": "Ignore this choice."}},
+            {"index": 0, "delta": {"content": '{"sco'}},
+        ]},
+        _content_chunk('re": 7}', index=1),
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_tokens_details": {"cached_tokens": 40},
+        }},
+    )
+    async with make_router(
+        l2_api_key="test", l2_input_usd_per_million=2.0,
+        l2_cached_input_usd_per_million=0.5, l2_output_usd_per_million=3.0,
+    ) as router:
+        result = await router.complete_structured(
+            [], Score, tier="strong", run_id="stream-run", response_format={"type": "json_object"}
+        )
+
+    assert result == Score(score=7)
+    request = json.loads(provider.call_args.args[0].content)
+    assert request["stream"] is True
+    assert request["stream_options"] == {"include_usage": True}
+    assert request["response_format"] == {"type": "json_object"}
+    with db.connect() as conn:
+        trace = conn.execute("SELECT * FROM traces").fetchone()
+    assert (trace["run_id"], trace["span_name"], trace["status"], trace["model"]) == (
+        "stream-run", "llm.complete", "ok", "streamed-model"
+    )
+    assert (trace["prompt_tokens"], trace["completion_tokens"]) == (100, 20)
+    assert trace["cost_usd"] == pytest.approx(0.00020)
+    metadata = json.loads(trace["meta_json"])
+    assert metadata["streamed"] is metadata["usage_reported"] is True
+    assert metadata["cached_prompt_tokens"] == 40
+
+
+async def test_complete_structured_repairs_streamed_output(structured_provider):
+    make_router, provider, db = structured_provider
+    invalid = '{"score": "wrong"}'
+    provider.side_effect = [
+        _structured_stream(_content_chunk(invalid)),
+        _structured_stream(_content_chunk('{"score":'), _content_chunk('7}')),
+    ]
+    async with make_router(l2_api_key="test", l2_stream_structured=True) as router:
+        assert await router.complete_structured([], Score, tier="strong") == Score(score=7)
+
+    first, repair = [json.loads(call.args[0].content) for call in provider.call_args_list]
+    assert first["stream"] is repair["stream"] is True
+    assert repair["messages"][-2] == {"role": "assistant", "content": invalid}
+    assert "score: Input should be a valid integer" in repair["messages"][-1]["content"]
+    with db.connect() as conn:
+        traces = conn.execute("SELECT status, meta_json FROM traces ORDER BY id").fetchall()
+    assert [trace["status"] for trace in traces] == ["invalid_output", "ok"]
+    initial_meta, repair_meta = [json.loads(trace["meta_json"]) for trace in traces]
+    assert initial_meta["streamed"] is repair_meta["streamed"] is True
+    assert initial_meta["usage_reported"] is repair_meta["usage_reported"] is False
+    assert "structured_repair" not in initial_meta
+    assert repair_meta["structured_repair"] is True
+
+
+@pytest.mark.parametrize("content", [None, " \n"])
+async def test_complete_structured_rejects_empty_stream(structured_provider, content):
+    from xclaw.llm.router import StructuredOutputError
+
+    make_router, provider, db = structured_provider
+    provider.return_value = _structured_stream(_content_chunk(content))
+    async with make_router(l2_api_key="test", l2_stream_structured=True) as router:
+        with pytest.raises(StructuredOutputError, match="Model returned no structured content"):
+            await router.complete_structured([], Score, tier="strong", repair_attempts=0)
+
+    with db.connect() as conn:
+        trace = conn.execute("SELECT status, meta_json FROM traces").fetchone()
+    assert trace["status"] == "invalid_output"
+    metadata = json.loads(trace["meta_json"])
+    assert metadata["error_type"] == "StructuredOutputError"
+    assert metadata["streamed"] is True
+    assert metadata["usage_reported"] is False
+
+
+@pytest.mark.parametrize(("tier", "setting", "override", "streamed"), [
+    ("fast", True, None, False),
+    ("fast", True, True, True),
+    ("strong", False, None, False),
+    ("strong", False, True, True),
+    ("strong", True, False, False),
+])
+async def test_complete_structured_stream_selection(
+    structured_provider, monkeypatch, tier, setting, override, streamed,
+):
+    make_router, provider, _ = structured_provider
+    monkeypatch.setenv("XCLAW_L2_STREAM_STRUCTURED", str(setting))
+    content = '{"score": 7}'
+    provider.return_value = (
+        _structured_stream(_content_chunk(content)) if streamed else _structured_response(content)
+    )
+    options = {} if override is None else {"stream": override}
+    async with make_router(l2_api_key="test") as router:
+        assert await router.complete_structured([], Score, tier=tier, **options) == Score(score=7)
+    request = json.loads(provider.call_args.args[0].content)
+    assert request.get("stream", False) is streamed
+    assert ("stream_options" in request) is streamed
+
+
+async def test_complete_structured_records_rejected_stream_options(structured_provider):
+    sdk = pytest.importorskip("openai")
+    make_router, provider, db = structured_provider
+    provider.return_value = httpx.Response(400, json={"error": {"message": "Rejected"}})
+    async with make_router(l2_api_key="test", l2_stream_structured=True) as router:
+        with pytest.raises(sdk.BadRequestError):
+            await router.complete_structured([], Score, tier="strong")
+    provider.assert_called_once()
+    with db.connect() as conn:
+        trace = conn.execute("SELECT status, meta_json FROM traces").fetchone()
+    assert trace["status"] == "error"
+    metadata = json.loads(trace["meta_json"])
+    assert metadata["streamed"] is True
+    assert metadata["usage_reported"] is False
 
 
 @pytest.mark.parametrize(("retries", "override", "attempts"), [(2, None, 3), (0, 1, 2)])

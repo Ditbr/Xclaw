@@ -108,6 +108,7 @@ async def test_heartbeat_keeps_completion_when_pruning_fails(heartbeat, monkeypa
 async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch) -> None:
     from xclaw.llm.router import ModelRouter
 
+    heartbeat.settings.l2_concurrency = 1
     db, vault = heartbeat.db, heartbeat.vault
     expected = [_insert(db, number) for number in range(1, 4)]
     calls = []
@@ -176,6 +177,86 @@ async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch
     }
     assert db.get_pipeline_run(run_id)["status"] == "completed"
     assert db.get_latest_resumable_run() is None
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["failure", "cancellation"])
+async def test_concurrent_synthesis_keeps_completed_checkpoints(heartbeat, monkeypatch, interrupt):
+    from xclaw.llm.router import ModelRouter
+
+    db = heartbeat.db
+    heartbeat.settings.l2_concurrency = 2
+    expected = [_insert(db, number) for number in range(1, 6)]
+    now = datetime.now(UTC)
+    with db.connect() as conn:
+        selected = [db.assign_raw_cluster(conn, raw_id, None, now) for raw_id in range(1, 6)]
+    for raw_id in range(1, 6):
+        db.save_triage_result(raw_id, status=RawItemStatus.NEW, score=9, reason="Relevant")
+    run_id = "concurrent-synthesis"
+    db.record_pipeline_run(run_id, "digest", "running")
+    started = {number: asyncio.Event() for number in range(1, 6)}
+    fail = asyncio.Event()
+    failure_raised = asyncio.Event()
+    finish_fourth = asyncio.Event()
+    cancelled = set()
+
+    async def complete(self, messages, schema, *, tier, run_id, response_format):
+        title = json.loads(messages[-1]["content"])["representative"]["title"]
+        number = int(title.rsplit(" ", 1)[-1])
+        started[number].set()
+        if number == 1:
+            await started[2].wait()
+        try:
+            if number == 2:
+                await fail.wait()
+                failure_raised.set()
+                raise RuntimeError("concurrent cluster failed")
+            if number == 4:
+                await finish_fourth.wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            cancelled.add(number)
+            raise
+        return _note(schema, title)
+
+    monkeypatch.setattr(ModelRouter, "complete_structured", complete)
+    completed = {}
+    saved = {str(selected[0]): expected[0], str(selected[2]): expected[2]}
+    async with ModelRouter(heartbeat.settings, db) as router:
+        task = asyncio.create_task(
+            heartbeat._synthesize(run_id, selected, completed, router, now, None)
+        )
+        try:
+            async with asyncio.timeout(5):
+                await started[4].wait()
+                assert all(started[number].is_set() for number in (1, 2, 3))
+                assert not started[5].is_set()
+                assert db.load_checkpoints(run_id)["synthesize"] == {"completed_clusters": saved}
+                if interrupt:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    fail.set()
+                    await failure_raised.wait()
+                    assert not task.done()
+                    finish_fourth.set()
+                    with pytest.raises(RuntimeError, match="concurrent cluster failed"):
+                        await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    if not interrupt:
+        saved[str(selected[3])] = expected[3]
+    assert cancelled == ({2, 4} if interrupt else set())
+    assert not started[5].is_set()
+    assert completed == saved
+    assert db.load_checkpoints(run_id)["synthesize"] == {"completed_clusters": saved}
+    assert [row["status"] for row in db.list_raw_items()] == [
+        RawItemStatus.SYNTHESIZED if str(cluster_id) in saved else RawItemStatus.NEW
+        for cluster_id in selected
+    ]
 
 
 async def test_resume_repairs_digest_publication_without_recollecting(
@@ -389,6 +470,7 @@ async def test_scheduler_resumes_after_synthesis_timeout(heartbeat, monkeypatch,
     from xclaw.llm.router import ModelRouter
     from xclaw.pipeline import heartbeat as pipeline
 
+    heartbeat.settings.l2_concurrency = 1
     db = heartbeat.db
     expected = [_insert(db, number) for number in range(1, 3)]
     collection_calls = []

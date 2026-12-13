@@ -31,6 +31,15 @@ docker compose run --rm dashboard xclaw digest
 
 Set `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` to enable the whitelisted remediation API. It defaults to `false` and requires a non-empty `XCLAW_DASHBOARD_TOKEN` sent in the `Authorization: Bearer` header on every action request. Action outcomes are recorded in `data/runtime/dashboard_actions.jsonl`.
 
+### L2 synthesis
+
+| `.env` variable | Default | Behavior |
+| --- | --- | --- |
+| `XCLAW_L2_STREAM_STRUCTURED` | `true` | Streams structured L2 responses. Set to `false` if your provider rejects streaming options. |
+| `XCLAW_L2_CONCURRENCY` | `2` | Limits simultaneous L2 cluster syntheses per run (1–8). |
+| `XCLAW_ARXIV_FULLTEXT_ENABLED` | `true` | Fetches sections for selected arXiv papers, trying arXiv HTML, ar5iv HTML, then up to 10 PDF pages if `pypdf` is installed. Uses the abstract when none yields enough text. |
+| `XCLAW_ARXIV_FULLTEXT_MAX_CHARS` | `16000` | Caps extracted paper text per item (2,000–40,000 characters). |
+
 ### Feishu bot
 
 Create `.env` from `.env.example`, fill in the Feishu app credentials and model settings, and follow the [Feishu setup](../README.md#feishu). Run `/bind` in the target chat to set the scheduled digest destination at runtime without editing `.env`. Use `/unbind` to remove the binding. `XCLAW_FEISHU_DEFAULT_CHAT_ID` takes precedence when set.

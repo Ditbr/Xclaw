@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -161,6 +162,7 @@ def test_digest_cli_retrieves_history_and_indexes_new_note(
         assert representative["authors"] == main_item.authors
         assert representative["source_tags"] == main_item.tags
         assert representative["source_metadata"] == main_item.extra
+        assert "fulltext_source" not in representative
         return schema.model_validate(_note_payload(["doc-A", "unknown-doc"]))
 
     monkeypatch.setattr(ModelRouter, "complete_structured", complete)
@@ -344,6 +346,114 @@ async def test_synthesis_repairs_vault_failure_without_another_model_call(
             conn.execute("SELECT count(*) FROM chunks WHERE doc_id = ?", (note_id,)).fetchone()[0]
             == chunk_count
         )
+
+
+@pytest.mark.parametrize(("configured", "override"), [(2, None), (1, 2)])
+async def test_synthesis_bounds_concurrent_clusters_and_returns_input_order(
+    tmp_path, monkeypatch, configured, override,
+):
+    from xclaw.pipeline.synthesize import run_synthesis
+
+    monkeypatch.setenv("XCLAW_L2_CONCURRENCY", str(configured))
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    vault = MarkdownVault(tmp_path / "vault")
+    now = datetime.now(UTC)
+    items = [
+        _insert_item(db, f"Paper {number}", f"https://example.test/paper-{number}", SourceType.RSS)
+        for number in range(3)
+    ]
+    with db.connect() as conn:
+        clusters = [db.assign_raw_cluster(conn, raw_id, None, now) for raw_id, _ in items]
+    for raw_id, _ in items:
+        db.save_triage_result(raw_id, status=RawItemStatus.NEW, score=9, reason="Relevant")
+
+    started = {item.title: asyncio.Event() for _, item in items}
+    release = {item.title: asyncio.Event() for _, item in items}
+    calls = []
+
+    class Router:
+        async def complete_structured(self, messages, schema, *, tier, run_id, response_format):
+            title = json.loads(messages[-1]["content"])["representative"]["title"]
+            calls.append(title)
+            started[title].set()
+            await release[title].wait()
+            return schema.model_validate(_note_payload())
+
+    first, second, third = [item for _, item in items]
+    task = asyncio.create_task(run_synthesis(
+        db, vault, Router(), cluster_ids=[*clusters, clusters[0]], run_id="overlap", now=now,
+        concurrency=override,
+    ))
+    try:
+        async with asyncio.timeout(5):
+            await started[first.title].wait()
+            await started[second.title].wait()
+            assert not started[third.title].is_set()
+            release[second.title].set()
+            await started[third.title].wait()
+            assert db.has_document(vault.note_doc_id(second))
+            assert not db.has_document(vault.note_doc_id(first))
+            release[first.title].set()
+            release[third.title].set()
+            notes = await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert sorted(calls) == sorted(started)
+    assert [note.doc_id for note in notes] == [vault.note_doc_id(item) for _, item in items]
+    assert {row["status"] for row in db.list_raw_items()} == {RawItemStatus.SYNTHESIZED}
+    assert all((vault.vault_dir / note.vault_path).is_file() for note in notes)
+
+
+async def test_synthesis_includes_arxiv_sections_and_reuses_indexed_note(tmp_path, monkeypatch):
+    from xclaw.config import Settings
+    from xclaw.pipeline import ingest
+    from xclaw.pipeline.synthesize import run_synthesis
+
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    vault = MarkdownVault(tmp_path / "vault")
+    now = datetime.now(UTC)
+    raw_id, item = _insert_item(db, "Cursor evaluation", "https://arxiv.org/abs/2612.00001v2",
+                                SourceType.ARXIV)
+    with db.connect() as conn:
+        cluster_id = db.assign_raw_cluster(conn, raw_id, None, now)
+    db.save_triage_result(raw_id, status=RawItemStatus.NEW, score=9, reason="Relevant")
+    settings = Settings(
+        _env_file=None, arxiv_fulltext_enabled=True, arxiv_fulltext_max_chars=14_000
+    )
+    downloads = []
+    payloads = []
+
+    async def download(url, *, timeout_seconds, max_bytes):
+        downloads.append(url)
+        text = "We measured replay over 400 trials. " * 500
+        return f"<article><h2>Experiments</h2><p>{text}</p></article>".encode()
+
+    monkeypatch.setattr(ingest, "fetch_public_https_bytes", download)
+
+    class Router:
+        async def complete_structured(self, messages, schema, *, tier, run_id, response_format):
+            assert tier == "strong"
+            assert "methodology, experimental results, and limitations" in messages[0]["content"]
+            payloads.append(json.loads(messages[-1]["content"]))
+            return schema.model_validate(_note_payload())
+
+    options = {"cluster_ids": [cluster_id], "run_id": "fulltext", "settings": settings}
+    [note] = await run_synthesis(db, vault, Router(), **options)
+    assert note.doc_id == vault.note_doc_id(item)
+    assert await run_synthesis(db, vault, Router(), **options) == [note]
+    assert downloads == ["https://arxiv.org/html/2612.00001v2"]
+    [payload] = payloads
+    representative = payload["representative"]
+    assert representative["summary"] == item.summary
+    assert representative["fulltext_source"] == "arxiv_html"
+    assert representative["content"].startswith("## Experiments\n\nWe measured replay")
+    assert 12_000 < len(representative["content"]) <= settings.arxiv_fulltext_max_chars
+    assert db.list_raw_items(item_ids=[raw_id])[0]["content"] == item.content
 
 
 @pytest.mark.parametrize("with_filtered_item", [False, True])

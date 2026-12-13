@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     l2_base_url: str = "https://api.deepseek.com/v1"
     l2_api_key: str = ""
     l2_model: str = "deepseek-reasoner"
+    l2_stream_structured: bool = True
     l2_input_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     l2_cached_input_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     l2_output_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -101,8 +102,11 @@ class Settings(BaseSettings):
     dedup_window_days: int = Field(default=7, ge=1)
     l1_min_score: float = Field(default=6.5, ge=0, le=10)
     l1_concurrency: int = Field(default=2, ge=1, le=16)
+    l2_concurrency: int = Field(default=2, ge=1, le=8)
     l2_max_items: int = Field(default=8, ge=1)
     l2_candidate_window_days: int = Field(default=30, ge=1)
+    arxiv_fulltext_enabled: bool = True
+    arxiv_fulltext_max_chars: int = Field(default=16_000, ge=2_000, le=40_000)
     heartbeat_interval_minutes: int = Field(default=360, ge=1)
 
     # Hybrid retrieval (Stage 4)
