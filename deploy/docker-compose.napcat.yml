@@ -1,0 +1,20 @@
+services:
+  napcat:
+    profiles: ["onebot"]
+    image: ${NAPCAT_IMAGE:-ghcr.io/napneko/nodenapcat:latest}
+    restart: unless-stopped
+    hostname: ${NAPCAT_HOSTNAME:-xclaw-napcat}
+    mac_address: "${NAPCAT_MAC_ADDRESS:-02:42:ac:12:00:02}"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:6099:6099"
+    volumes:
+      - ${NAPCAT_DATA_DIR:-/opt/xclaw-napcat}/config:/app/napcat/config
+      - ${NAPCAT_DATA_DIR:-/opt/xclaw-napcat}/qq:/root/.config/QQ
+    mem_limit: ${NAPCAT_MEM_LIMIT:-512m}
+
+  bot-onebot:
+    depends_on:
+      - dashboard
+      - napcat

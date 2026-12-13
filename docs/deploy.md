@@ -1,5 +1,9 @@
 # Deploy Xclaw
 
+## Production deployment assets
+
+See the [deployment asset guide](../deploy/README.md) for the versioned NapCat OneBot overlay, the fixed-depth `xclaw-base:local` and hot-update scripts, and the systemd and host cron templates.
+
 ## Local Docker Compose
 
 Use Docker with Compose 2.24 or later so the service-level `.env` can be optional. Run from the repository root. [Compose environment file reference](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)

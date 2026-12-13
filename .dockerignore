@@ -5,6 +5,7 @@
 !.env.example
 data/
 vault/
+deploy/
 **/__pycache__/
 **/.pytest_cache/
 **/.ruff_cache/

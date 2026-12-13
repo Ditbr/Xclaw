@@ -1,0 +1,7 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Use the host scheduler's timezone and an account with Docker and sync access.
+0 3 * * * cd /opt/xclaw && docker compose -f docker-compose.yml exec -T dashboard xclaw backup --keep 7 && /opt/xclaw-vault-sync/backup-sync.sh
+0 20 * * 0 cd /opt/xclaw && docker compose -f docker-compose.yml exec -T dashboard xclaw weekly --days 7 --push-feishu
+*/15 * * * * /opt/xclaw-vault-sync/vault-sync.sh
