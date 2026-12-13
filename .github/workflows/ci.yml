@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-eval:
+    name: Lint, Test & Offline Eval (Python 3.13)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync dependencies
+        run: uv sync --frozen --group dev --extra llm --extra vec --extra feishu --extra qq --extra web
+
+      - name: Lint with Ruff
+        run: uv run --no-sync ruff check src tests
+
+      - name: Run offline test suite
+        run: uv run --no-sync pytest -q
+
+      - name: Run deterministic 3-track offline evaluation
+        run: |
+          uv run --no-sync xclaw eval all --mode offline --output /tmp/xclaw-benchmark-ci.md
+          head -n 35 /tmp/xclaw-benchmark-ci.md

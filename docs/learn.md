@@ -471,32 +471,55 @@ Recall@5 为前五项的金标文档命中比例。MRR 取首次命中排名的�
 
 # Stage 6：工程化打包与简历 STAR 面试话术库
 
-## 6.1 简历项目描述（STAR 法则）
+## 6.1 简历项目描述（STAR 法则，已同步至 2026-12 最新实测）
 
-**三条版｜一页简历**
+**三条版｜一页简历（通用）**
 
-- 为降低技术情报筛选成本，自研 Python 异步采集和 L0/L1/L2 漏斗。Track A 的 120 条离线报道中，L2 入选量从 120 降到 35，预计总 Token 减少 **41.93%**，高价值事件召回 **94.3%**，噪音拦截 **96.7%**。[Track A](benchmark.md#track-a--triage-funnel)
-- 为跨笔记问答实现 SQLite FTS5/向量 RRF、证据缺口追查和引用校验。Track B 的 45 道离线题中，Hybrid Recall@5 达 **98.9%**（MRR **0.876**），Agentic 达 **99.3%**，按生成阶段证据预算计算的完整证据召回与引用合法性均为 **100.0%**。[Track B](benchmark.md#track-b--knowledge-base-rag)
-- 将多轮飞书助手与只读看板部署到阿里云上海 ECS。实现单卡片进度更新、跨会话记忆和 WAL 在线备份。Track C 工具轨迹与防护 **34/34**，离线测试 **366 passed**。线上验收记录 36 篇笔记、8 份简报、646/646 个可检索 Chunk 向量化，已计价 Trace 约 **$0.084 USD**。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails) · [ECS 验收](deploy.md#verify-the-deployment)
+- **异步 Agent 运行时与三级控本漏斗**：零框架手写 Python `asyncio` `AgentLoop`（流式工具参数聚合、重复调用指纹防循环、超长结果落盘分页、MCP 工具接入）及 L0 语义聚类 / L1 画像打分 / L2 精读漏斗；Track A 120 条离线报道预计总 Token 降幅 **41.93%**（120→35 进 L2）、高价值事件召回 **94.3%**、噪音拦截 **96.7%**。[Track A](benchmark.md#track-a--triage-funnel)
+- **混合检索多跳 Agentic RAG 与强溯源**：基于 SQLite WAL + FTS5 + `sqlite-vec` 实现 BM25/向量 RRF 融合、校准时间衰减、多跳证据缺口追查与引用校验修复；Track B 45 道离线题 Hybrid Recall@5 **98.9%**（MRR **0.876**），Agentic Multi-hop Recall@5 **99.3%**，完整证据召回与引用合法性均达 **100.0%**。[Track B](benchmark.md#track-b--knowledge-base-rag) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+- **多通道多模态助手与生产可观测运维**：落地飞书 / QQ 官方 v2 / 个人 QQ（OneBot v11）三通道（含 Vision OCR、生图改图、多格式文件生成与逐跳 DNS SSRF 防护），并在单台 `2 vCPU / 1.8 GiB` 阿里云 ECS 上部署 5 容器 + 零依赖离线监测看板（27 项健康诊断、实时/流水线 p95 延迟拆解、PushPlus 掉线/告警推送）；CI 覆盖 **999 项离线测试** + Track C **34/34**，线上连续运行产出 **125 篇笔记、26 份简报、2,201/2,201（100%）向量覆盖、1,221 次 Trace（3.07M Tokens）**，健康分 **100**、24h 实时对话 p95 **7.66s**。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails) · [部署验收](deploy.md#verify-the-deployment)
 
-**四条版｜AI Agent 岗**
+**四条版｜AI Agent / 大模型应用研发岗**
 
-1. **情报筛选**　面对多源重复报道和强模型预算约束，以 URL 哈希和 L0 语义聚类去重，用画像驱动 L1 筛选并限制 L2 入选量。120 条离线报道中，预计总 Token 减少 **41.93%**，高价值事件召回 **94.3%**，噪音拦截 **96.7%**。[Track A](benchmark.md#track-a--triage-funnel)
-2. **检索与溯源**　跨笔记问答需要补齐证据并保留来源。实现 BM25/向量 RRF、多跳补查与引用校验，按固定时间复跑 45 道离线题。修复排序后 Hybrid 和 Agentic 单跳 Recall@5 均由 80.0% 提升至 100.0%，整体分别为 **98.9%** 和 **99.3%**。Agentic 完整证据召回与引用合法性均为 **100.0%**，统一前五项预算时完整证据召回为 96.7%。[Track B](benchmark.md#track-b--knowledge-base-rag) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
-3. **飞书运行时与安全**　为长耗时工具调用提供及时反馈和明确权限。实现多轮 `AgentLoop`、可限频更新的思考卡、跨会话记忆、`open_id` 管理员隔离和逐跳 SSRF 防护。Track C 覆盖五类行为，结果 **34/34（100.0%）**。全量离线测试 **366 passed**，Ruff 检查通过。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails)
-4. **生产部署与恢复**　将飞书 WebSocket、Heartbeat 和只读 Trace 看板部署到阿里云上海 ECS。用 Checkpoint 续跑、WAL 在线热备及采集告警支持运维。现场确认看板健康、飞书已连接、Qwen3-VL 与 Tavily 可用，产出 **36 篇笔记、8 份简报**（含 7 天趋势周报），**646/646（100%）** 向量覆盖，已计价 Trace 约 **$0.084 USD**。[部署验收](deploy.md#verify-the-deployment) · [热备验证](fix.md#fix-027-线上-sqlite-缺少每日自动热备份轮转与域名-https-访问)
+1. **手写异步 Agent Runtime 与安全边界**　为精细控制流式工具调用与上下文预算，零框架自研 `asyncio` `AgentLoop`，支持流式参数聚合、调用指纹防死循环、超长工具结果落盘分页与 MCP stdio 工具动态发现；落地逐跳 DNS 校验防 SSRF 重定向绕过及 `open_id` 管理员隔离。Track C 覆盖 5 类 34 项安全与轨迹用例全部通过（**34/34**），GitHub Actions CI 覆盖 **999 个全离线自动化测试**。[Track C](benchmark.md#track-c--agent-tool-use-and-guardrails)
+2. **多源情报三级控本漏斗（L0/L1/L2）**　针对 14 个技术信源（arXiv / GitHub Releases / RSS）的重复报道与强模型成本约束，实现 URL 归一化 + L0 语义聚类去重、画像驱动 L1 初筛、L2 精读合成与 Checkpoint 自动续跑。Track A 120 条报道预计总 Token 减少 **41.93%**，高价值事件召回 **94.3%**，噪音拦截 **96.7%**；并通过 L1 并发与重试调优将线上排队尖峰从 `85–184s` 压降至 `~3s`。[Track A](benchmark.md#track-a--triage-funnel) · [FIX-039](fix.md#fix-039-心跳周期瞬时超时导致后台调度协程永久退出)
+3. **混合检索多跳 Agentic RAG 与引用校验**　采用 SQLite WAL + FTS5 + `sqlite-vec` 与 Obsidian Vault 双写架构，结合 BM25/向量 RRF、时间衰减与多跳补查实现跨笔记溯源问答。借 Track B 消融定位并修复 RRF 平坦梯度与时间衰减权重失衡（单跳 Recall@5 `80.0% → 100.0%`），整体 Hybrid / Agentic Recall@5 分别达 **98.9% / 99.3%**，完整证据召回（生成预算）与引用合法性均达 **100.0%**。[Track B](benchmark.md#track-b--knowledge-base-rag) · [FIX-022](fix.md#fix-022-track-b-eval-暴露-rrf-平坦梯度与时间衰减权重失衡导致旧高相关笔记被挤出-top-5)
+4. **低配宿主机多通道部署与生产级可观测性**　在 `2 vCPU / 1.8 GiB` 单机稳定运行飞书、QQ 官方 v2、QQ 小号（OneBot v11）及离线监控看板共 5 个容器（公网 0 端口暴露）。自研无锁原子 JSON 运行态上报、零依赖 `/proc` + cgroup 硬件采集、27 项健康诊断与 PushPlus 异常/恢复告警闭环；线上持续沉淀 **125 篇精读笔记、26 份简报、2,201/2,201（100%）向量覆盖、3.07M Tokens**，看板健康分 **100**，实时对话 24h p95 **7.66s**。[FIX-038](fix.md#fix-038-qq-官方网关-resumed-空载荷导致重连状态假死与跨线程状态上报延迟) · [FIX-040](fix.md#fix-040-rssgithub-采集瞬时超时无重试与小内存宿主机-ram-阈值误报)
 
 ## 6.2 三分钟现场演示 Demo 脚本
 
-提前打开架构图、飞书演示会话、已鉴权的看板和 Benchmark。预演一次能命中两篇笔记的 `/ask`，准备一张可公开分享的图片，以及带采集时间的 ECS 快照。模型响应超过演示时段时，切换到带时间戳的预演录屏。
+提前打开 README 架构图、飞书演示会话、已鉴权的浅色监控看板与 Benchmark 报告。预演一次能命中多篇笔记的 `/ask`，准备一张可公开分享的图片与近期 ECS 快照；若模型响应超时则切至预演录屏。
 
 | 时间 | 现场操作 | 要点 |
 | --- | --- | --- |
-| 0:00–0:30 | 从架构图走到 Overview 的 **Raw items by state**，再打开一条 Runs 记录。 | 讲清采集 → L0/L1/L2 → SQLite 与 Vault。用 Checkpoints 和 Trace timeline 指出一笔 L2 调用的状态、耗时和 Token。 |
-| 0:30–1:15 | 在飞书用自然语言查近期技术动态并追问，随后发送一张图片。 | 指出思考卡从工具进度更新成答案，解释 `chat_messages` 与 `/memory` 的作用。展示 Tavily 来源和 Qwen3-VL 图片解读。 |
-| 1:15–1:55 | 运行预演过的 `/ask`，展开一个引用对应的 Vault 原文，再打开 Benchmark。 | Track A 报 41.93% 预计 Token 降幅及 94.3% 事件召回、96.7% 噪音拦截。Track B 报 Hybrid 和 Agentic 的 Recall@5 为 98.9% 和 99.3%，指出完整证据召回的预算。 |
-| 1:55–2:35 | 展示 `xclaw eval trajectory --mode offline` 的输出和看板 Jobs 页。 | Track C 五类 34/34。用逐跳公网校验解释 SSRF 防护，用 `open_id` 解释管理员隔离，用 Jobs 页说明脱敏。全量离线测试 366 passed。 |
-| 2:35–3:00 | 展示 ECS 上 `docker compose --profile feishu ps` 和带日期的 Overview 快照，点开已保存的周报。 | 报出 36 篇笔记、8 份简报、646/646 向量覆盖和约 $0.084 USD 已计价 Trace。以采集告警和 `xclaw backup --keep 7` 收尾。 |
+| 0:00–0:30 | 展示 README 架构图 → 打开看板 **监控中心**（健康分 100、三机器人实时卡片、宿主机内存/磁盘）。 | 讲清 5 容器如何跑在 `2 vCPU / 1.8 GiB` 宿主机（公网 0 暴露）、无锁原子快照上报与 27 项巡检告警机制。 |
+| 0:30–1:15 | 在飞书用自然语言追问技术动态 + 发送图片/文档，同时切到看板 **模型与成本** 页。 | 指出流式思考卡的限频 `patch` 进度更新、`chat_messages` / `/memory` 长期记忆、以及实时对话 p95（`7.66s`）与后台流水线 p95（`37.54s`）拆解。 |
+| 1:15–1:55 | 运行预演的 `/ask` 多跳问答，核对引用对应的 Vault 笔记原文，切到 `docs/benchmark.md`。 | 报出 Track A（41.93% Token 降幅、94.3% 事件召回、96.7% 噪音拦截）与 Track B（Hybrid 98.9%、Agentic 99.3%、引用合法性 100%），结合 `FIX-022` 讲如何用评测驱动检索调优。 |
+| 1:55–2:35 | 展示 GitHub Actions CI 绿标、`xclaw eval trajectory --mode offline`（34/34）与看板 **问题检测** 页。 | 讲清逐跳 DNS SSRF 防护、`open_id` 管理员隔离、诊断下钻抽屉与 PushPlus 掉线/恢复告警。 |
+| 2:35–3:00 | 展示看板 **工作区 / 流水线**（125 篇笔记、26 份简报、2,201/2,201 向量覆盖、3.07M Tokens）与 `FIX-039/040` 复盘。 | 以 WAL 在线热备（`xclaw backup --keep 7`）、Checkpoint 自动续跑与 Vault Git 自动同步收尾，体现生产运维闭环。 |
+
+## 6.3 Top 5 生产级工程排障故事（面试深挖题库）
+
+> 面试官最看重「真实线上踩坑 → 定位根因 → 工程权衡 → 量化验证」的完整闭环。以下 5 个案例均源自 [docs/fix.md](fix.md)（共 40 条记录）中的真实故障与调优。
+
+1. **算法与检索调优｜RRF 平坦梯度 + 时间衰减权重失衡（`FIX-022`）**
+   - **现象**：Track B 消融评测显示 Hybrid 与 Agentic 单跳 Recall@5 仅 `80.0%`，反而不如简单单路检索。
+   - **根因**：RRF 在 `k=60` 时第 1 名与第 6 名分差仅 `7.58%`，而原时间衰减给 90 天旧笔记扣减高达 `21.875%`，导致旧的高相关经典笔记被新低相关文档挤出 Top-5，且词法分支过于严格。
+   - **方案与验证**：重标定时间衰减幅度并补回词法 OR 召回分支，固定检索时钟复跑同批 45 题，Hybrid / Agentic 单跳 Recall@5 均由 `80.0% → 100.0%`，整体达到 `98.9% / 99.3%`。
+2. **协议与状态机｜QQ 网关 `RESUMED` 空载荷导致监控状态假死（`FIX-038`）**
+   - **现象**：QQ 官方机器人实际已恢复收发消息，但监控看板持续停留在 `connecting` 状态并累积重连告警。
+   - **根因**：网关 `op 7` 重连恢复后返回的 `RESUMED` 帧可能携带 `d: ""` 或 `d: null`，代码里先做 `isinstance(d, dict)` 校验导致帧被提前丢弃，重连退避与状态均未重置。
+   - **方案与验证**：调整状态机顺序优先处理 `RESUMED` 并重置指数退避，同时将状态变更改为线程安全事件唤醒 `asyncio.to_thread` 原子落盘；新增 3 种载荷回归测试（190 passed）。
+3. **高可用与容错｜Heartbeat 单次 LLM 超时导致后台调度协程永久退出（`FIX-039`）**
+   - **现象**：看板健康分骤降并报 `heartbeat_freshness` 警告（超过 21 小时未触发采集），向量覆盖率跌至 `97.3%`。
+   - **根因**：`Heartbeat.run_forever()` 及外层调度协程未捕获 `APITimeoutError` 等瞬时异常，单次 L2 精读超时直接令协程静默退出且永不拉起（在 `TaskGroup` 下还会级联中止整个 Bot）。
+   - **方案与验证**：引入文件锁安全释放 + `15m → 30m` 指数退避重试 + SQLite Checkpoint 同次自动续跑（上限 2 次防坏数据死循环），并隔离 `on_result` 回调异常；全量回归验证通过。
+4. **性能与小内存 SRE｜L1 排队尖峰与 1.8 GiB 宿主机误报（`FIX-040` + 并发调优）**
+   - **现象**：线上 L1 打分出现 `85–184s` 排队尖峰，且 `1.8 GiB` 宿主机可用 `483 MiB` 即触发硬编码 `< 500 MiB` 告警；跨境 RSS/GitHub 偶发单次丢包即整轮采集失败。
+   - **根因**：默认 L1 并发过高引发上游限流排队，RSS/GitHub 采集未复用指数退避重试，且内存告警阈值未按宿主机总内存缩放、延迟指标未区分实时对话与后台长任务。
+   - **方案与验证**：将 `XCLAW_L1_CONCURRENCY` 调优至 `2`、重试上限降至 `1`，L1 耗时回落至 `~3s`；采集统一接入 `request_with_retry()`；看板拆分「实时对话 p95（45s）」与「后台流水线 p95（90–120s）」并按总内存 20%/10% 动态缩放 RAM 阈值，健康分稳定回归 **100**。
+5. **安全边界｜逐跳 DNS SSRF 防护与零公网暴露运维架构**
+   - **设计**：用户提交任意 URL 入库时，不只校验初始域名，而是解析每一跳重定向的目标 IP 并校验是否落入私网/回环/链路本地网段，且强制连接验证后的公网地址防止 DNS Rebinding；线上看板与管理端点不暴露公网端口，全部通过私网反代（HTTPS）与 Bearer Token 双重保护，Track C SSRF 7/7、权限隔离 10/10 全部通过。
 
 ### 面试 Q&A
 
