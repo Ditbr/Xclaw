@@ -713,6 +713,23 @@
 
 ---
 
+### FIX-041: 视觉模型 60s 硬超时截断流式输出与结构化输出偶发 `ValidationError` 无纠偏
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-13
+* **影响位置**：`src/xclaw/config.py`、`src/xclaw/llm/vision.py`、`src/xclaw/llm/router.py`、`.env.example`
+* **现象与复现**：
+  * 复盘线上 1,221 条模型 Trace 时发现两类可复现的可靠性缺口：
+    1. `Qwen/Qwen3-VL-30B-A3B-Instruct` 历史错误率达 `23.5%`（`4/17`），其中 `#470`（`60,001.6ms`，已流式吐出 `797` tokens）与 `#472`（`60,001.8ms`，已吐出 `915` tokens）均精准撞上 60 秒总超时被掐断，且 `llm.vision` 失败 Trace 元数据缺少 `error_type`。
+    2. `ModelRouter.complete_structured()` 在思考模型上偶发 `status=invalid_output`（`ValidationError`，`#435`、`#1076`）：一旦模型在 JSON 前后附加说明文字或返回轻微 Schema 偏差，即直接抛出失败。
+* **根因分析**：
+  * `Settings.vision_timeout_seconds` 默认仅 `60.0s`，虽然首字等待（TTFT）在 `25s` 内正常返回，但长图/OCR 流式输出 800–1,000 tokens 时总耗时易超过 `60s` 被 `deadline.reschedule(attempt_started + timeout)` 强行中止。
+  * `ModelRouter.complete_structured()` 原先仅对整段 `_JSON_FENCE.fullmatch()` 做剥离，既不支持从带前后文本的回复中提取合法 JSON，也未对 `ValidationError` 提供有界纠偏重试。
+* **修复方案**：
+  1. 将 `Settings.vision_timeout_seconds` 默认值由 `60.0` 提升至 `120.0`（保留 `25.0s` 首字超时护栏），并在 `vision.py` 异常路径将 `error_type` 写入 `llm.vision` Trace 元数据（取消态保持 `interrupted` + `error_type=None`）。
+  2. 在 `router.py` 新增 `_validate_structured_json()`：先尝试原始/整段代码围栏校验，失败时零额外调用回退提取正文内的代码围栏块或前 8 个候选 `{...}` 平衡 JSON 对象；仍校验失败时按 `XCLAW_LLM_STRUCTURED_MAX_RETRIES`（默认 `1`，上限 `3`）执行有界纠偏重试，将精简 `ValidationError` 摘要回传模型并标记 `structured_repair: true`，HTTP/传输/取消异常仍直接上抛。
+* **修复结果**：新增 11 项回归测试，全量测试 **1,025 passed**，`uv run ruff check src tests` 与 `git diff --check` 全绿。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

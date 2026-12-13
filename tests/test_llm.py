@@ -16,6 +16,10 @@ from xclaw.config import Settings
 from xclaw.storage.db import Database
 
 
+class Score(BaseModel):
+    score: int
+
+
 async def test_model_router_retries_validates_and_records_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -115,9 +119,6 @@ async def test_model_router_retries_validates_and_records_usage(
             self.end_headers()
             self.wfile.write(json.dumps(response).encode())
 
-    class Score(BaseModel):
-        score: int
-
     db = Database(tmp_path / "xclaw.db")
     db.init_schema()
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -126,6 +127,7 @@ async def test_model_router_retries_validates_and_records_usage(
         host = f"http://127.0.0.1:{server.server_port}"
         settings = Settings(
             llm_proxy_url="",
+            llm_structured_max_retries=0,
             l1_base_url=f"{host}/fast",
             l1_api_key="test",
             l1_model="fast-model",
@@ -199,6 +201,146 @@ async def test_model_router_retries_validates_and_records_usage(
     assert streamed["cost_usd"] == pytest.approx(0.00005)
     assert interrupted["status"] == "interrupted"
     assert json.loads(interrupted["meta_json"])["usage_reported"] is False
+
+
+@pytest.fixture
+def structured_provider(tmp_path, monkeypatch):
+    sdk = pytest.importorskip("openai")
+    from xclaw.llm import router as router_module
+
+    monkeypatch.delenv("XCLAW_LLM_STRUCTURED_MAX_RETRIES", raising=False)
+    provider = Mock()
+
+    def make_client(**options):
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        return sdk.AsyncOpenAI(http_client=http_client, **options)
+
+    monkeypatch.setattr(router_module, "AsyncOpenAI", make_client)
+    db = Database(tmp_path / "structured.db")
+    db.init_schema()
+
+    def make_router(**options):
+        settings = Settings(
+            _env_file=None, llm_proxy_url="", llm_max_retries=0,
+            l1_base_url="https://provider.test/v1", l1_api_key="test", **options,
+        )
+        return router_module.ModelRouter(settings, db)
+
+    return make_router, provider, db
+
+
+def _structured_response(content: str | None) -> httpx.Response:
+    return httpx.Response(200, json={
+        "id": "test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": content},
+        }],
+    })
+
+
+@pytest.mark.parametrize("content", [
+    'Examples: ' + '{draft} ' * 8 + '```json\n{}\n```\nAnswer:\n```json\n{"score": 7}\n```\nDone.',
+    'Draft {placeholder}: {"score": "wrong"}. Final answer: {"score": 7}. Done.',
+])
+async def test_complete_structured_extracts_embedded_json(structured_provider, content):
+    make_router, provider, _ = structured_provider
+    provider.return_value = _structured_response(content)
+    async with make_router() as router:
+        result = await router.complete_structured([], Score)
+    assert result.score == 7
+    provider.assert_called_once()
+
+
+@pytest.mark.parametrize(("content", "error_type", "feedback"), [
+    (
+        '{"score": "' + 'x' * 2100 + '"}',
+        "ValidationError",
+        "score: Input should be a valid integer",
+    ),
+    (None, "StructuredOutputError", "Model returned no structured content"),
+])
+async def test_complete_structured_repairs_with_feedback(
+    structured_provider, content, error_type, feedback,
+):
+    make_router, provider, db = structured_provider
+    provider.side_effect = [_structured_response(content), _structured_response('{"score": 7}')]
+    user_message = {"role": "user", "content": "Score this item."}
+    response_format = {"type": "json_object"}
+    async with make_router() as router:
+        result = await router.complete_structured(
+            iter([user_message]), Score, run_id="repair-run", response_format=response_format,
+        )
+    assert result.score == 7
+    assert provider.call_count == 2
+    initial, repair = [json.loads(call.args[0].content) for call in provider.call_args_list]
+    assert len(initial["messages"]) == 2
+    assert initial["messages"][1] == user_message
+    assert initial["response_format"] == repair["response_format"] == response_format
+    assert repair["messages"][:2] == initial["messages"]
+    extra_messages = repair["messages"][2:]
+    if content is None:
+        assert len(extra_messages) == 1
+    else:
+        assert len(extra_messages) == 2
+        assert extra_messages[0] == {"role": "assistant", "content": content[:2000]}
+    assert extra_messages[-1]["role"] == "user"
+    assert "return only valid JSON matching the schema" in extra_messages[-1]["content"]
+    assert feedback in extra_messages[-1]["content"]
+
+    with db.connect() as conn:
+        traces = conn.execute(
+            "SELECT run_id, span_name, status, meta_json FROM traces ORDER BY id"
+        ).fetchall()
+    assert [tuple(trace)[:3] for trace in traces] == [
+        ("repair-run", "llm.complete", "invalid_output"),
+        ("repair-run", "llm.complete", "ok"),
+    ]
+    initial_meta, repair_meta = [json.loads(trace["meta_json"]) for trace in traces]
+    assert initial_meta["error_type"] == error_type
+    assert "structured_repair" not in initial_meta
+    assert repair_meta["error_type"] is None
+    assert repair_meta["structured_repair"] is True
+
+
+@pytest.mark.parametrize(("retries", "override", "attempts"), [(2, None, 3), (0, 1, 2)])
+async def test_complete_structured_stops_after_repair_budget(
+    structured_provider, retries, override, attempts,
+):
+    make_router, provider, _ = structured_provider
+    content = '{draft} ' * 8 + '{"score": 7}'
+    provider.side_effect = [_structured_response(content) for _ in range(attempts)]
+    async with make_router(llm_structured_max_retries=retries) as router:
+        with pytest.raises(ValidationError) as error:
+            await router.complete_structured([], Score, repair_attempts=override)
+    assert error.value.errors()[0]["type"] == "json_invalid"
+    assert provider.call_count == attempts
+
+
+async def test_complete_structured_does_not_repair_bad_request(structured_provider):
+    sdk = pytest.importorskip("openai")
+    make_router, provider, _ = structured_provider
+    provider.return_value = httpx.Response(400, json={"error": {"message": "Rejected"}})
+    async with make_router() as router:
+        with pytest.raises(sdk.BadRequestError):
+            await router.complete_structured([], Score)
+    provider.assert_called_once()
+
+
+@pytest.mark.parametrize(("retries", "override"), [(0, None), (1, -1)])
+async def test_complete_structured_does_not_repair_with_zero_budget(
+    structured_provider, retries, override,
+):
+    make_router, provider, _ = structured_provider
+    provider.return_value = _structured_response('{"score": "wrong"}')
+    async with make_router(llm_structured_max_retries=retries) as router:
+        with pytest.raises(ValidationError):
+            await router.complete_structured([], Score, repair_attempts=override)
+    provider.assert_called_once()
 
 
 @pytest.mark.parametrize("retries", [0, 5])

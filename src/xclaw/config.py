@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     # LLM routing (OpenAI-compatible)
     llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     llm_max_retries: int = Field(default=1, ge=0, le=5)
+    llm_structured_max_retries: int = Field(default=1, ge=0, le=3)
     llm_proxy_url: str = Field(default="", repr=False)
     l1_base_url: str = "https://api.deepseek.com/v1"
     l1_api_key: str = ""
@@ -79,7 +80,7 @@ class Settings(BaseSettings):
     vision_base_url: str = "https://api.siliconflow.cn/v1"
     vision_api_key: str = ""
     vision_model: str = "Qwen/Qwen3-VL-30B-A3B-Instruct"
-    vision_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    vision_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
 
     image_gen_base_url: str = ""
     image_gen_api_key: str = Field(default="", repr=False)

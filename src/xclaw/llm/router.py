@@ -7,7 +7,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Literal, TypedDict, TypeVar, Unpack
@@ -69,6 +69,32 @@ class CompletionTrace:
 _JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.I | re.S)
 
 
+def _validate_structured_json(content: str, schema: type[StructuredResult]) -> StructuredResult:
+    content = content.strip()
+    fenced = _JSON_FENCE.fullmatch(content)
+    try:
+        return schema.model_validate_json(fenced[1] if fenced else content)
+    except ValidationError:
+        for block in _JSON_FENCE.finditer(content):
+            with suppress(ValidationError):
+                return schema.model_validate_json(block[1])
+
+        decoder = json.JSONDecoder()
+        offset = 0
+        for _ in range(8):
+            start = content.find("{", offset)
+            if start == -1:
+                break
+            try:
+                obj, offset = decoder.raw_decode(content, start)
+            except (ValueError, RecursionError):
+                offset = start + 1
+                continue
+            with suppress(ValidationError):
+                return schema.model_validate(obj)
+        raise
+
+
 class ModelRouter:
     """Use as an async context manager to reuse and close each tier's client."""
 
@@ -76,6 +102,7 @@ class ModelRouter:
         self._db = db
         self._timeout = settings.llm_timeout_seconds
         self._max_retries = settings.llm_max_retries
+        self._structured_max_retries = settings.llm_structured_max_retries
         self._proxy_url = settings.llm_proxy_url.strip()
         self._models: dict[ModelTier, ModelConfig] = {
             "fast": ModelConfig(
@@ -147,7 +174,12 @@ class ModelRouter:
 
     @asynccontextmanager
     async def _trace(
-        self, tier: ModelTier, run_id: str | None, span_name: str
+        self,
+        tier: ModelTier,
+        run_id: str | None,
+        span_name: str,
+        *,
+        extra_metadata: dict[str, object] | None = None,
     ) -> AsyncIterator[CompletionTrace]:
         config = self._models[tier]
         trace = CompletionTrace(config.model)
@@ -191,6 +223,7 @@ class ModelRouter:
                     "usage_reported": usage is not None,
                     "cost_known": cost is not None,
                     "error_type": trace.error_type,
+                    **(extra_metadata or {}),
                 },
             )
 
@@ -258,8 +291,9 @@ class ModelRouter:
         tier: ModelTier = "fast",
         run_id: str | None = None,
         response_format: ResponseFormat | None = None,
+        repair_attempts: int | None = None,
     ) -> StructuredResult:
-        """Request JSON and validate it locally with the supplied Pydantic model."""
+        """Request JSON and repair invalid output within the configured retry budget."""
         instruction: ChatCompletionMessageParam = {
             "role": "system",
             "content": (
@@ -267,19 +301,55 @@ class ModelRouter:
                 + json.dumps(schema.model_json_schema(), ensure_ascii=False)
             ),
         }
+        base_messages = [instruction, *messages]
+        attempt_messages = base_messages
+        retries = max(
+            0, self._structured_max_retries if repair_attempts is None else repair_attempts
+        )
         config = self._models[tier]
         client = await self._client(tier, config)
         options: CompletionOptions = {}
         if response_format is not None:
             options["response_format"] = response_format
-        async with self._trace(tier, run_id, "llm.complete") as trace:
-            result = await client.chat.completions.create(
-                model=config.model, messages=[instruction, *messages], **options
-            )
-            trace.update(result)
-            if not result.choices or result.choices[0].message.content is None:
-                raise StructuredOutputError("Model returned no structured content")
-            content = result.choices[0].message.content.strip()
-            if fenced := _JSON_FENCE.fullmatch(content):
-                content = fenced[1]
-            return schema.model_validate_json(content)
+        for attempt in range(retries + 1):
+            content = None
+            try:
+                async with self._trace(
+                    tier,
+                    run_id,
+                    "llm.complete",
+                    extra_metadata={"structured_repair": True} if attempt else None,
+                ) as trace:
+                    result = await client.chat.completions.create(
+                        model=config.model, messages=attempt_messages, **options
+                    )
+                    trace.update(result)
+                    if result.choices:
+                        content = result.choices[0].message.content
+                    if content is None:
+                        raise StructuredOutputError("Model returned no structured content")
+                    return _validate_structured_json(content, schema)
+            except (ValidationError, StructuredOutputError) as error:
+                if attempt == retries:
+                    raise
+                if isinstance(error, ValidationError):
+                    summary = "\n".join(
+                        f"{'.'.join(map(str, detail['loc'])) or '<root>'}: {detail['msg']}"
+                        for detail in error.errors(
+                            include_url=False, include_context=False, include_input=False
+                        )[:3]
+                    )
+                else:
+                    summary = str(error)
+                attempt_messages = attempt_messages.copy()
+                if content and content.strip():
+                    attempt_messages.append({"role": "assistant", "content": content[:2000]})
+                attempt_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Fix the validation error and return only valid JSON "
+                            f"matching the schema.\n{summary}"
+                        ),
+                    }
+                )

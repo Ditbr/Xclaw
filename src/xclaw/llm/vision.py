@@ -135,6 +135,7 @@ async def analyze_image(
         streamed = False
         ttft_ms = None
         status = "error"
+        error_type: str | None = None
         try:
             loop = asyncio.get_running_loop()
             for attempt in range(2):
@@ -197,6 +198,9 @@ async def analyze_image(
         except asyncio.CancelledError:
             status = "interrupted"
             raise
+        except Exception as error:
+            error_type = type(error).__name__
+            raise
         finally:
             if db is not None:
                 db.record_trace(
@@ -215,5 +219,6 @@ async def analyze_image(
                         "streamed": streamed,
                         "ttft_ms": ttft_ms,
                         "usage_reported": usage is not None,
+                        "error_type": error_type,
                     },
                 )

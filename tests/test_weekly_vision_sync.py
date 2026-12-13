@@ -303,6 +303,12 @@ def test_prepare_image_for_vision_preserves_small_animations_and_downscales_larg
         assert image.getpixel((0, 0))[0] > 250
 
 
+def test_vision_timeout_defaults_to_120_seconds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("XCLAW_VISION_TIMEOUT_SECONDS", raising=False)
+    assert Settings().vision_timeout_seconds == 120.0
+
+
 async def test_analyze_image_rejects_missing_key_oversized_and_invalid(runtime):
     _, _, settings = runtime
     create = AsyncMock()
@@ -424,8 +430,11 @@ async def test_analyze_image_multimodal_payload_usage_and_error_traces(
         "streamed": False,
         "ttft_ms": None,
         "usage_reported": True,
+        "error_type": None,
     }
-    assert json.loads(rows[1]["meta_json"])["usage_reported"] is False
+    failed_metadata = json.loads(rows[1]["meta_json"])
+    assert failed_metadata["usage_reported"] is False
+    assert failed_metadata["error_type"] == "RuntimeError"
     assert create.await_count == 2
     assert calls[-1] == "closed"
 
@@ -506,6 +515,7 @@ async def test_analyze_image_retries_before_text_and_reports_stream_usage(runtim
         "streamed": True,
         "ttft_ms": metadata["ttft_ms"],
         "usage_reported": True,
+        "error_type": None,
     }
     assert isinstance(metadata["ttft_ms"], (float, int)) and metadata["ttft_ms"] >= 0
 
@@ -527,7 +537,25 @@ async def test_analyze_image_never_retries_after_text(runtime):
     with db.connect() as conn:
         row = conn.execute("SELECT status, meta_json FROM traces").fetchone()
     assert row["status"] == "error"
-    assert json.loads(row["meta_json"])["ttft_ms"] is not None
+    metadata = json.loads(row["meta_json"])
+    assert metadata["ttft_ms"] is not None
+    assert metadata["error_type"] == "TimeoutError"
+
+
+async def test_analyze_image_records_cancellation_as_interrupted(runtime):
+    db, _, settings = runtime
+    settings.vision_api_key = "offline"
+    create = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await analyze_image(
+            PNG, prompt="describe", settings=settings, db=db, client=_vision_client(create),
+        )
+    create.assert_awaited_once()
+    with db.connect() as conn:
+        row = conn.execute("SELECT span_name, status, meta_json FROM traces").fetchone()
+    assert row["span_name"] == "llm.vision"
+    assert row["status"] == "interrupted"
+    assert json.loads(row["meta_json"])["error_type"] is None
 
 
 async def test_analyze_image_does_not_retry_sdk_stream_read_timeout_after_text(runtime):
