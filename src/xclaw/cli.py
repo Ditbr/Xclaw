@@ -608,6 +608,36 @@ def serve_onebot(
         )
 
 
+@app.command()
+def serve_all(
+    channels: Annotated[
+        str | None,
+        typer.Option(
+            "--channels",
+            help="Comma-separated channels (feishu,qq,onebot) or omit to auto-detect.",
+        ),
+    ] = None,
+    with_heartbeat: Annotated[
+        bool, typer.Option("--with-heartbeat", help="Run scheduled collection and digest pushes.")
+    ] = False,
+    interval: Annotated[
+        int | None, typer.Option(min=1, metavar="MINUTES", help="Minutes between heartbeat runs.")
+    ] = None,
+) -> None:
+    """Run configured bot channels together in a single process."""
+    if interval is not None and not with_heartbeat:
+        raise typer.BadParameter("--interval requires --with-heartbeat.", param_hint="--interval")
+    with _pipeline_errors():
+        from xclaw.channels.runner import resolve_channels, run_all_bots
+
+        settings, db, vault = _load_runtime()
+        active = resolve_channels(settings, channels)
+        run_all_bots(
+            settings, db, vault, channels=active, with_heartbeat=with_heartbeat,
+            interval_minutes=interval,
+        )
+
+
 @contextmanager
 def _pipeline_errors() -> Iterator[None]:
     try:

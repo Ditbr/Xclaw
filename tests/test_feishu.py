@@ -15,7 +15,7 @@ from test_agent import ScriptedRouter, call_chunks, choice
 from test_rag import ScriptedRouter as RAGRouter
 
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
-from xclaw.channels import feishu
+from xclaw.channels import core, feishu
 from xclaw.channels.feishu import FeishuBotService, build_answer_card, build_digest_card
 from xclaw.config import (
     FEISHU_DIGEST_CHAT_KEY,
@@ -239,7 +239,7 @@ async def test_feishu_formats_vision_previews_and_final_cards(workspace, monkeyp
     monkeypatch.setattr(
         messenger, "download_message_resource", lambda *args, **kwargs: b"image", raising=False,
     )
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(core, "analyze_image", analyze)
     service = FeishuBotService(db, settings, messenger)
 
     assert await service.handle_image_message(
@@ -1407,7 +1407,7 @@ async def test_feishu_link_ingest_acknowledges_then_pushes(
         await finish.wait()
         return IngestResult(note, already_exists, 0)
 
-    monkeypatch.setattr(feishu, "ingest_url", archive)
+    monkeypatch.setattr(core, "ingest_url", archive)
     assert await service.handle_text_message(chat_id="chat", message_id="link", text=message)
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
@@ -1488,7 +1488,7 @@ async def test_feishu_ingest_usage_and_invalid_link(workspace, monkeypatch):
     async def archive(url, **kwargs):
         raise IngestError("URL must resolve only to public IP addresses")
 
-    monkeypatch.setattr(feishu, "ingest_url", archive)
+    monkeypatch.setattr(core, "ingest_url", archive)
     await service.handle_text_message(chat_id="chat", message_id="usage", text="/ingest")
     await service.handle_text_message(chat_id="chat", message_id="blocked", text="http://127.0.0.1")
     await asyncio.gather(*service._background_tasks)
@@ -1511,7 +1511,7 @@ async def test_feishu_web_command_and_help(workspace, monkeypatch):
             "技术搜索说明",
         )
 
-    monkeypatch.setattr(feishu, "web_search", search)
+    monkeypatch.setattr(core, "web_search", search)
     for message_id, command in enumerate(("/web", "/web 最新论文", "/help")):
         assert await service.handle_text_message(
             chat_id="chat", message_id=str(message_id), text=command
@@ -1665,7 +1665,7 @@ async def test_feishu_agent_synthesizes_large_search_results_on_last_step(worksp
         return WebSearchResponse("zero-key", hits)
 
     monkeypatch.setattr("xclaw.tools.web.web_search", search)
-    monkeypatch.setattr(feishu, "_FEISHU_AGENT_MAX_STEPS", 2)
+    monkeypatch.setattr(core, "_FEISHU_AGENT_MAX_STEPS", 2)
     answer = f"可参考这个仓库：{hits[0].url}"
     router = ScriptedRouter([
         call_chunks("web_search", json.dumps({"query": query}), "web"),
@@ -1953,7 +1953,7 @@ async def test_feishu_file_message_acks_before_background_ingest(
         messenger.cards.append((chat_id, card))
 
     monkeypatch.setattr(messenger, "download_message_resource", download, raising=False)
-    monkeypatch.setattr(feishu, archive_function, archive)
+    monkeypatch.setattr(core, archive_function, archive)
     monkeypatch.setattr(messenger, "send_card", send_card)
     chat_id = "" if outcome == "no_chat" else "chat"
     kwargs = dict(chat_id=chat_id, message_id="attachment", file_key="key", file_name=filename)
@@ -1971,7 +1971,7 @@ async def test_feishu_file_message_acks_before_background_ingest(
     if outcome in {"download_error", "ingest_error"}:
         error = "附件过大" if outcome == "download_error" else "无法解析文档"
         assert ("attachment", f"{label} 归档失败：{error}") in messenger.texts
-        assert ("xclaw.channels.feishu", 30, f"Feishu {label} ingest failed: {error}") in (
+        assert ("xclaw.channels.core", 30, f"Feishu {label} ingest failed: {error}") in (
             caplog.record_tuples
         )
         assert not messenger.cards
@@ -2275,7 +2275,7 @@ async def test_feishu_image_edit_bypasses_vision_key(workspace, monkeypatch, cap
     messenger = ImageEditingMessenger()
     service = FeishuBotService(db, settings, messenger)
     analyze = AsyncMock()
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(core, "analyze_image", analyze)
 
     async def edit(data, prompt, *, settings, db, run_id):
         assert service._load_chat_latest_image("chat") == data == b"uploaded"
@@ -2283,7 +2283,7 @@ async def test_feishu_image_edit_bypasses_vision_key(workspace, monkeypatch, cap
         assert run_id.startswith("edit-")
         return GeneratedImage(b"edited", "image/png", "edited.png")
 
-    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
     assert await service.handle_image_message(
         chat_id="chat", message_id="attachment", image_key="image-key", prompt=caption,
     )
@@ -2310,8 +2310,8 @@ async def test_feishu_image_qa_remembers_upload_for_text_edit_and_clear(
     messenger = ImageEditingMessenger()
     analyze = AsyncMock(return_value="分析结果")
     edit = AsyncMock(return_value=GeneratedImage(b"edited upload", "image/png", "edited.png"))
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
-    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(core, "analyze_image", analyze)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
     service = FeishuBotService(db, settings, messenger)
     assert await service.handle_image_message(
         chat_id="chat", message_id="upload", image_key="key", prompt=caption,
@@ -2365,7 +2365,7 @@ async def test_feishu_edit_errors_preserve_uploaded_source(
         monkeypatch.setattr(messenger, "reply_image", fail_delivery)
     else:
         edit = AsyncMock(side_effect=failure)
-    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
     assert await service.handle_image_message(
         chat_id="chat", message_id="upload", image_key="key", prompt="/edit 加字",
     )
@@ -2380,7 +2380,7 @@ async def test_feishu_remembers_upload_above_vision_limit(workspace, monkeypatch
     messenger = ImageEditingMessenger(b"x" * (feishu._MAX_IMAGE_BYTES + 1))
     service = FeishuBotService(db, settings, messenger)
     analyze = AsyncMock()
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(core, "analyze_image", analyze)
     assert await service.handle_image_message(chat_id="chat", message_id="large", image_key="key")
     analyze.assert_not_called()
     assert service._load_chat_latest_image("chat") == messenger.data

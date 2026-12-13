@@ -1,6 +1,6 @@
 services:
   napcat:
-    profiles: ["onebot"]
+    profiles: ["onebot", "all"]
     image: ${NAPCAT_IMAGE:-ghcr.io/napneko/nodenapcat:latest}
     restart: unless-stopped
     hostname: ${NAPCAT_HOSTNAME:-xclaw-napcat}
@@ -15,6 +15,11 @@ services:
     mem_limit: ${NAPCAT_MEM_LIMIT:-512m}
 
   bot-onebot:
+    depends_on:
+      - dashboard
+      - napcat
+
+  bot-all:
     depends_on:
       - dashboard
       - napcat

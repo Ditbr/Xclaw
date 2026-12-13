@@ -362,6 +362,7 @@ def stage4_cli(tmp_path, monkeypatch):
         (["serve-qq"], 1, "XCLAW_QQ_APP_ID and XCLAW_QQ_APP_SECRET"),
         (["serve-qq", "--interval", "5"], 2, "--interval requires --with-heartbeat"),
         (["serve-qq", "--with-heartbeat", "--interval", "0"], 2, "Invalid value for '--interval'"),
+        (["serve-all", "--interval", "5"], 2, "--interval requires --with-heartbeat"),
     ],
 )
 def test_stage4_cli_modes_validation_and_missing_credentials(stage4_cli, args, exit_code, expected):
@@ -462,6 +463,31 @@ def test_serve_reports_missing_sdk_and_forwards_heartbeat_options(stage4_cli, mo
             settings.db_path,
             settings.vault_dir,
             {"with_heartbeat": True, "interval_minutes": 5},
+        )
+    ]
+
+
+def test_serve_all_forwards_selected_channels_and_heartbeat(stage4_cli, monkeypatch):
+    from xclaw.channels import runner as channel_runner
+
+    monkeypatch.setenv("XCLAW_QQ_APP_ID", "qq-offline")
+    monkeypatch.setenv("XCLAW_QQ_APP_SECRET", "offline")
+    monkeypatch.setenv("XCLAW_ONEBOT_WS_URL", "ws://example.test:3001")
+    calls = []
+
+    def run(settings, db, vault, **kwargs):
+        calls.append((db.db_path, vault.vault_dir, kwargs))
+
+    monkeypatch.setattr(channel_runner, "run_all_bots", run)
+    result = runner.invoke(
+        app, ["serve-all", "--channels", "qq,onebot", "--with-heartbeat", "--interval", "5"],
+    )
+    assert result.exit_code == 0, result.output
+    _, settings = stage4_cli
+    assert calls == [
+        (
+            settings.db_path, settings.vault_dir,
+            {"channels": ["qq", "onebot"], "with_heartbeat": True, "interval_minutes": 5},
         )
     ]
 

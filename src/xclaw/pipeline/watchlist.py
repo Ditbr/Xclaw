@@ -20,7 +20,7 @@ from xclaw.tools.web import web_search
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from xclaw.channels.feishu import FeishuMessenger
+    from xclaw.channels.core import ChannelMessenger
     from xclaw.config import Settings
     from xclaw.llm.embeddings import EmbeddingProvider
     from xclaw.llm.router import ModelRouter
@@ -228,7 +228,7 @@ class WatchScheduler:
         self,
         db: Database,
         settings: Settings,
-        messenger: FeishuMessenger,
+        messenger: ChannelMessenger,
         *,
         embed_provider: EmbeddingProvider | None = None,
         router: ModelRouter | None = None,

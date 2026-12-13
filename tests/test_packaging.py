@@ -79,7 +79,9 @@ def test_dockerignore_excludes_workspace_state_and_caches():
 
 def test_compose_uses_loopback_and_shared_workspace():
     services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
-    dashboard, bot, qq = services["dashboard"], services["bot"], services["bot-qq"]
+    dashboard, bot, qq, bot_all = (
+        services["dashboard"], services["bot"], services["bot-qq"], services["bot-all"]
+    )
     assert dashboard["build"]["context"] == "."
     assert dashboard["build"]["args"]["PYPI_INDEX_URL"] == "${PYPI_INDEX_URL:-}"
     assert dashboard["ports"] == ["127.0.0.1:8000:8000"]
@@ -88,12 +90,14 @@ def test_compose_uses_loopback_and_shared_workspace():
     assert bot["command"] == ["xclaw", "serve", "--with-heartbeat"]
     assert qq["profiles"] == ["qq"]
     assert qq["command"] == ["xclaw", "serve-qq"]
-    for service in (bot, qq):
+    assert bot_all["profiles"] == ["all"]
+    assert bot_all["command"] == ["xclaw", "serve-all", "--with-heartbeat"]
+    for service in (bot, qq, bot_all):
         assert "ports" not in service
         assert service["image"] == dashboard["image"]
         assert service["depends_on"] == ["dashboard"]
         assert service["pull_policy"] == "never"
-    for service in (dashboard, bot, qq):
+    for service in (dashboard, bot, qq, bot_all):
         assert set(service["volumes"]) == {
             "./data:/app/data", "./vault:/app/vault", "./config:/app/config:ro",
         }
@@ -110,10 +114,11 @@ def test_compose_uses_loopback_and_shared_workspace():
 def test_napcat_overlay_keeps_the_web_ui_on_loopback():
     services = yaml.safe_load((DEPLOY / "docker-compose.napcat.yml").read_text())["services"]
     napcat = services["napcat"]
-    assert napcat["profiles"] == ["onebot"]
+    assert napcat["profiles"] == ["onebot", "all"]
     assert napcat["ports"] == ["127.0.0.1:6099:6099"]
     assert napcat["mem_limit"] == "${NAPCAT_MEM_LIMIT:-512m}"
     assert services["bot-onebot"]["depends_on"] == ["dashboard", "napcat"]
+    assert services["bot-all"]["depends_on"] == ["dashboard", "napcat"]
 
 
 def test_napcat_examples_use_a_placeholder_token():
@@ -150,7 +155,16 @@ def test_image_scripts_show_help_without_docker(script_name: str):
     assert "Usage:" in result.stdout
 
 
-def test_remote_dashboard_update_keeps_onebot_running(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("profiles", "options", "overlay", "service_args"),
+    [
+        ("feishu onebot", ["--dashboard-only"], "docker-compose.napcat.yml", "dashboard"),
+        ("all", [], "deploy/docker-compose.napcat.yml", "dashboard bot-all"),
+        ("all", ["--services", "bot-all"], "docker-compose.napcat.yml", "bot-all"),
+    ],
+)
+def test_remote_hot_update_profiles(tmp_path: Path, monkeypatch, profiles, options, overlay,
+                                    service_args):
     checkout = tmp_path / "checkout"
     (checkout / "src").mkdir(parents=True)
     (checkout / "src/example.py").write_text("VALUE = 1\n")
@@ -166,7 +180,8 @@ def test_remote_dashboard_update_keeps_onebot_running(tmp_path: Path, monkeypatc
     )
     project = tmp_path / "project"
     project.mkdir()
-    (project / "docker-compose.napcat.yml").touch()
+    (project / overlay).parent.mkdir(parents=True, exist_ok=True)
+    (project / overlay).touch()
     binaries = tmp_path / "bin"
     binaries.mkdir()
     ssh = binaries / "ssh"
@@ -192,7 +207,7 @@ def test_remote_dashboard_update_keeps_onebot_running(tmp_path: Path, monkeypatc
     monkeypatch.setenv("XCLAW_BASE_IMAGE", "xclaw-base:local")
     result = subprocess.run(
         [str(DEPLOY / "scripts/hot-update.sh"), "--host", "user@example.com",
-         "--remote-dir", str(project), "--profiles", "feishu onebot", "--dashboard-only"],
+         "--remote-dir", str(project), "--profiles", profiles, *options],
         cwd=checkout,
         capture_output=True,
         text=True,
@@ -201,9 +216,10 @@ def test_remote_dashboard_update_keeps_onebot_running(tmp_path: Path, monkeypatc
     assert recipe.read_text() == (DEPLOY / "Dockerfile.app").read_text()
     _, build, update, prune = calls.read_text().splitlines()
     assert "--tag xclaw-app:local --tag example-app:local" in build
+    profile_args = " ".join(f"--profile {profile}" for profile in profiles.split())
     assert update == (
-        "compose -f docker-compose.yml -f docker-compose.napcat.yml --profile feishu "
-        "--profile onebot up -d --no-build --no-deps --force-recreate --pull never dashboard"
+        f"compose -f docker-compose.yml -f {overlay} {profile_args} "
+        f"up -d --no-build --no-deps --force-recreate --pull never {service_args}"
     )
     assert prune == "image prune -f"
 

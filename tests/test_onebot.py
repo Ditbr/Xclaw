@@ -18,7 +18,7 @@ from test_ingest_web import SynthesisRouter
 from typer.testing import CliRunner
 
 from xclaw import cli
-from xclaw.channels import feishu, onebot
+from xclaw.channels import core, feishu, onebot
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.image_gen import GeneratedImage
 from xclaw.pipeline.errors import IngestError
@@ -130,7 +130,7 @@ async def test_casual_urls_and_documents_are_not_archived(workspace, wire, monke
     messenger, socket = wire
     router = ScriptedRouter([[choice({"content": "收到。"}, "stop")] for _ in range(2)])
     ingest = AsyncMock()
-    monkeypatch.setattr(feishu, "ingest_url", ingest)
+    monkeypatch.setattr(core, "ingest_url", ingest)
     service = onebot.OneBotService(db, settings, messenger, router=router, vault=vault)
     url = "https://example.com/page"
     file = segment("file", file_id="123", name="notes.md")
@@ -216,8 +216,8 @@ async def test_private_image_qa_and_edit(workspace, wire, monkeypatch, caption):
     socket.respond = lambda action, params: {"base64": "dXBsb2Fk"}
     analyze = AsyncMock(return_value="一辆车。")
     edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edited.png"))
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
-    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(core, "analyze_image", analyze)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
     service = onebot.OneBotService(db, settings, messenger, vault=vault)
 
     assert await service.handle_event(message(
@@ -284,7 +284,7 @@ async def test_casual_edits_uploaded_image_and_uses_latest_edit(workspace, wire,
         GeneratedImage(b"second", "image/png", "second.png"),
     ])
     tool_edit = AsyncMock(return_value=GeneratedImage(b"third", "image/png", "third.png"))
-    monkeypatch.setattr(feishu, "edit_image_bytes", direct_edit)
+    monkeypatch.setattr(core, "edit_image_bytes", direct_edit)
     monkeypatch.setattr(media, "edit_image_bytes", tool_edit)
     router = ScriptedRouter([
         call_chunks("edit_image", '{"prompt":"再加一只猫"}', "edit"),

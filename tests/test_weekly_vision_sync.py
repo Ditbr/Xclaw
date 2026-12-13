@@ -20,7 +20,7 @@ from PIL import Image
 from test_feishu import PatchingMessenger
 from typer.testing import CliRunner
 
-from xclaw.channels import feishu
+from xclaw.channels import core, feishu
 from xclaw.cli import app
 from xclaw.config import FEISHU_DIGEST_CHAT_KEY, Settings
 from xclaw.llm.image_gen import MAX_IMAGE_EDIT_BYTES
@@ -662,7 +662,7 @@ async def test_feishu_failed_image_analysis_replaces_placeholder_without_saving(
         if error_type is openai.APITimeoutError
         else error_type()
     )
-    monkeypatch.setattr(feishu, "analyze_image", AsyncMock(side_effect=error))
+    monkeypatch.setattr(core, "analyze_image", AsyncMock(side_effect=error))
 
     assert await service.handle_image_message(
         chat_id="chat",
@@ -711,8 +711,8 @@ async def test_feishu_stream_preview_is_drained_before_final_card(
         return answer
 
     monkeypatch.setattr(messenger, "patch_card", patch)
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
-    with caplog.at_level("DEBUG", logger=feishu.__name__):
+    monkeypatch.setattr(core, "analyze_image", analyze)
+    with caplog.at_level("DEBUG", logger=core.__name__):
         handler = asyncio.create_task(service.handle_image_message(
             chat_id="chat", message_id="om_stream", image_key="img",
         ))
@@ -764,7 +764,7 @@ async def test_feishu_image_replaces_thinking_card_and_persists_turn(
     messenger = ImageMessenger(fail_patch=fail_patch)
     service = feishu.FeishuBotService(db, settings, messenger, vault=vault)
     analyze = AsyncMock(return_value="图中包含两个服务。")
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(core, "analyze_image", analyze)
 
     args = {"chat_id": "chat", "message_id": "om_image", "image_key": "img"}
     assert await service.handle_image_message(**args)
@@ -793,7 +793,7 @@ def test_feishu_websocket_dispatches_post_with_first_image_and_text(runtime, mon
     messenger = ImageMessenger()
     analyze = AsyncMock(return_value="第一张是架构图。")
     monkeypatch.setattr(feishu, "LarkAPIMessenger", lambda *_a, **_kw: messenger)
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(core, "analyze_image", analyze)
 
     async def load_sdk():
         return pytest.importorskip("lark_oapi.ws.client")

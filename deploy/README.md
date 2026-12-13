@@ -30,6 +30,12 @@ docker compose --profile feishu up -d --no-build --pull never
 
 Choose the Compose profiles for your host. Install the NapCat overlay before starting its OneBot service. The rebuild prints the layer counts for the one-layer base and thin app. Use `--pypi-index-url` to set the package mirror for the full build.
 
+For a low-memory deployment, run `docker compose --profile all up -d --no-build --pull never`.
+`bot-all` runs `xclaw serve-all --with-heartbeat` and auto-detects the channels configured in
+`.env`. Include the NapCat overlay when you run NapCat in the same Compose project. Stop any
+standalone bot containers before switching to this profile.
+[Single-process deployment guide](../docs/deploy.md#single-process-bot-deployment)
+
 ## Daily source updates
 
 The thin build targets roughly 15 seconds on a warm Docker host. Each rollout starts from `xclaw-base:local`, which keeps the image layer count fixed across updates. The script sends committed `src/` and `README.md` from the selected ref. SSH deploys use the Compose files already on the server.
@@ -38,6 +44,7 @@ The thin build targets roughly 15 seconds on a warm Docker host. Each rollout st
 deploy/scripts/hot-update.sh --host user@example.com --ref HEAD
 deploy/scripts/hot-update.sh --local --dashboard-only
 deploy/scripts/hot-update.sh --local --profiles feishu,onebot --services "dashboard bot-onebot"
+deploy/scripts/hot-update.sh --local --profiles all
 ```
 
 Use `--dashboard-only` to keep the bot WebSocket connections running during a dashboard rollout. Regular updates recreate the selected Xclaw services independently of NapCat. Use `--help` for host, ref, profile, and service options.

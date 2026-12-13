@@ -77,6 +77,23 @@ Both services use the same image and host workspace. The bot runs Heartbeat, so 
 
 Both channels use the same SQLite database and Obsidian Vault. Run `/bind` in each channel to set its own digest destination. Conversation history and personal memory still follow their chat and sender IDs. The Compose setup runs the collection Heartbeat in Feishu. For QQ-only local operation, install the QQ extra with `uv sync --extra qq --extra llm` and run `xclaw serve-qq`. Add `--with-heartbeat` to run collection on the QQ service. Tencent currently restricts proactive QQ messages, so scheduled QQ reminders and digest pushes may be rejected. Use `/digest` or `/runjob <ID>` in QQ to get the results as replies. [Tencent message API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)
 
+## Single-process bot deployment
+
+Run `xclaw serve-all` to auto-detect Feishu, QQ Official, and OneBot from `.env`. Use
+`--channels qq,onebot` to select a subset. The channels share one process, event loop, and
+embedding provider. Add `--with-heartbeat` to run one collection scheduler, which sends digests
+through the first active channel in this order: Feishu, QQ Official, OneBot.
+
+```bash
+docker compose --profile all up -d --build
+docker compose --profile all logs --tail 100 bot-all
+```
+
+The `all` profile starts the dashboard and `bot-all` with Heartbeat enabled. Stop any existing
+standalone bot containers before switching profiles to avoid duplicate gateway sessions. When OneBot
+uses Compose-managed NapCat, include `-f docker-compose.yml -f deploy/docker-compose.napcat.yml`
+in the Compose commands. [NapCat setup](../deploy/README.md#napcat-onebot-v11)
+
 ## 阿里云上海 ECS + 宝塔面板（Baota Panel）
 
 ### Upload and start the Compose project

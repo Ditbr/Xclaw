@@ -13,7 +13,7 @@ Usage: hot-update.sh (--host SSH_HOST | --local) [options]
   --profiles LIST        Comma-separated or quoted space-separated profiles
                          (default: feishu,qq,onebot)
   --services LIST        Quoted space-separated Xclaw services
-                         (default: dashboard bot bot-qq bot-onebot, filtered by profile)
+                         (default: dashboard plus the bot services for the selected profiles)
   --pypi-index-url URL   Build argument for the thin app image
                          (default: https://mirrors.aliyun.com/pypi/simple/)
   --help                 Show this help
@@ -46,7 +46,7 @@ update_on_host() (
     read -r -a profiles <<< "$profile_list"
     read -r -a services <<< "$service_list"
     for profile in "${profiles[@]}"; do
-        if [[ $profile == onebot ]]; then
+        if [[ $profile == onebot || $profile == all ]]; then
             if [[ -f deploy/docker-compose.napcat.yml ]]; then
                 compose+=(-f deploy/docker-compose.napcat.yml)
             elif [[ -f docker-compose.napcat.yml ]]; then
@@ -132,8 +132,8 @@ if [[ -n $service_list ]]; then
     (( ${#services[@]} )) || die "Specify at least one Xclaw service."
     for service in "${services[@]}"; do
         case $service in
-            dashboard|bot|bot-qq|bot-onebot) ;;
-            *) die "Supported services are dashboard, bot, bot-qq, and bot-onebot." ;;
+            dashboard|bot|bot-qq|bot-onebot|bot-all) ;;
+            *) die "Supported services are dashboard, bot, bot-qq, bot-onebot, and bot-all." ;;
         esac
     done
 else
@@ -141,6 +141,7 @@ else
     [[ " ${profiles[*]} " == *" feishu "* ]] && services+=(bot)
     [[ " ${profiles[*]} " == *" qq "* ]] && services+=(bot-qq)
     [[ " ${profiles[*]} " == *" onebot "* ]] && services+=(bot-onebot)
+    [[ " ${profiles[*]} " == *" all "* ]] && services+=(bot-all)
 fi
 if "$dashboard_only"; then
     services=(dashboard)

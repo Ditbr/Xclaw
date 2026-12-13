@@ -12,7 +12,7 @@ import time
 from _thread import LockType
 from base64 import b64encode
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from threading import Lock, current_thread, main_thread
@@ -21,11 +21,12 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from xclaw.channels.feishu import (
+from xclaw.channels.core import (
     _AGENT_REPLY_TITLE,
     _ASSISTANT_TOOL_PROMPT,
     _CHAT_MATH_PROMPT,
-    FeishuBotService,
+    AssistantService,
+    ChannelPlugin,
 )
 from xclaw.channels.math_format import (
     MENTION_PLACEHOLDER_RE,
@@ -603,11 +604,12 @@ class QQBotService:
         vault: MarkdownVault | None = None,
         router: ModelRouter | None = None,
         embed_provider: EmbeddingProvider | None = None,
+        plugins: Sequence[ChannelPlugin] = (),
     ) -> None:
         self._db = db
         self._messenger = messenger
         self._messenger.set_database(db)
-        self._service = FeishuBotService(
+        self._service = AssistantService(
             db, settings, messenger, vault=vault, router=router, embed_provider=embed_provider,
             admin_open_ids=settings.qq_admin_open_id_set,
             digest_chat_setting_key=QQ_DIGEST_CHAT_KEY,
@@ -621,6 +623,7 @@ class QQBotService:
             prompt_context_provider=self._group_prompt_context,
             speaker_label_provider=self._group_speaker_label,
             delayed_progress_seconds=settings.qq_progress_notice_seconds or None,
+            plugins=plugins,
         )
 
     def _group_speaker_label(self, chat_id: str, sender_open_id: str) -> str:
@@ -919,7 +922,7 @@ class QQWebSocketClient:
 
 
 async def _run_heartbeat(
-    heartbeat: Heartbeat, service: FeishuBotService, interval: int,
+    heartbeat: Heartbeat, service: AssistantService, interval: int,
     *, channel_name: str = "QQ",
 ) -> None:
     from xclaw.pipeline.heartbeat import HeartbeatBusy

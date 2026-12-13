@@ -1,5 +1,11 @@
-"""Interactive channels (Feishu WebSocket bot & interactive cards)."""
+"""Interactive channels and the shared assistant engine."""
 
+from xclaw.channels.core import (
+    AssistantService,
+    BaseChannelPlugin,
+    ChannelMessenger,
+    ChannelPlugin,
+)
 from xclaw.channels.feishu import (
     FeishuBotService,
     FeishuMessenger,
@@ -9,6 +15,10 @@ from xclaw.channels.feishu import (
 )
 
 __all__ = [
+    "AssistantService",
+    "BaseChannelPlugin",
+    "ChannelMessenger",
+    "ChannelPlugin",
     "FeishuBotService",
     "FeishuMessenger",
     "build_answer_card",

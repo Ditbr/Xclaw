@@ -17,7 +17,7 @@ from test_agent import ScriptedRouter, call_chunks, choice
 from test_ingest_web import SynthesisRouter, make_pdf
 from test_office_ingest import make_docx
 
-from xclaw.channels import feishu, qq
+from xclaw.channels import core, feishu, qq
 from xclaw.config import (
     FEISHU_DIGEST_CHAT_KEY,
     FEISHU_REPLY_PREFIX_KEY,
@@ -783,7 +783,7 @@ async def test_service_uses_shared_vision_pipeline_with_qq_prompt(
     db, settings, vault = workspace
     tokens, client, requests = transport
     analyze = AsyncMock(return_value=r"The image contains a table and $x^2 \geq 0$.")
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
+    monkeypatch.setattr(core, "analyze_image", analyze)
 
     with httpx.Client(transport=httpx.MockTransport(
         lambda request: httpx.Response(200, content=b"mock jpeg"),
@@ -1085,7 +1085,7 @@ async def test_qq_delayed_progress_precedes_final_reply(
         return GeneratedImage(b"edited", "image/png", "edited.png")
 
     monkeypatch.setattr(service._service, "_run_agent", run_agent)
-    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
     payload = {"id": "slow-turn", "group_openid": "team", "author": {"member_openid": "member-one"}}
     if turn == "edit_command":
         assert service._service._save_chat_latest_image(chat_id, b"source", "source.png")
@@ -1200,8 +1200,8 @@ async def test_qq_upload_and_followup_image_edit(
     analyze = AsyncMock(return_value="分析结果。")
     edit = AsyncMock(return_value=GeneratedImage(b"first edit", "image/png", "edited.png"))
     tool_edit = AsyncMock(return_value=GeneratedImage(b"next edit", "image/jpeg", "edited.jpg"))
-    monkeypatch.setattr(feishu, "analyze_image", analyze)
-    monkeypatch.setattr(feishu, "edit_image_bytes", edit)
+    monkeypatch.setattr(core, "analyze_image", analyze)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
     monkeypatch.setattr(media, "edit_image_bytes", tool_edit)
     router = ScriptedRouter([
         call_chunks("edit_image", '{"prompt":"加一只猫"}', "edit"),

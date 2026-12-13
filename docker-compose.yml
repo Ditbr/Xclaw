@@ -63,3 +63,14 @@ services:
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-onebot"]
     restart: unless-stopped
+
+  bot-all:
+    profiles: ["all"]
+    image: *image
+    pull_policy: never
+    depends_on: [dashboard]
+    volumes: *workspace
+    env_file: *env_file
+    extra_hosts: *extra_hosts
+    command: ["xclaw", "serve-all", "--with-heartbeat"]
+    restart: unless-stopped
