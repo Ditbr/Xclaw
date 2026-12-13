@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-999%20passed-2ea44f)
+![Tests](https://img.shields.io/badge/tests-1014%20passed-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 Xclaw is a local-first Python AI agent that turns recurring technical feeds into a searchable knowledge base, serves multi-channel assistants (Feishu, QQ Official Bot v2, Personal QQ via OneBot v11), and ships with zero-dependency production observability and reproducible 3-track evaluations.
@@ -85,9 +85,10 @@ All three tracks run deterministically against reproducible offline fixtures and
 
 | Track | Sample | Verified results |
 | --- | --- | --- |
-| A · Triage funnel | 120 reports | **41.93%** projected token reduction (120 → 35 reports sent to L2), **94.3%** high-value event recall, **96.7%** noise interception |
-| B · Knowledge-base RAG | 45 questions | Hybrid Recall@5 **98.9%** (MRR **0.876**). Agentic Multi-hop Recall@5 **99.3%**, full-evidence recall **100.0%** with synthesis budget (`96.7%` at fixed top-5), citation validity **100.0%** |
-| C · Agent tool use and guardrails | 34 cases across 5 categories | **34/34 (100.0%)** — SSRF guardrails 7/7, URL & Feishu post parsing 5/5, admin `open_id` isolation 10/10, schedule engine 7/7, AgentLoop multi-tool trajectories 5/5 |
+| A · Triage funnel (offline) | 120 reports | **41.93%** projected token reduction (120 → 35 reports sent to L2), **94.3%** high-value event recall, **96.7%** noise interception |
+| B · Knowledge-base RAG (offline) | 45 questions | Hybrid Recall@5 **98.9%** (MRR **0.876**). Agentic Multi-hop Recall@5 **99.3%**, full-evidence recall **100.0%** (`96.7%` at fixed top-5), citation validity **100.0%** |
+| B · **Live real-corpus RAG** (`BAAI/bge-m3` + `deepseek-flash` + LLM-as-a-Judge) | 18 bilingual questions over 125 real notes (2,201 chunks) | Agentic Multi-hop: **97.1%** Judge correctness (**99.2%** temporal), **98.1%** Faithfulness, **100.0%** full-evidence recall & citation validity, MRR **0.972** — vs. BM25 **64.8%** / Hybrid **71.1%** / Vector **91.2%** Judge correctness |
+| C · Agent tool use and guardrails (offline) | 34 cases across 5 categories | **34/34 (100.0%)** — SSRF guardrails 7/7, URL & Feishu post parsing 5/5, admin `open_id` isolation 10/10, schedule engine 7/7, AgentLoop multi-tool trajectories 5/5 |
 
 ## Production snapshot
 
@@ -169,10 +170,14 @@ uv run --no-sync xclaw serve --with-heartbeat
 ## Reproduce the evaluation
 
 ```bash
+# Deterministic offline 3-track benchmark
 uv run --no-sync xclaw eval all --mode offline --output /tmp/xclaw-benchmark.md
+
+# Live workspace-corpus RAG benchmark with LLM-as-a-Judge (read-only SQLite snapshot)
+uv run --no-sync xclaw eval rag --mode live --db data/xclaw.db --questions questions.jsonl --judge
 ```
 
-Isolate a track with `eval triage`, `eval rag`, or `eval trajectory` (`--sample N` supported). Tracks A and B also support `--mode live` with configured providers.
+Isolate a track with `eval triage`, `eval rag`, or `eval trajectory` (`--sample N` supported). `eval rag` supports `--db`, `--questions`, `--as-of`, and `--judge` (scoring faithfulness and semantic correctness under separate token accounting).
 
 ## Project docs
 
@@ -186,7 +191,7 @@ Isolate a track with `eval triage`, `eval rag`, or `eval trajectory` (`--sample 
 
 ## Development
 
-CI runs Ruff linting, the full offline test suite (**999 passed**), and deterministic 3-track offline evaluation on every push to `main`.
+CI runs Ruff linting, the full offline test suite (**1,014 passed**), and deterministic 3-track offline evaluation on every push to `main`.
 
 ```bash
 uv run ruff check src tests

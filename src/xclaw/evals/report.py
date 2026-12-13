@@ -107,14 +107,30 @@ def render_triage(result: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
+def _low_judge_scores(row: dict) -> list[str]:
+    return [
+        f"{label} {_percent(score)}"
+        for field, label in (
+            ("faithfulness", "low faithfulness"),
+            ("answer_correctness", "low judge correctness"),
+        )
+        if (score := row.get(field)) is not None and score < 0.8
+    ]
+
+
 def render_rag(result: dict) -> str:
+    judge = result.get("judge_enabled", False)
+    workspace = result.get("corpus_source") == "workspace"
+    query_description = "use the same keyword rewrite"
+    if result["mode"] == "live" and (workspace or judge):
+        query_description = "search with the original question"
     lines = [
         "## Track B — Knowledge-base RAG",
         "",
         f"{result['questions']} questions, {result['indexed_chunks']} indexed chunks, "
         f"retrieval clock frozen at {result['as_of']}.",
         "",
-        "Single-hop strategies use the same keyword rewrite and return up to five distinct notes. "
+        f"Single-hop strategies {query_description} and return up to five distinct notes. "
         "Agentic RAG can fetch five notes per query and use up to ten for synthesis over two hops. "
         "Full-evidence recall uses the evidence passed to synthesis. Full evidence @5 controls "
         "for that larger budget. MRR uses the first gold rank in the available list.",
@@ -125,6 +141,16 @@ def render_rag(result: dict) -> str:
         "uses normalized phrase matches and measures a different property from citation validity.",
         "",
     ]
+    if judge:
+        lines.extend(
+            (
+                "LLM-as-a-Judge scores faithfulness to the retrieved excerpts and semantic "
+                "correctness against the expected facts.",
+                "",
+            )
+        )
+        if result["mode"] == "offline":
+            lines.extend(("The offline judge uses deterministic phrase matching.", ""))
     if result["mode"] == "offline":
         lines.extend(
             (
@@ -134,6 +160,7 @@ def render_rag(result: dict) -> str:
                 "",
             )
         )
+    judge_columns = " Faithfulness | Judge correctness |" if judge else ""
     for section in ("overall", *CATEGORIES):
         lines.extend(
             (
@@ -142,8 +169,8 @@ def render_rag(result: dict) -> str:
                 "| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | "
                 "Citation precision | Zero-hallucination citations | Key-fact coverage | "
                 "Avg hops | "
-                "Avg ms | Avg tokens |",
-                "| --- " + "| ---: " * 11 + "|",
+                "Avg ms | Avg tokens |" + judge_columns,
+                "| --- " + "| ---: " * (13 if judge else 11) + "|",
             )
         )
         for strategy, label in STRATEGIES.items():
@@ -168,6 +195,10 @@ def render_rag(result: dict) -> str:
                 _number(scores["latency_ms"]),
                 _number(scores["tokens"], 0),
             ]
+            if judge:
+                values.extend(
+                    _percent(scores.get(field)) for field in ("faithfulness", "answer_correctness")
+                )
             lines.append("| " + " | ".join(values) + " |")
         lines.append("")
     lines.extend(("### Bad-case inspection", ""))
@@ -183,7 +214,12 @@ def render_rag(result: dict) -> str:
         lines.append("")
         ranked = sorted(
             rows,
-            key=lambda row: (-len(row["missing_docs"]), -len(row["missing_facts"]), row["id"]),
+            key=lambda row: (
+                judge and not _low_judge_scores(row),
+                -len(row["missing_docs"]),
+                -len(row["missing_facts"]),
+                row["id"],
+            ),
         )
         for row in ranked[:3]:
             issues = []
@@ -195,7 +231,11 @@ def render_rag(result: dict) -> str:
                 issues.append("invalid IDs " + ", ".join(row["invalid_citations"]))
             if row["missing_citations"]:
                 issues.append("no verified citations")
+            if judge:
+                issues.extend(_low_judge_scores(row))
             if issues:
+                if judge and row.get("judge_reason"):
+                    issues.append("judge reason — " + row["judge_reason"].removesuffix("."))
                 lines.append(
                     f"- {row['id']} · {_text(row['question'])} — {_text(', '.join(issues))}."
                 )
@@ -242,15 +282,22 @@ def render_report(
     trajectory: "TrajectoryReport | None" = None,
 ) -> str:
     title = "# Xclaw benchmark\n\n"
-    if mode == "offline":
+    workspace = rag is not None and rag.get("corpus_source") == "workspace"
+    if mode == "offline" and workspace:
+        intro = (
+            "**Offline benchmark.** Real workspace corpus and local providers. "
+            "Wall-clock timings vary by machine. API spend was $0."
+        )
+    elif mode == "offline":
         intro = (
             "**Offline deterministic benchmark.** Fictional fixtures and local providers. "
             "Metrics and token estimates are reproducible. Wall-clock timings vary by machine. "
             "API spend was $0. No live benchmark was run."
         )
     else:
+        corpus = "Real workspace corpus" if workspace else "Fictional fixtures"
         intro = (
-            "**Live provider benchmark.** Fictional fixtures with configured model APIs. "
+            f"**Live provider benchmark.** {corpus} with configured model APIs. "
             "Provider behavior, usage, and wall-clock measurements can vary across runs."
         )
     sections = [intro]

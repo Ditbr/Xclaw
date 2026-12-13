@@ -1,6 +1,7 @@
 """Shared CLI for installed commands and standalone benchmark scripts."""
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -15,14 +16,45 @@ Sample = Annotated[int | None, typer.Option(min=1, help="Maximum examples per tr
 Output = Annotated[Path | None, typer.Option(dir_okay=False, help="Write Markdown to this path.")]
 
 
-def _run(track: str, mode: EvalMode, sample: int | None, output: Path | None) -> None:
+def _parse_as_of(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        date = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid --as-of value {value!r}. Use an ISO 8601 date or datetime."
+        ) from error
+    return date.replace(tzinfo=UTC) if date.tzinfo is None else date
+
+
+def _run(
+    track: str,
+    mode: EvalMode,
+    sample: int | None,
+    output: Path | None,
+    *,
+    db_path: Path | None = None,
+    questions_path: Path | None = None,
+    as_of: str | None = None,
+    judge: bool = False,
+) -> None:
     async def evaluate() -> str:
         from xclaw.evals.rag import run_rag_eval
         from xclaw.evals.report import render_report
         from xclaw.evals.triage import run_triage_eval
 
         triage = await run_triage_eval(mode, sample) if track in {"triage", "all"} else None
-        rag = await run_rag_eval(mode, sample) if track in {"rag", "all"} else None
+        rag = None
+        if track in {"rag", "all"}:
+            rag = await run_rag_eval(
+                mode,
+                sample,
+                db_path=db_path,
+                questions_path=questions_path,
+                as_of=_parse_as_of(as_of),
+                judge=judge,
+            )
         trajectory = None
         if track == "trajectory" or (track == "all" and mode == EvalMode.OFFLINE):
             from xclaw.evals.track_c import run_trajectory_eval
@@ -54,9 +86,27 @@ def triage(mode: Mode = EvalMode.OFFLINE, sample: Sample = None, output: Output 
 
 
 @app.command()
-def rag(mode: Mode = EvalMode.OFFLINE, sample: Sample = None, output: Output = None) -> None:
+def rag(
+    mode: Mode = EvalMode.OFFLINE,
+    sample: Sample = None,
+    output: Output = None,
+    db: Annotated[
+        Path | None, typer.Option(dir_okay=False, help="Read a workspace SQLite DB.")
+    ] = None,
+    questions: Annotated[
+        Path | None, typer.Option(dir_okay=False, help="Read benchmark questions from JSONL.")
+    ] = None,
+    as_of: Annotated[
+        str | None, typer.Option(help="Retrieval clock as an ISO 8601 date or datetime.")
+    ] = None,
+    judge: Annotated[
+        bool, typer.Option("--judge/--no-judge", help="Score answers with a judge.")
+    ] = False,
+) -> None:
     """Compare the four retrieval and answer strategies."""
-    _run("rag", mode, sample, output)
+    _run(
+        "rag", mode, sample, output, db_path=db, questions_path=questions, as_of=as_of, judge=judge
+    )
 
 
 @app.command()

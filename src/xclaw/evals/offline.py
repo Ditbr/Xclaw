@@ -1,4 +1,4 @@
-"""Text-only offline providers. They consume production prompts and no gold labels."""
+"""Text-only offline providers. Only the optional judge sees expected facts."""
 
 import json
 import re
@@ -9,7 +9,8 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from xclaw.agent.rag import HopAssessment, QueryPlan
-from xclaw.evals.common import token_estimate
+from xclaw.evals.common import fraction, token_estimate
+from xclaw.evals.rag import JudgeVerdict, _normalize
 from xclaw.pipeline.triage import TriageDecision
 from xclaw.storage.db import Database
 
@@ -245,6 +246,28 @@ def _triage(system: str, payload: dict) -> TriageDecision:
     )
 
 
+def _judge(payload: dict) -> JudgeVerdict:
+    answer = payload["answer"]
+    excerpts = [f" {_normalize(item['excerpt'])} " for item in payload["evidence"]]
+    claims = [
+        claim
+        for line in answer.splitlines()
+        if (claim := _normalize(re.sub(r"\s+\[[^\]]+\]$", "", line)))
+    ]
+    supported = sum(any(f" {claim} " in excerpt for excerpt in excerpts) for claim in claims)
+    normalized = f" {_normalize(answer)} "
+    facts = payload["expected_facts"]
+    covered = sum(f" {_normalize(fact)} " in normalized for fact in facts)
+    return JudgeVerdict(
+        faithfulness=fraction(supported, len(claims)),
+        answer_correctness=fraction(covered, len(facts)),
+        reason=(
+            f"Offline phrase matching found {supported} of {len(claims)} answer lines in the "
+            f"excerpts and {covered} of {len(facts)} expected facts in the answer."
+        ),
+    )
+
+
 class OfflineRouter:
     """Deterministic query decomposition, reflection, and extractive cited synthesis."""
 
@@ -267,6 +290,8 @@ class OfflineRouter:
         user = messages[-1]["content"]
         if schema is TriageDecision:
             result = _triage(messages[0]["content"], json.loads(user))
+        elif schema is JudgeVerdict:
+            result = _judge(json.loads(user))
         elif schema is QueryPlan:
             aspects = _aspects(user) or [user[:200]]
             result = QueryPlan(

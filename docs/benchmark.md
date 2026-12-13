@@ -168,3 +168,42 @@ Production Feishu routing, URL validation, scheduling, and agent tool calls run 
 | admin-guest-add-denied | Pass |
 | admin-guest-status | Pass |
 | admin-guest-list | Pass |
+
+---
+
+## Live production-corpus RAG evaluation (Real models + LLM-as-a-Judge)
+
+> **Run date**: `2026-12-13` · **Corpus**: 125 real production notes (`2,201` indexed chunks, `BAAI/bge-m3` embeddings, read-only SQLite WAL snapshot) · **Generator & Judge**: `deepseek-flash` (judge calls billed under isolated `judge-*` run IDs so strategy token/latency metrics remain unpolluted) · **Questions**: 18 bilingual queries (`6` single-hop, `6` multi-hop, `6` temporal evolution; 12 English + 6 Chinese cross-lingual queries over English arXiv, GitHub Releases, and blog notes) · **Clock**: `2026-12-13`.
+
+```bash
+uv run --no-sync xclaw eval rag --mode live \
+  --db data/xclaw.db \
+  --questions live_rag_eval.jsonl \
+  --as-of 2026-12-13 \
+  --judge \
+  --output live-rag-benchmark.md
+```
+
+### Overall (18 real-corpus bilingual questions)
+
+| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens | Faithfulness | Judge correctness |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naive Vector RAG | 18 | 97.2% | 0.917 | 91.7% | 91.7% | 94.4% | 94.4% | 75.9% | 1.00 | 11,424.5 | 2,827 | 99.6% | 91.2% |
+| BM25 Only | 18 | 94.4% | 0.861 | 91.7% | 91.7% | 88.9% | 88.9% | 52.3% | 1.00 | 8,164.0 | 2,522 | 96.8% | 64.8% |
+| Hybrid (RRF + Time Decay) | 18 | 97.2% | 0.872 | 91.7% | 91.7% | 100.0% | 100.0% | 57.9% | 1.00 | 12,587.5 | 2,930 | 99.6% | 71.1% |
+| **Agentic Multi-hop RAG** | 18 | **97.2%** | **0.972** | **100.0%** | 91.7% | **100.0%** | **100.0%** | **77.3%** | 1.83 | 25,516.6 | 8,498 | 98.1% | **97.1%** |
+
+### Breakdown by category (Judge correctness / Full evidence / Citation validity)
+
+| Category (N=6 each) | Naive Vector | BM25 Only | Hybrid (RRF + Decay) | Agentic Multi-hop |
+| --- | :---: | :---: | :---: | :---: |
+| **Single hop** (Judge correctness / Citations) | 95.0% / 83.3% | 79.3% / 83.3% | 81.7% / 100.0% | **96.7%** / **100.0%** |
+| **Multi hop** (Judge correctness / Full evidence) | 89.2% / 100.0% | 51.7% / 100.0% | 54.2% / 100.0% | **95.3%** / **100.0%** |
+| **Temporal evolution** (Judge correctness / Full evidence) | 89.5% / 83.3% | 63.3% / 83.3% | 77.5% / 83.3% | **99.2%** / **100.0%** |
+
+### Key findings & real bad-case analysis
+
+1. **Doc-level recall hides chunk fragmentation (`live-09`, `live-17`)**: On real multi-chunk notes (`2,201` chunks across 125 notes), single-hop `BM25 Only` and `Hybrid` achieved `91.7%–100%` doc-level recall, yet their LLM-as-a-Judge correctness dropped to **64.8%** and **71.1%**. Bad-case inspection showed BM25 frequently matched YAML frontmatter/header chunks (`chunk_index=0`), supplying title-level excerpts that lacked technical details; the generator stayed faithful (`96.8%–99.6%`) and reported insufficient evidence. **Agentic Multi-hop RAG** detected the gap on hop 1, invoked `inspect_doc_ids` to read the full notes on hop 2, and lifted correctness to **97.1%** (`99.2%` on temporal evolution) with **100.0%** full-evidence recall and **100.0%** zero-hallucination citations.
+2. **Cross-lingual & long-horizon temporal resilience (`live-18`)**: On a Chinese query comparing April 2025 `Qwen3` against July 2025 `Qwen3-Coder` (~17 months old relative to the `2026-12-13` clock), `BM25 Only` missed both gold notes (`15.0%` correctness) due to CJK-to-English lexical mismatch, and single-hop `Hybrid` missed `Qwen3-Coder` under recency decay (`70.0%`). `Agentic Multi-hop RAG` issued targeted bilingual sub-queries and recovered both notes (`100%` evidence, `99.2%` temporal correctness).
+3. **Why LLM-as-a-Judge complements exact phrase matching (`live-07`, `live-11`)**: Exact English substring `Key-fact coverage` scored only `77.3%` for Agentic RAG because Chinese/paraphrased answers expressed terms such as `"prefix tree"` as `"前缀树"` or `"Model Runner V1 is removed"` as `"Model Runner V1 was removed"`. Semantic LLM-as-a-Judge correctly graded those responses at **97.1%** correctness while still catching genuine omissions (e.g., omitting `1,800 problems` in `live-12`).
+4. **Latency/cost trade-off & concrete next optimization**: Single-hop `Naive Vector RAG` (`BAAI/bge-m3`) offers a strong fast path (**91.2%** correctness, **99.6%** faithfulness, `11.4 s`, `2,827` tokens), whereas `Agentic Multi-hop RAG` invests ~`2.2x` latency / `3.0x` tokens (`25.5 s`, `8,498` tokens) to guarantee `100%` full-evidence recall, `100%` citation validity, and `97.1%` correctness on complex multi-hop and temporal queries. As a direct takeaway from the BM25/Hybrid bad cases, stripping YAML frontmatter before chunk indexing (or adding parent-chunk expansion) is the highest-leverage next step to lift single-hop Hybrid without incurring multi-hop latency.
