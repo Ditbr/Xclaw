@@ -356,6 +356,7 @@ def _empty_trace_summary() -> dict[str, Any]:
         tokens_total=0, cost_usd_total=0.0, p95_latency_ms_total=None,
         interactive_calls_24h=0, interactive_p95_latency_ms_24h=None,
         pipeline_calls_24h=0, pipeline_p95_latency_ms_24h=None,
+        batch_calls_24h=0, batch_p95_latency_ms_24h=None,
     )
 
 
@@ -521,11 +522,22 @@ def bot_analytics(
     return {"bots": list(bots.values()), "summary": summary, **activity}
 
 
-_LATENCY_CATEGORY = """
-    CASE WHEN run_id GLOB 'chat-*' OR run_id GLOB 'edit-*' OR run_id GLOB 'vision-*'
-              OR span_name = 'llm.stream' THEN 'interactive'
-         WHEN span_name != 'llm.embed' THEN 'pipeline' END
-"""
+def _latency_category(conn: Connection, source: str) -> str:
+    weekly = f"{source}.run_id GLOB 'weekly-*'"
+    if {"run_id", "pipeline_type"} <= _columns(conn, "pipeline_runs"):
+        weekly += f""" OR EXISTS (
+            SELECT 1 FROM pipeline_runs pr
+            WHERE pr.run_id = {source}.run_id AND pr.pipeline_type = 'weekly'
+        )"""
+    return f"""
+        CASE WHEN {source}.run_id GLOB 'chat-*' OR {source}.run_id GLOB 'edit-*'
+                  OR {source}.run_id GLOB 'vision-*' OR {source}.span_name = 'llm.stream'
+             THEN 'interactive'
+             WHEN ({weekly}) AND {source}.span_name != 'llm.embed' THEN 'batch'
+             WHEN {source}.span_name != 'llm.embed' THEN 'pipeline' END
+    """
+
+
 _RECENT = "julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now)"
 _LATENCY_SAMPLE = f"status = 'ok' AND latency_ms IS NOT NULL AND {_RECENT}"
 
@@ -533,10 +545,11 @@ _LATENCY_SAMPLE = f"status = 'ok' AND latency_ms IS NOT NULL AND {_RECENT}"
 def _llm_latency_breakdown(
     conn: Connection, windows: dict[str, str], source: str,
 ) -> dict[str, Any]:
+    category = _latency_category(conn, "trace")
     row = conn.execute(f"""
         WITH samples AS (
-            SELECT latency_ms, {_LATENCY_CATEGORY} AS category
-            FROM {source} WHERE {_LATENCY_SAMPLE}
+            SELECT latency_ms, {category} AS category
+            FROM {source} AS trace WHERE {_LATENCY_SAMPLE}
         ), ranked AS (
             SELECT category, latency_ms,
                    ROW_NUMBER() OVER (PARTITION BY category ORDER BY latency_ms) AS rank,
@@ -550,7 +563,11 @@ def _llm_latency_breakdown(
                COUNT(*) FILTER (WHERE category = 'pipeline') AS pipeline_calls_24h,
                MAX(latency_ms) FILTER (
                    WHERE category = 'pipeline' AND rank = (95 * n + 99) / 100
-               ) AS pipeline_p95_latency_ms_24h
+               ) AS pipeline_p95_latency_ms_24h,
+               COUNT(*) FILTER (WHERE category = 'batch') AS batch_calls_24h,
+               MAX(latency_ms) FILTER (
+                   WHERE category = 'batch' AND rank = (95 * n + 99) / 100
+               ) AS batch_p95_latency_ms_24h
         FROM ranked
     """, windows).fetchone()
     return dict(row)
@@ -770,11 +787,12 @@ def diagnostic_traces(
         if channel is not None:
             where = f"status != 'ok' AND ({_TRACE_CHANNEL}) = :channel"
         elif latency is not None:
-            where = f"{_LATENCY_SAMPLE} AND ({_LATENCY_CATEGORY}) = :latency"
+            category = _latency_category(conn, "trace")
+            where = f"{_LATENCY_SAMPLE} AND ({category}) = :latency"
             order = "latency_ms DESC, " + order
         rows = conn.execute(f"""
             SELECT created_at, run_id, span_name, model, status, latency_ms, meta_json
-            FROM {source} WHERE {where} ORDER BY {order} LIMIT 15
+            FROM {source} AS trace WHERE {where} ORDER BY {order} LIMIT 15
         """, {**_windows(now), "channel": channel, "latency": latency})
         return [_trace_evidence(row) for row in rows]
 

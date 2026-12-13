@@ -1057,9 +1057,28 @@ def test_monitoring_queries_on_older_database(db, settings):
     llm = queries.llm_analytics(db, now=NOW)
     assert llm["summary"]["calls_total"] == 0 and llm["by_model"] == llm["recent_errors"] == []
     assert llm["summary"]["interactive_calls_24h"] == llm["summary"]["pipeline_calls_24h"] == 0
+    assert llm["summary"]["batch_calls_24h"] == 0
     assert llm["summary"]["interactive_p95_latency_ms_24h"] is None
     assert llm["summary"]["pipeline_p95_latency_ms_24h"] is None
+    assert llm["summary"]["batch_p95_latency_ms_24h"] is None
     assert len(llm["daily_7d"]) == 7
+
+
+@pytest.mark.parametrize("runs_schema", [None, "run_id TEXT", "pipeline_type TEXT"])
+def test_latency_queries_on_older_pipeline_runs_schema(db, runs_schema: str | None):
+    trace(db, "weekly-prefixed", NOW, 299_000)
+    trace(db, "pipeline-test", NOW, 1_000)
+    with db.connect() as conn:
+        conn.execute("DROP TABLE pipeline_runs")
+        if runs_schema is not None:
+            conn.execute(f"CREATE TABLE pipeline_runs ({runs_schema})")
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert (summary["batch_calls_24h"], summary["batch_p95_latency_ms_24h"]) == (1, 299_000)
+    assert (summary["pipeline_calls_24h"], summary["pipeline_p95_latency_ms_24h"]) == (1, 1_000)
+    [batch] = queries.diagnostic_traces(db, NOW, latency="batch")
+    [pipeline] = queries.diagnostic_traces(db, NOW, latency="pipeline")
+    assert batch["run_id"] == "weekly-prefixed" and pipeline["run_id"] == "pipeline-test"
 
 
 def test_llm_analytics_rollups_percentiles_and_redacted_errors(db):
@@ -1753,6 +1772,7 @@ def test_diagnostic_detail_llm_windows_and_rankings(detail_client, db, settings)
         assert fields["实时对话调用次数"] == "20"
         assert fields["后台流水线调用次数"] == "18"
         assert fields["失败次数"] == "17"
+        assert "批处理/周报调用次数" not in fields and "批处理/周报 p95 (ms)" not in fields
         rows = data["sections"][-1]["rows"]
         assert len(rows) == 15
         if key == "llm_errors":
@@ -1765,6 +1785,44 @@ def test_diagnostic_detail_llm_windows_and_rankings(detail_client, db, settings)
             expected = [400, 300, 250, *range(16, 4, -1)] if chat else [600, *range(116, 102, -1)]
             assert [r["latency_ms"] for r in rows] == expected
             assert all(r["status"] == "ok" for r in rows)
+
+
+@pytest.mark.parametrize("pipeline_latency", [1_000, None])
+def test_diagnostic_detail_isolates_weekly_batch_latency(
+    detail_client, db, pipeline_latency: int | None,
+):
+    db.record_pipeline_run("legacy-run-id", "weekly", "completed")
+    trace(db, "legacy-run-id", NOW, 299_000)
+    trace(db, "weekly-prefixed", NOW, 240_000)
+    trace(db, "weekly-prefixed", NOW, 400_000, span="llm.embed")
+    trace(db, "weekly-prefixed", NOW, 500_000, status="error")
+    trace(db, "weekly-older", NOW - timedelta(days=2), 600_000)
+    trace(db, "weekly-stream", NOW, 2_000, span="llm.stream")
+    has_pipeline = pipeline_latency is not None
+    if has_pipeline:
+        trace(db, "pipeline-test", NOW, pipeline_latency)
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert summary["p95_latency_ms_24h"] == 400_000
+    assert (summary["batch_calls_24h"], summary["batch_p95_latency_ms_24h"]) == (2, 299_000)
+    assert summary["interactive_calls_24h"] == 1
+    assert summary["interactive_p95_latency_ms_24h"] == 2_000
+    assert summary["pipeline_p95_latency_ms_24h"] == pipeline_latency
+    assert summary["pipeline_calls_24h"] == int(has_pipeline)
+
+    batch = queries.diagnostic_traces(db, NOW, latency="batch")
+    assert [(row["run_id"], row["latency_ms"]) for row in batch] == [
+        ("legacy-run-id", 299_000), ("weekly-prefixed", 240_000),
+    ]
+    pipeline = queries.diagnostic_traces(db, NOW, latency="pipeline")
+    assert [row["run_id"] for row in pipeline] == (["pipeline-test"] if has_pipeline else [])
+
+    data = detail(detail_client, "llm_latency", "analytics")
+    assert data["check"]["severity"] == ("passed" if has_pipeline else "skipped")
+    assert data["sections"][-1]["rows"] == pipeline
+    fields = kv_fields(data)
+    assert fields["批处理/周报调用次数"] == "2"
+    assert float(fields["批处理/周报 p95 (ms)"]) == 299_000
 
 
 def test_diagnostic_detail_run_order_checkpoints_and_resume(detail_client, db):

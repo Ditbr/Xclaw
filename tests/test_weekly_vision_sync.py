@@ -55,15 +55,23 @@ def runtime(tmp_path, monkeypatch):
     return db, MarkdownVault(settings.vault_dir), settings
 
 
-def save_note(db, doc_id, created_at, tier=DocumentTier.NOTE):
+def save_note(
+    db: Database,
+    doc_id: str,
+    created_at: datetime,
+    tier: DocumentTier = DocumentTier.NOTE,
+    *,
+    summary: str = "Replay offsets",
+    body_markdown: str = "Replay details",
+) -> DocumentRecord:
     doc = DocumentRecord(
         doc_id=doc_id,
         doc_tier=tier,
         title=f"Replay {doc_id}",
         source_type="rss",
         source_url="https://example.test/",
-        summary="Replay offsets",
-        body_markdown="Replay details",
+        summary=summary,
+        body_markdown=body_markdown,
         vault_path=f"notes/{doc_id}.md",
         created_at=created_at,
     )
@@ -102,6 +110,8 @@ async def test_weekly_empty_window_is_a_noop(runtime):
     router.complete_structured.assert_not_awaited()
     embedder.embed.assert_not_awaited()
     assert list((vault.vault_dir / "digests").iterdir()) == []
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pipeline_runs").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("days", [0, 91])
@@ -112,7 +122,10 @@ async def test_weekly_rejects_invalid_window(runtime, days):
 
 async def test_weekly_clusters_recent_notes_and_indexes_digest(runtime):
     db, vault, settings = runtime
-    old = save_note(db, "note-old", NOW - timedelta(days=7))
+    old = save_note(
+        db, "note-old", NOW - timedelta(days=7),
+        summary="摘要" * 400, body_markdown="笔记正文" * 400,
+    )
     new = save_note(db, "note-new", NOW - timedelta(days=1))
     save_note(db, "too-old", old.created_at - timedelta(microseconds=1))
     save_note(db, "inbox", NOW, DocumentTier.INBOX)
@@ -132,10 +145,12 @@ async def test_weekly_clusters_recent_notes_and_indexes_digest(runtime):
 
     (messages, schema), options = router.complete_structured.await_args
     assert "跨笔记聚类" in messages[0]["content"]
-    assert [note["doc_id"] for note in json.loads(messages[1]["content"])] == [
-        "note-new",
-        "note-old",
-    ]
+    sources = json.loads(messages[1]["content"])
+    assert [source["doc_id"] for source in sources] == ["note-new", "note-old"]
+    assert sources[1] == {
+        "doc_id": old.doc_id, "title": old.title, "created_at": old.created_at.isoformat(),
+        "summary": old.summary[:600], "excerpt": old.body_markdown[:1400],
+    }
     assert schema is weekly.WeeklySynthesisOutput
     assert options == {
         "tier": "strong",
@@ -144,7 +159,10 @@ async def test_weekly_clusters_recent_notes_and_indexes_digest(runtime):
     }
 
     doc = result.digest
-    assert doc.doc_id == f"weekly-2026w01-{result.run_id[:6]}"
+    assert result.run_id.startswith("weekly-")
+    suffix = result.run_id.removeprefix("weekly-")
+    assert len(suffix) == 12
+    assert doc.doc_id == f"weekly-2026w01-{suffix[:6]}"
     assert doc.doc_tier == DocumentTier.DIGEST
     assert doc.vault_path == f"digests/{doc.doc_id}.md"
     assert result.note_count == 2 and result.days == 7
@@ -158,6 +176,104 @@ async def test_weekly_clusters_recent_notes_and_indexes_digest(runtime):
     assert result.indexed_vectors > 0
     assert embedder.embed.await_args.kwargs["run_id"] == result.run_id
     assert overview(db, settings.embed_model)["vector_coverage"] == 1.0
+    run = db.get_pipeline_run(result.run_id)
+    assert run["pipeline_type"] == "weekly" and run["status"] == "completed"
+    assert run["finished_at"] is not None and run["error"] is None
+    assert json.loads(run["stats_json"]) == {
+        "days": 7, "note_count": 2, "doc_id": doc.doc_id, "indexed_vectors": result.indexed_vectors,
+    }
+
+
+@pytest.mark.parametrize("stage", ["synthesis", "indexing"])
+async def test_weekly_records_failed_run_and_reraises(runtime, stage: str):
+    db, vault, settings = runtime
+    save_note(db, "note-new", NOW)
+    router = weekly_router()
+    embedder = SimpleNamespace(embed=AsyncMock())
+    failure = RuntimeError(f"Weekly {stage} failed")
+
+    def fail(*_args, run_id: str, **_kwargs) -> None:
+        run = db.get_pipeline_run(run_id)
+        assert run["pipeline_type"] == "weekly" and run["status"] == "running"
+        assert run["finished_at"] is None
+        raise failure
+
+    call = router.complete_structured if stage == "synthesis" else embedder.embed
+    call.side_effect = fail
+    with pytest.raises(RuntimeError, match=str(failure)) as caught:
+        await weekly.run_weekly_synthesis(
+            db, vault, settings, now=NOW, days=3, router=router, embed_provider=embedder,
+        )
+
+    assert caught.value is failure
+    run = db.get_pipeline_run(call.await_args.kwargs["run_id"])
+    assert run["pipeline_type"] == "weekly" and run["status"] == "failed"
+    assert run["finished_at"] is not None and run["error"] == str(failure)
+    assert json.loads(run["stats_json"]) == {"days": 3, "note_count": 1}
+
+
+@pytest.mark.parametrize(("note_count", "trim_summary"), [(20, False), (60, True)])
+async def test_weekly_input_budget_preserves_all_sources(
+    runtime, note_count: int, trim_summary: bool,
+):
+    db, vault, settings = runtime
+    summary = '摘要 "引用" \\ 行\n' * 70
+    excerpt = '正文\t"片段" \\ 换行\n' * 170
+    notes = {
+        f"note-{i}": save_note(db, f"note-{i}", NOW, summary=summary, body_markdown=excerpt)
+        for i in range(note_count)
+    }
+    router = weekly_router()
+    embedder = SimpleNamespace(
+        embed=AsyncMock(side_effect=lambda texts, **_: [[1.0, 0.0] for _ in texts])
+    )
+    result = await weekly.run_weekly_synthesis(
+        db, vault, settings, now=NOW, router=router, embed_provider=embedder,
+    )
+
+    (messages, _), _ = router.complete_structured.await_args
+    content = messages[1]["content"]
+    assert len(content) <= 24_000
+    assert len(content) < note_count * (600 + 1400)
+    sources = json.loads(content)
+    assert len(sources) == result.note_count == note_count
+    assert {source["doc_id"] for source in sources} == notes.keys()
+    [summary_length] = {len(source["summary"]) for source in sources}
+    [excerpt_length] = {len(source["excerpt"]) for source in sources}
+    if trim_summary:
+        assert 120 <= summary_length < 600 and excerpt_length == 0
+    else:
+        assert summary_length == 600 and 0 < excerpt_length < 1400
+    for source in sources:
+        note = notes[source["doc_id"]]
+        assert source == {
+            "doc_id": note.doc_id, "title": note.title, "created_at": note.created_at.isoformat(),
+            "summary": summary[:summary_length], "excerpt": excerpt[:excerpt_length],
+        }
+
+
+def test_weekly_input_budget_preserves_minimum_summaries_when_over_budget(runtime):
+    db, _, _ = runtime
+    summary = '摘要 "引用" \\ 行\n' * 70
+    excerpt = '正文\t"片段" \\ 换行\n' * 170
+    notes = [
+        save_note(db, f"note-{i}", NOW, summary=summary, body_markdown=excerpt)
+        for i in range(120)
+    ]
+
+    content = weekly._build_source_payload(notes)
+
+    assert len(content) > weekly._WEEKLY_INPUT_CHAR_BUDGET
+    assert json.loads(content) == [
+        {
+            "doc_id": note.doc_id,
+            "title": note.title,
+            "created_at": note.created_at.isoformat(),
+            "summary": summary[:weekly._MIN_SUMMARY_CHARS],
+            "excerpt": "",
+        }
+        for note in notes
+    ]
 
 
 def test_weekly_cli_empty_then_publish_with_configured_embeddings_and_feishu(runtime, monkeypatch):

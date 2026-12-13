@@ -435,6 +435,11 @@ def _llm_evidence(
         "后台流水线 p95 (ms)": metrics["pipeline_p95_latency_ms_24h"],
         "后台流水线警告阈值 (ms)": settings.dashboard_llm_p95_warning_ms,
     })
+    if metrics.get("batch_calls_24h", 0) > 0:
+        fields.update({
+            "批处理/周报调用次数": metrics["batch_calls_24h"],
+            "批处理/周报 p95 (ms)": metrics.get("batch_p95_latency_ms_24h"),
+        })
     latency = {"llm_chat_latency": "interactive", "llm_latency": "pipeline"}.get(check["id"])
     if latency:
         details = check["details"]
