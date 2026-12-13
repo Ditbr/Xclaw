@@ -21,7 +21,12 @@ from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.evals.cli import app as eval_app
 from xclaw.llm.embeddings import configured_embeddings
-from xclaw.storage.backup import create_workspace_backup
+from xclaw.storage.backup import (
+    BackupSyncResult,
+    create_workspace_backup,
+    decrypt_backup_archive,
+    sync_backup_git,
+)
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, index_document_chunks
 from xclaw.storage.vault import MarkdownVault
@@ -116,10 +121,30 @@ def backup(
         Path | None, typer.Option(help="Archive directory (default: data directory / backups).")
     ] = None,
     keep: Annotated[int, typer.Option(min=1, help="Number of backups to retain.")] = 7,
+    prune: Annotated[
+        bool,
+        typer.Option(
+            "--prune/--no-prune", help="Prune expired checkpoints and traces before snapshotting."
+        ),
+    ] = True,
+    sync_offsite: Annotated[
+        bool,
+        typer.Option(
+            "--sync-offsite", help="Push the new archive to the configured backup Git branch."
+        ),
+    ] = False,
 ) -> None:
     """Back up the live SQLite database and Markdown vault."""
+    checkpoints_deleted = traces_deleted = 0
     with _pipeline_errors():
         settings = Settings()
+        if prune and settings.db_path.is_file():
+            deleted = Database(settings.db_path).prune_telemetry(
+                checkpoint_retention_days=settings.checkpoint_retention_days,
+                trace_retention_days=settings.trace_retention_days,
+            )
+            checkpoints_deleted = deleted["checkpoints_deleted"]
+            traces_deleted = deleted["traces_deleted"]
         result = create_workspace_backup(
             settings.db_path,
             settings.vault_dir,
@@ -130,6 +155,74 @@ def backup(
     console.print(f"Database size: {result.db_size_bytes:,} bytes")
     console.print(f"Vault files: {result.vault_files}")
     console.print(f"Pruned archives: {len(result.pruned)}")
+    if checkpoints_deleted or traces_deleted:
+        console.print(
+            f"Pruned telemetry: {checkpoints_deleted} checkpoints, {traces_deleted} traces"
+        )
+    if sync_offsite:
+        with _pipeline_errors():
+            synced = sync_backup_git(
+                result.archive_path.parent,
+                remote_url=settings.backup_git_remote,
+                branch=settings.backup_git_branch,
+                passphrase=settings.backup_passphrase,
+                archive_path=result.archive_path,
+            )
+        _print_backup_sync(synced)
+
+
+def _print_backup_sync(result: BackupSyncResult) -> None:
+    encryption = "encrypted" if result.encrypted else "unencrypted"
+    console.print(
+        f"Payload: {result.payload_name} ({result.payload_size_bytes:,} bytes, {encryption})"
+    )
+    console.print(f"Commit: {result.commit_sha}")
+    label = "Dry run for branch" if result.dry_run else "Synced branch"
+    console.print(f"{label}: {result.branch}", markup=False, soft_wrap=True)
+
+
+@app.command()
+def sync_backup(
+    backup_dir: Annotated[
+        Path | None, typer.Option(help="Backup directory (default: data directory / backups).")
+    ] = None,
+    archive: Annotated[Path | None, typer.Option(help="Archive to sync (default: newest).")] = None,
+    remote: Annotated[str | None, typer.Option(help="Override the configured Git remote.")] = None,
+    branch: Annotated[str | None, typer.Option(help="Override the configured Git branch.")] = None,
+    allow_unencrypted: Annotated[bool, typer.Option("--allow-unencrypted")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Prepare a snapshot without pushing.")
+    ] = False,
+) -> None:
+    """Sync a workspace archive to a dedicated Git branch."""
+    with _pipeline_errors():
+        settings = Settings()
+        result = sync_backup_git(
+            backup_dir if backup_dir is not None else settings.data_dir / "backups",
+            remote_url=remote if remote is not None else settings.backup_git_remote,
+            branch=branch if branch is not None else settings.backup_git_branch,
+            passphrase=settings.backup_passphrase,
+            archive_path=archive,
+            allow_unencrypted=allow_unencrypted,
+            dry_run=dry_run,
+        )
+    console.print(f"Archive: {result.archive_path.resolve()}", markup=False, soft_wrap=True)
+    _print_backup_sync(result)
+
+
+@app.command()
+def decrypt_backup(
+    source: Path,
+    output: Annotated[Path, typer.Option("--output", "-o", help="Destination .tar.gz path.")],
+) -> None:
+    """Decrypt an off-site backup archive."""
+    with _pipeline_errors():
+        settings = Settings()
+        if not settings.backup_passphrase.strip():
+            raise ValueError("Configure XCLAW_BACKUP_PASSPHRASE in .env to decrypt backups.")
+        sha256 = decrypt_backup_archive(source, output, settings.backup_passphrase)
+    console.print(f"Archive: {output.resolve()}", markup=False, soft_wrap=True)
+    console.print(f"SHA-256: {sha256}")
 
 
 @app.command()

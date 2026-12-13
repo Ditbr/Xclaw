@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
+import tarfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
@@ -106,6 +109,81 @@ def test_cli_backup(tmp_path: Path, monkeypatch) -> None:
     invalid = runner.invoke(app, ["backup", "--keep", "0"])
     assert invalid.exit_code == 2
     assert "Invalid value for '--keep'" in invalid.output
+
+
+def test_cli_backup_prunes_before_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xclaw.storage.db import Database
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setenv("XCLAW_CHECKPOINT_RETENTION_DAYS", "2")
+    monkeypatch.setenv("XCLAW_TRACE_RETENTION_DAYS", "3")
+    db = Database(tmp_path / "data" / "xclaw.db")
+    db.init_schema()
+    db.record_pipeline_run("expired", "digest", "completed", initial_checkpoint=("collect", {}))
+    with db.connect() as conn:
+        stamp = (datetime.now(UTC) - timedelta(days=4)).isoformat()
+        conn.execute("UPDATE checkpoints SET created_at = ?", (stamp,))
+        conn.execute("INSERT INTO traces (span_name, created_at) VALUES ('expired', ?)", (stamp,))
+
+    untouched = runner.invoke(app, ["backup", "--no-prune"])
+    assert untouched.exit_code == 0, untouched.output
+    assert "Pruned telemetry" not in untouched.output
+    assert db.load_checkpoints("expired")
+
+    result = runner.invoke(app, ["backup", "--prune", "--keep", "1"])
+    assert result.exit_code == 0, result.output
+    assert "Pruned telemetry: 1 checkpoints, 1 traces" in result.output
+    [archive] = (db.db_path.parent / "backups").glob("*.tar.gz")
+    restored = tmp_path / "snapshot.db"
+    with tarfile.open(archive) as snapshot:
+        restored.write_bytes(snapshot.extractfile("data/xclaw.db").read())
+    with Database(restored, read_only=True).connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM traces").fetchone()[0] == 0
+
+
+def test_cli_sync_and_decrypt_backups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xclaw.storage.db import Database
+
+    data_dir = tmp_path / "data"
+    backup_dir = data_dir / "backups"
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XCLAW_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("XCLAW_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setenv("XCLAW_BACKUP_GIT_REMOTE", str(remote))
+    monkeypatch.setenv("XCLAW_BACKUP_GIT_BRANCH", "snapshots")
+    monkeypatch.setenv("XCLAW_BACKUP_PASSPHRASE", uuid4().hex)
+    Database(data_dir / "xclaw.db").init_schema()
+
+    backed_up = runner.invoke(app, ["backup", "--sync-offsite"])
+    assert backed_up.exit_code == 0, backed_up.output
+    assert "Synced branch: snapshots" in backed_up.output
+    [archive] = backup_dir.glob("*.tar.gz")
+
+    synced = runner.invoke(app, [
+        "sync-backup", "--backup-dir", str(backup_dir), "--archive", str(archive),
+        "--remote", str(remote), "--branch", "backup",
+    ])
+    assert synced.exit_code == 0, synced.output
+    assert "Synced branch: backup" in synced.output
+    assert "Payload: xclaw-backup.tar.gz.enc" in synced.output
+    dry_run = runner.invoke(app, ["sync-backup", "--dry-run"])
+    assert dry_run.exit_code == 0, dry_run.output
+    assert "Dry run for branch: snapshots" in dry_run.output
+
+    payload = tmp_path / "download.enc"
+    payload.write_bytes(subprocess.check_output([
+        "git", "-C", str(remote), "show", "refs/heads/backup:xclaw-backup.tar.gz.enc",
+    ]))
+    restored = tmp_path / "restored.tar.gz"
+    decrypted = runner.invoke(app, ["decrypt-backup", str(payload), "-o", str(restored)])
+    assert decrypted.exit_code == 0, decrypted.output
+    assert "SHA-256:" in decrypted.output
+    assert restored.read_bytes() == archive.read_bytes()
 
 
 @pytest.mark.parametrize(

@@ -141,6 +141,24 @@ docker compose exec -T dashboard xclaw backup --keep 7
 
 On a local install, run `uv run --no-sync xclaw backup --keep 7`. The CLI takes a WAL-safe snapshot with SQLite's Backup API, runs `PRAGMA quick_check`, and archives that snapshot with the Vault. The default destination is `data/backups/`, with the latest seven archives retained. Use `--output-dir` to choose another writable location. Quiesce workspace writers first if you need SQLite and Vault contents from the same point in time.
 
+Completed heartbeat and digest runs prune checkpoints older than `XCLAW_CHECKPOINT_RETENTION_DAYS` (14 days) and traces older than `XCLAW_TRACE_RETENTION_DAYS` (90 days). Active runs retain their telemetry, and the latest resumable run retains its checkpoints. Set either retention period to `0` to disable its pruning. `xclaw backup` also prunes before snapshotting, with `--no-prune` available for a single backup.
+
+For off-site disaster recovery, run the CLI from a host with Git, OpenSSL with PBKDF2 support, and access to a dedicated backup branch. Set the following values in the local `.env` and supply a strong `XCLAW_BACKUP_PASSPHRASE`. Keep the passphrase in a separate recovery location.
+
+```dotenv
+XCLAW_BACKUP_GIT_REMOTE=git@example.com:owner/vault.git
+XCLAW_BACKUP_GIT_BRANCH=backup
+```
+
+`xclaw sync-backup` uploads the latest local archive. Add `--archive` to select another archive, or `--dry-run` to prepare the Git snapshot without pushing. Use `xclaw backup --sync-offsite` to upload immediately after creating an archive. Each upload force-replaces the dedicated branch with a single root commit containing the encrypted archive and its SHA-256 checksums.
+
+To recover the off-site archive, clone the backup branch and run the following from the Xclaw workspace with the original passphrase configured. Compare the printed SHA-256 with `plaintext_sha256` in the cloned `manifest.json` before restoring.
+
+```bash
+git clone --branch backup --single-branch git@example.com:owner/vault.git recovery
+xclaw decrypt-backup recovery/xclaw-backup.tar.gz.enc -o recovered.tar.gz
+```
+
 To restore, stop all workspace processes and move the existing `data/` and `vault/` aside as a rollback copy. Extract the archive at the project root so the snapshot lands at `data/xclaw.db` with no stale WAL sidecars. Restore directory ownership and permissions, run `sqlite3 data/xclaw.db 'PRAGMA quick_check;'`, and restart with the usual Compose profiles. Confirm notes and a known run are visible. Keep a separate protected copy of configuration and credentials. [SQLite Backup API](https://www.sqlite.org/backup.html)
 
 ## Schedule a weekly Feishu report

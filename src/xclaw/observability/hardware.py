@@ -1,5 +1,6 @@
 """Read-only host and workspace measurements."""
 
+import json
 import os
 import platform
 import re
@@ -18,11 +19,13 @@ from time import monotonic
 from typing import Any
 
 from xclaw.config import Settings
-from xclaw.observability.runtime import process_rss_mb, utc_now
+from xclaw.observability.runtime import parse_timestamp, process_rss_mb, sanitize_error, utc_now
+from xclaw.storage.backup import OFFSITE_STATUS_FILENAME
 
 _BACKUP_PATTERN = "xclaw-backup-*.tar.gz"
 _MIB = 1024 ** 2
 _GIB = 1024 ** 3
+_MAX_STATUS_BYTES = 64 * 1024
 
 
 def _percent(used: float | None, total: float | None) -> float | None:
@@ -169,6 +172,48 @@ def workspace_file_details(settings: Settings, *, backups: bool) -> list[dict[st
     ]
 
 
+def _offsite_backup_status(directory: Path) -> dict[str, Any] | None:
+    path = directory / OFFSITE_STATUS_FILENAME
+    if directory.is_symlink() or _regular_file(path) is None:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if not S_ISREG(info.st_mode) or info.st_size > _MAX_STATUS_BYTES:
+                return None
+            data = file.read(_MAX_STATUS_BYTES + 1)
+        if len(data) > _MAX_STATUS_BYTES:
+            return None
+        status = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(status, dict) or not isinstance(status.get("ok"), bool):
+        return None
+
+    def text(key: str, limit: int = 255) -> str | None:
+        value = status.get(key)
+        return value if isinstance(value, str) and 0 < len(value) <= limit else None
+
+    synced_at = parse_timestamp(text("synced_at", 64))
+    commit = text("commit_sha", 64)
+    if commit and not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", commit):
+        commit = None
+    encrypted = status.get("encrypted")
+    payload_size = status.get("payload_size_bytes")
+    return {
+        "ok": status["ok"],
+        "synced_at": synced_at.isoformat() if synced_at else None,
+        "archive_name": text("archive_name"),
+        "branch": text("branch"),
+        "commit_sha": commit,
+        "encrypted": encrypted if isinstance(encrypted, bool) else None,
+        "payload_size_mb": round(payload_size / _MIB, 2)
+        if type(payload_size) is int and 0 <= payload_size < 2 ** 63 else None,
+        "error": sanitize_error(text("error", 4096)),
+    }
+
+
 def collect_workspace_storage(settings: Settings, now: datetime | None = None) -> dict[str, Any]:
     def size_mb(size: int) -> float:
         return round(size / _MIB, 2)
@@ -198,7 +243,8 @@ def collect_workspace_storage(settings: Settings, now: datetime | None = None) -
     backups_size = backups_count = 0
     latest_name = None
     latest_mtime = None
-    for file, info in _files(data_dir / "backups"):
+    backup_dir = data_dir / "backups"
+    for file, info in _files(backup_dir):
         if not file.match(_BACKUP_PATTERN):
             continue
         backups_count += 1
@@ -219,6 +265,7 @@ def collect_workspace_storage(settings: Settings, now: datetime | None = None) -
         "latest_backup_at": latest_at.isoformat() if latest_at else None,
         "latest_backup_age_hours": max(0.0, (utc_now(now) - latest_at).total_seconds() / 3600)
         if latest_at else None,
+        "offsite_backup": _offsite_backup_status(backup_dir),
         "tool_outputs_size_mb": size_mb(tool_size), "tool_outputs_count": tool_count,
     }
 

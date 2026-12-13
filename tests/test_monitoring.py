@@ -390,6 +390,7 @@ def test_collect_workspace_storage(settings):
         "latest_backup_name": "xclaw-backup-a.tar.gz",
         "latest_backup_at": (NOW - timedelta(hours=2)).isoformat(),
         "latest_backup_age_hours": 2,
+        "offsite_backup": None,
         "tool_outputs_size_mb": 0.5,
         "tool_outputs_count": 1,
     }

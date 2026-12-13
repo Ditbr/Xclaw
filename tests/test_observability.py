@@ -1,4 +1,5 @@
 import builtins
+import json
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -11,7 +12,9 @@ from xclaw.cli import app
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
 from xclaw.observability.app import create_dashboard_app
+from xclaw.observability.hardware import collect_workspace_storage
 from xclaw.observability.runtime import BotRuntimeReporter
+from xclaw.storage.backup import OFFSITE_STATUS_FILENAME
 from xclaw.storage.db import Database
 
 
@@ -108,6 +111,58 @@ def test_overview_and_offline_shell(workspace):
     assert overview["unpriced_calls"] == 2
     assert overview["feedback"] == {"like": 1, "dislike": 1, "bookmark": 1}
     assert client.post("/api/overview").status_code == 405
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_backup_diagnostics_includes_offsite_sync(workspace, ok):
+    settings, _ = workspace
+    directory = settings.data_dir / "backups"
+    directory.mkdir()
+    path = directory / OFFSITE_STATUS_FILENAME
+    status = {
+        "ok": ok,
+        "synced_at": "2026-12-13T03:00:00+00:00",
+        "archive_name": "xclaw-backup-20261213-030000.tar.gz",
+        "branch": "backup",
+        "commit_sha": "abcd" * 10,
+        "encrypted": ok,
+        "payload_size_bytes": 2 * 1024 ** 2,
+        "error": None if ok else "Push failed at https://example.test/owner/backups.git",
+        "remote": "git@example.com:owner/backups.git",
+    }
+    path.write_text(json.dumps(status), encoding="utf-8")
+    storage = collect_workspace_storage(settings)
+    assert storage["offsite_backup"]["payload_size_mb"] == 2.0
+    assert "remote" not in storage["offsite_backup"]
+
+    client = TestClient(create_dashboard_app(*workspace))
+    response = client.get("/api/diagnostics/backup_freshness")
+    assert response.status_code == 200
+    [section] = [s for s in response.json()["sections"] if s["title"] == "异地灾备同步"]
+    fields = {item["label"]: item["value"] for item in section["items"]}
+    assert fields["状态"] == ("正常" if ok else "失败")
+    assert fields["加密"] == ("AES-256-CBC (PBKDF2)" if ok else "未加密")
+    assert fields["同步归档"] == status["archive_name"]
+    assert fields["分支"] == "backup"
+    assert fields["提交"] == "abcdabcd"
+    assert fields["同步时间"] == status["synced_at"]
+    if not ok:
+        assert fields["错误"] == "Push failed at [url redacted]"
+
+
+def test_workspace_storage_ignores_invalid_offsite_sidecars(workspace):
+    settings, _ = workspace
+    directory = settings.data_dir / "backups"
+    directory.mkdir()
+    path = directory / OFFSITE_STATUS_FILENAME
+    for contents in ("[true]", "{bad JSON", '{"ok": "true"}', '{"ok": true}' + " " * 65536):
+        path.write_text(contents, encoding="utf-8")
+        assert collect_workspace_storage(settings)["offsite_backup"] is None
+    path.unlink()
+    target = settings.data_dir / "status.json"
+    target.write_text('{"ok": true}', encoding="utf-8")
+    path.symlink_to(target)
+    assert collect_workspace_storage(settings)["offsite_backup"] is None
 
 
 def test_jobs_and_stage7_overview(workspace):

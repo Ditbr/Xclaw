@@ -342,6 +342,14 @@ class Heartbeat:
             self.db.record_pipeline_run(
                 run_id, pipeline_type, "completed", stats={**stats.model_dump(), **digest_state}
             )
+            try:
+                self.db.prune_telemetry(
+                    checkpoint_retention_days=self.settings.checkpoint_retention_days,
+                    trace_retention_days=self.settings.trace_retention_days,
+                )
+            except Exception as error:
+                logger.warning("Telemetry pruning failed for run %s (%s)",
+                               run_id, type(error).__name__)
         except (asyncio.CancelledError, Exception) as error:
             cancelled = isinstance(error, asyncio.CancelledError)
             self.db.record_pipeline_run(

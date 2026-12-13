@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     vault_dir: Path = Field(default=Path("./vault"))
     vault_git_remote: str = ""
     vault_git_branch: str = "main"
+    checkpoint_retention_days: int = Field(default=14, ge=0)
+    trace_retention_days: int = Field(default=90, ge=0)
+    backup_git_remote: str = Field(default="", repr=False)
+    backup_git_branch: str = "backup"
+    backup_passphrase: str = Field(default="", repr=False)
     sources_config: Path = Field(default=Path("./config/sources.yaml"))
     profile_path: Path = Field(default=Path("./config/profile.md"))
     mcp_config: Path | None = None

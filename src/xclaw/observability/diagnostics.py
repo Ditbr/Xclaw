@@ -506,7 +506,7 @@ def _storage_evidence(
         age = storage["latest_backup_age_hours"]
         summary = (f"共 {count} 份备份，距最近备份已过去 {_display(age)} 小时。"
                    if count else "工作区中尚无备份。")
-        return _evidence("hardware", summary, [
+        sections = [
             _kv("备份概况", {
                 "备份数": count, "总大小 (MB)": storage["backups_size_mb"],
                 "最新备份": storage["latest_backup_name"], "备份时间": storage["latest_backup_at"],
@@ -514,7 +514,21 @@ def _storage_evidence(
             }),
             _table("最近的备份", _FILE_COLUMNS, workspace_file_details(settings, backups=True),
                    "暂无备份文件"),
-        ], (("备份工作区", "xclaw backup"),))
+        ]
+        offsite = storage.get("offsite_backup")
+        if isinstance(offsite, dict):
+            encrypted = offsite["encrypted"]
+            commit = offsite["commit_sha"]
+            sections.append(_kv("异地灾备同步", {
+                "状态": "正常" if offsite["ok"] else "失败",
+                "同步归档": offsite["archive_name"],
+                "分支": offsite["branch"],
+                "加密": {True: "AES-256-CBC (PBKDF2)", False: "未加密"}.get(encrypted),
+                "提交": commit[:8] if commit else None,
+                "同步时间": offsite["synced_at"],
+                **({"错误": offsite["error"]} if offsite["error"] else {}),
+            }))
+        return _evidence("hardware", summary, sections, (("备份工作区", "xclaw backup"),))
     if key == "sqlite_wal":
         size = storage["db_wal_size_mb"]
         return _evidence("hardware", f"SQLite WAL 当前为 {size} MB，超过 50 MB 时告警。", [

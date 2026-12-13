@@ -7,6 +7,7 @@ import fcntl
 import json
 import signal
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -68,6 +69,40 @@ def _note(schema, title: str):
         related_doc_ids=[],
         tags=["agent"],
     )
+
+
+async def test_heartbeat_prunes_telemetry_after_completion(heartbeat):
+    db = heartbeat.db
+    heartbeat.settings.checkpoint_retention_days = 2
+    heartbeat.settings.trace_retention_days = 3
+    db.record_pipeline_run("expired", "digest", "completed", initial_checkpoint=("collect", {}))
+    with db.connect() as conn:
+        stamp = (datetime.now(UTC) - timedelta(days=4)).isoformat()
+        conn.execute("UPDATE checkpoints SET created_at = ?", (stamp,))
+        conn.execute("INSERT INTO traces (span_name, created_at) VALUES ('expired', ?)", (stamp,))
+
+    result = await heartbeat.run_once()
+    assert db.get_pipeline_run(result.run_id)["status"] == "completed"
+    assert not db.load_checkpoints("expired")
+    assert db.load_checkpoints(result.run_id)
+    with db.connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM traces WHERE span_name = 'expired'"
+        ).fetchone()[0]
+        assert count == 0
+
+
+async def test_heartbeat_keeps_completion_when_pruning_fails(heartbeat, monkeypatch, caplog):
+    db = heartbeat.db
+
+    def fail_pruning(**kwargs):
+        assert db.get_pipeline_run(heartbeat._last_run_id)["status"] == "completed"
+        raise RuntimeError("injected pruning failure")
+
+    monkeypatch.setattr(db, "prune_telemetry", fail_pruning)
+    result = await heartbeat.run_once()
+    assert db.get_pipeline_run(result.run_id)["status"] == "completed"
+    assert "Telemetry pruning failed" in caplog.text
 
 
 async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch) -> None:

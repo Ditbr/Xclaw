@@ -9,7 +9,7 @@ import struct
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import fsum, hypot, isfinite
 from pathlib import Path
 from typing import Any
@@ -111,6 +111,7 @@ def _cosine_distance(left: Sequence[float], right: Sequence[float]) -> float:
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -238,6 +239,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     created_at TEXT NOT NULL,
     UNIQUE(run_id, step_name)
 );
+CREATE INDEX IF NOT EXISTS idx_checkpoints_created_at ON checkpoints(created_at);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -284,7 +286,20 @@ CREATE TABLE IF NOT EXISTS traces (
     meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_traces_created_at ON traces(created_at);
+CREATE INDEX IF NOT EXISTS idx_traces_run_id ON traces(run_id);
 """ + _RAW_EMBEDDINGS_SCHEMA + _WATCH_JOBS_SCHEMA + _WATCH_JOBS_DUE_INDEX
+
+_LATEST_RESUMABLE_RUN = """
+    FROM pipeline_runs AS runs
+    WHERE pipeline_type IN ('digest', 'heartbeat')
+      AND status IN ('running', 'failed', 'interrupted')
+      AND EXISTS (
+          SELECT 1 FROM checkpoints
+          WHERE run_id = runs.run_id AND step_name = 'collect'
+      )
+    ORDER BY started_at DESC, rowid DESC LIMIT 1
+"""
 
 _INSERT_CHAT_MESSAGE = """
     INSERT INTO chat_messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)
@@ -368,6 +383,7 @@ class Database:
             conn.create_function("fts_text", 1, _fts_text, deterministic=True)
             conn.create_function("qq_name_key", 1, str.lower, deterministic=True)
             conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
             yield conn
             conn.commit()
         except Exception:
@@ -1497,7 +1513,8 @@ class Database:
             """
             INSERT INTO checkpoints (run_id, step_name, state_json, created_at)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT(run_id, step_name) DO UPDATE SET state_json = excluded.state_json
+            ON CONFLICT(run_id, step_name) DO UPDATE SET
+                state_json = excluded.state_json, created_at = excluded.created_at
             """,
             (run_id, step_name, json.dumps(state, ensure_ascii=False), _iso(datetime.now(UTC))),
         )
@@ -1519,19 +1536,63 @@ class Database:
     def get_latest_resumable_run(self) -> dict[str, Any] | None:
         """Select an unfinished checkpointed run, including stale running rows."""
         with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM pipeline_runs AS runs
-                WHERE pipeline_type IN ('digest', 'heartbeat')
-                  AND status IN ('running', 'failed', 'interrupted')
-                  AND EXISTS (
-                      SELECT 1 FROM checkpoints
-                      WHERE run_id = runs.run_id AND step_name = 'collect'
-                  )
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-                """
-            ).fetchone()
+            row = conn.execute("SELECT * " + _LATEST_RESUMABLE_RUN).fetchone()
         return dict(row) if row else None
+
+    def prune_telemetry(
+        self,
+        *,
+        checkpoint_retention_days: int = 14,
+        trace_retention_days: int = 90,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Delete expired telemetry while preserving active and resumable pipeline state."""
+        if checkpoint_retention_days < 0 or trace_retention_days < 0:
+            raise ValueError("Telemetry retention days must be non-negative.")
+        if self._read_only:
+            raise sqlite3.OperationalError("Cannot prune a read-only database")
+        deleted = {"checkpoints_deleted": 0, "traces_deleted": 0}
+        if checkpoint_retention_days == trace_retention_days == 0:
+            return deleted
+
+        reference = now or datetime.now(UTC)
+        if reference.tzinfo is None:
+            reference = reference.replace(tzinfo=UTC)
+        reference = reference.astimezone(UTC)
+
+        def cutoff_params(days: int) -> dict[str, str | None]:
+            cutoff = reference - timedelta(days=days)
+            # The indexed bound includes legacy timestamps with UTC offsets.
+            return {
+                "upper_bound": (cutoff + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "cutoff_iso": _iso(cutoff),
+            }
+
+        with self.connect() as conn:
+            if checkpoint_retention_days:
+                deleted["checkpoints_deleted"] = conn.execute(
+                    f"""
+                    DELETE FROM checkpoints
+                    WHERE created_at < :upper_bound
+                      AND julianday(created_at) < julianday(:cutoff_iso)
+                      AND run_id NOT IN (SELECT run_id FROM pipeline_runs WHERE status = 'running')
+                      AND run_id NOT IN (SELECT run_id {_LATEST_RESUMABLE_RUN})
+                    """,
+                    cutoff_params(checkpoint_retention_days),
+                ).rowcount
+            if trace_retention_days:
+                deleted["traces_deleted"] = conn.execute(
+                    """
+                    DELETE FROM traces
+                    WHERE created_at < :upper_bound
+                      AND julianday(created_at) < julianday(:cutoff_iso)
+                      AND (run_id IS NULL OR run_id NOT IN (
+                          SELECT run_id FROM pipeline_runs WHERE status = 'running'
+                      ))
+                    """,
+                    cutoff_params(trace_retention_days),
+                ).rowcount
+        return deleted
 
     def list_recent_items(self, limit: int = 10) -> list[dict[str, Any]]:
         with self.connect() as conn:

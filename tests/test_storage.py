@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import sqlite3
+import subprocess
 import tarfile
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from sqlite3 import IntegrityError
+from uuid import uuid4
 
 import pytest
 
@@ -21,7 +26,13 @@ from xclaw.models import (
     compute_url_hash,
     normalize_url,
 )
-from xclaw.storage.backup import create_workspace_backup
+from xclaw.storage.backup import (
+    OFFSITE_STATUS_FILENAME,
+    create_workspace_backup,
+    decrypt_backup_archive,
+    encrypt_backup_archive,
+    sync_backup_git,
+)
 from xclaw.storage.db import SCHEMA_SQL, Database
 from xclaw.storage.vault import MarkdownVault, chunk_text
 
@@ -31,6 +42,114 @@ def test_url_normalization_strips_tracking_and_trailing_slash() -> None:
     u2 = "https://example.com/posts/agent-memory?a=1&b=2&utm_medium=feed"
     assert normalize_url(u1) == normalize_url(u2)
     assert compute_url_hash(u1) == compute_url_hash(u2)
+
+
+def test_telemetry_indexes_and_connection_synchronous(tmp_path: Path) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    with db.connect() as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        indexes = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert {"idx_traces_created_at", "idx_traces_run_id", "idx_checkpoints_created_at"} <= indexes
+    with Database(db.db_path, read_only=True).connect() as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+
+def test_prune_telemetry_preserves_active_and_latest_resumable_runs(tmp_path: Path) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    now = datetime(2026, 9, 1, 0, 30, tzinfo=timezone(timedelta(hours=1)))
+    for run, pipeline, status, step in (
+        ("expired", "digest", "completed", "collect"),
+        ("recent", "digest", "completed", "collect"),
+        ("boundary", "digest", "completed", "collect"),
+        ("active", "heartbeat", "running", "collect"),
+        ("failed", "digest", "failed", "collect"),
+        ("interrupted", "heartbeat", "interrupted", "collect"),
+        ("missing-collect", "heartbeat", "failed", "dedup"),
+        ("other-pipeline", "other", "failed", "collect"),
+    ):
+        db.record_pipeline_run(run, pipeline, status, initial_checkpoint=(step, {}))
+    db.save_checkpoint("interrupted", "dedup", {})
+    db.save_checkpoint("expired", "dedup", {})
+    with db.connect() as conn:
+        conn.execute("UPDATE pipeline_runs SET started_at = '2026-01-01' WHERE run_id = 'active'")
+        conn.execute(
+            "UPDATE pipeline_runs SET started_at = '2026-01-02' "
+            "WHERE run_id IN ('failed', 'interrupted')"
+        )
+        conn.execute("UPDATE checkpoints SET created_at = '2026-01-01'")
+        for run, age in (("expired", 14.01), ("boundary", 14), ("recent", 13.99)):
+            conn.execute(
+                "UPDATE checkpoints SET created_at = ? WHERE run_id = ? AND step_name = 'collect'",
+                ((now - timedelta(days=age)).isoformat(), run),
+            )
+        conn.executemany(
+            "INSERT INTO traces (run_id, span_name, created_at) VALUES (?, ?, ?)",
+            [
+                (run, span, (now - timedelta(days=age)).isoformat())
+                for run, span, age in (
+                    (None, "old anonymous", 90.01),
+                    (None, "boundary", 90),
+                    ("expired", "recent", 89.99),
+                    ("expired", "old completed", 91),
+                    ("active", "old active", 91),
+                    ("interrupted", "old interrupted", 91),
+                )
+            ],
+        )
+
+    assert db.get_latest_resumable_run()["run_id"] == "interrupted"
+    assert db.prune_telemetry(now=now) == {"checkpoints_deleted": 5, "traces_deleted": 3}
+    assert set(db.load_checkpoints("interrupted")) == {"collect", "dedup"}
+    with db.connect() as conn:
+        assert {row[0] for row in conn.execute("SELECT run_id FROM checkpoints")} == {
+            "recent", "boundary", "active", "interrupted",
+        }
+        assert {row[0] for row in conn.execute("SELECT span_name FROM traces")} == {
+            "boundary", "recent", "old active",
+        }
+
+
+def test_prune_telemetry_disabled_and_invalid_retention(tmp_path: Path) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    assert db.prune_telemetry(checkpoint_retention_days=0, trace_retention_days=0) == {
+        "checkpoints_deleted": 0, "traces_deleted": 0,
+    }
+    assert not db.db_path.exists()
+    db.init_schema()
+    db.record_pipeline_run("old", "digest", "completed", initial_checkpoint=("collect", {}))
+    with db.connect() as conn:
+        conn.execute("UPDATE checkpoints SET created_at = '2025-01-01'")
+        conn.execute("INSERT INTO traces (span_name, created_at) VALUES ('old', '2025-01-01')")
+    now = datetime(2026, 9, 1)
+    assert db.prune_telemetry(checkpoint_retention_days=0, now=now) == {
+        "checkpoints_deleted": 0, "traces_deleted": 1,
+    }
+    assert db.prune_telemetry(trace_retention_days=0, now=now) == {
+        "checkpoints_deleted": 1, "traces_deleted": 0,
+    }
+    for field in ("checkpoint_retention_days", "trace_retention_days"):
+        with pytest.raises(ValueError, match="non-negative"):
+            db.prune_telemetry(**{field: -1})
+    with pytest.raises(sqlite3.OperationalError, match="Cannot prune a read-only database"):
+        Database(db.db_path, read_only=True).prune_telemetry()
+
+
+def test_checkpoint_update_refreshes_created_at(tmp_path: Path) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    db.record_pipeline_run("resumed", "digest", "running", initial_checkpoint=("collect", {}))
+    with db.connect() as conn:
+        conn.execute("UPDATE checkpoints SET created_at = '2025-01-01'")
+    before = datetime.now(UTC)
+    db.save_checkpoint("resumed", "collect", {"collected": True})
+    with db.connect() as conn:
+        stamp = conn.execute("SELECT created_at FROM checkpoints").fetchone()[0]
+    assert datetime.fromisoformat(stamp) >= before
+    assert db.load_checkpoints("resumed") == {"collect": {"collected": True}}
 
 
 def test_database_idempotent_insert_and_fts_search(tmp_path: Path) -> None:
@@ -300,6 +419,132 @@ def test_workspace_backup_rotation_keeps_newest_and_ignores_unrelated_files(
     assert next_result.archive_path != result.archive_path
     assert next_result.pruned == [newest_old]
     assert set(output.iterdir()) == {result.archive_path, next_result.archive_path, unrelated}
+
+
+def test_backup_encryption_round_trip_and_symlink_rejection(tmp_path: Path) -> None:
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    source = create_workspace_backup(db.db_path, tmp_path / "vault", tmp_path).archive_path
+    encrypted = tmp_path / "archive.enc"
+    restored = tmp_path / "restored.tar.gz"
+    passphrase = uuid4().hex
+
+    assert encrypt_backup_archive(source, encrypted, passphrase) == hashlib.sha256(
+        encrypted.read_bytes()
+    ).hexdigest()
+    assert encrypted.read_bytes() != source.read_bytes()
+    assert decrypt_backup_archive(encrypted, restored, passphrase) == hashlib.sha256(
+        source.read_bytes()
+    ).hexdigest()
+    assert restored.read_bytes() == source.read_bytes()
+    assert encrypted.stat().st_mode & 0o777 == restored.stat().st_mode & 0o777 == 0o600
+
+    link = tmp_path / "link.tar.gz"
+    link.symlink_to(source)
+    with pytest.raises(ValueError, match="regular file"):
+        encrypt_backup_archive(link, encrypted, passphrase)
+    with pytest.raises(ValueError, match="symlink"):
+        decrypt_backup_archive(encrypted, link, passphrase)
+    with pytest.raises(ValueError, match="10,000"):
+        encrypt_backup_archive(source, encrypted, passphrase, iterations=9999)
+    with pytest.raises(ValueError, match="non-empty"):
+        encrypt_backup_archive(source, encrypted, "  ")
+
+
+def test_backup_wrong_passphrase_leaves_existing_output(tmp_path: Path) -> None:
+    encrypted = tmp_path / "archive.enc"
+    # Fixed salted test vector makes the wrong-passphrase padding failure deterministic.
+    encrypted.write_bytes(bytes.fromhex(
+        "53616c7465645f5fc020035aab4ba4363c63469aa54756ca70b25c25becbf0ec"
+    ))
+    output = tmp_path / "restored.tar.gz"
+    output.write_bytes(b"previous backup")
+    with pytest.raises(RuntimeError, match=r"Backup decryption failed \(exit \d+\)"):
+        decrypt_backup_archive(encrypted, output, "another.tar.gz")
+    assert output.read_bytes() == b"previous backup"
+    assert set(tmp_path.iterdir()) == {encrypted, output}
+
+
+def test_git_backup_keeps_one_snapshot_and_restores_from_clone(tmp_path: Path) -> None:
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    db = Database(tmp_path / "xclaw.db")
+    db.init_schema()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    backup_dir = tmp_path / "backups"
+    passphrase = uuid4().hex
+    commits = []
+
+    for version in ("first", "second"):
+        (vault / "note.md").write_text(version, encoding="utf-8")
+        archive = create_workspace_backup(db.db_path, vault, backup_dir).archive_path
+        # Equal mtimes make the filename the tie-breaker. A newer symlink is ignored.
+        os.utime(archive, (1, 1))
+        (backup_dir / f"xclaw-backup-link-{version}.tar.gz").symlink_to(archive)
+        synced = sync_backup_git(backup_dir, remote_url=str(remote), passphrase=passphrase)
+        assert synced.archive_path == archive
+        assert synced.pushed and synced.encrypted
+        commits.append(synced.commit_sha)
+        assert subprocess.check_output([
+            "git", "-C", str(remote), "rev-list", "--count", "refs/heads/backup",
+        ]).strip() == b"1"
+
+    assert commits[0] != commits[1]
+    status_path = backup_dir / OFFSITE_STATUS_FILENAME
+    status = json.loads(status_path.read_text())
+    assert status_path.stat().st_mode & 0o777 == 0o644
+    assert status["ok"] is True and status["error"] is None
+    assert status["archive_name"] == archive.name
+    assert status["archive_size_bytes"] == archive.stat().st_size
+    assert status["commit_sha"] == commits[-1]
+    assert "remote" not in status
+
+    checkout = tmp_path / "checkout"
+    subprocess.run(
+        ["git", "clone", "--branch", "backup", str(remote), str(checkout)],
+        check=True, capture_output=True,
+    )
+    manifest = json.loads((checkout / "manifest.json").read_text())
+    payload = checkout / "xclaw-backup.tar.gz.enc"
+    assert manifest["payload_size_bytes"] == payload.stat().st_size == status["payload_size_bytes"]
+    assert hashlib.sha256(payload.read_bytes()).hexdigest() == manifest["payload_sha256"]
+    assert manifest["payload_sha256"] == status["payload_sha256"] == synced.payload_sha256
+    assert manifest["pbkdf2_iterations"] == 200_000
+    assert "xclaw decrypt-backup" in (checkout / "README.md").read_text()
+    restored = tmp_path / "restored.tar.gz"
+    digest = decrypt_backup_archive(payload, restored, passphrase)
+    assert digest == manifest["plaintext_sha256"] == status["plaintext_sha256"]
+    assert restored.read_bytes() == archive.read_bytes()
+
+
+def test_git_backup_validation_dry_run_and_failed_push(tmp_path: Path) -> None:
+    archive = tmp_path / "xclaw-backup-example.tar.gz"
+    archive.write_bytes(b"sample archive")
+    remote = str(tmp_path / "missing.git")
+    for branch in ("main", " master "):
+        with pytest.raises(ValueError, match="main or master"):
+            sync_backup_git(tmp_path, remote_url=remote, branch=branch)
+    with pytest.raises(ValueError, match="Invalid backup Git branch"):
+        sync_backup_git(tmp_path, remote_url=remote, branch="bad branch", allow_unencrypted=True)
+    with pytest.raises(ValueError, match="XCLAW_BACKUP_PASSPHRASE"):
+        sync_backup_git(tmp_path, remote_url=remote)
+
+    status_path = tmp_path / OFFSITE_STATUS_FILENAME
+    result = sync_backup_git(tmp_path, remote_url="", allow_unencrypted=True, dry_run=True)
+    assert result.archive_path == archive
+    assert result.dry_run and not result.pushed and not result.encrypted
+    assert result.payload_name == "xclaw-backup.tar.gz"
+    assert result.payload_sha256 == result.plaintext_sha256
+    assert not status_path.exists()
+
+    with pytest.raises(RuntimeError, match=r"Backup Git push failed \(exit \d+\)") as failed:
+        sync_backup_git(tmp_path, remote_url=remote, allow_unencrypted=True)
+    status = json.loads(status_path.read_text())
+    assert status["ok"] is False
+    assert status["error"] == str(failed.value)
+    assert remote not in str(failed.value)
+    assert remote not in status_path.read_text()
 
 
 def test_custom_sources_merge_and_delete_preserves_history(tmp_path):
