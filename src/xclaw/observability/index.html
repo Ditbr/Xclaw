@@ -337,7 +337,10 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .health.stacked .cat-list { width: 100%; }
 .ring { display: block; width: 132px; height: 132px; }
 .ring .track { fill: none; stroke: var(--track); stroke-width: 10; }
-.ring .arc { fill: none; stroke: var(--tone, var(--brand)); stroke-width: 10; stroke-linecap: round; }
+.ring .arc { fill: none; stroke: var(--tone, var(--brand)); stroke-width: 10; stroke-linecap: round;
+  stroke-dasharray: var(--score, 0) 100; }
+.ring.is-animated .arc { animation: ring-sweep .9s cubic-bezier(.22, 1, .36, 1) backwards; }
+@keyframes ring-sweep { from { stroke-dasharray: 0 100; } }
 .ring text { fill: var(--text); text-anchor: middle; font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .ring text.sub { fill: var(--muted); font-weight: 500; font-size: 11px; }
@@ -408,7 +411,12 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .res-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
   gap: 16px; }
 .meter { height: 8px; border-radius: 999px; background: var(--track); overflow: hidden; }
-.meter > span { display: block; height: 100%; border-radius: inherit; background: var(--tone, var(--brand)); }
+.meter > span {
+  display: block; height: 100%; border-radius: inherit; background: var(--tone, var(--brand));
+  transform-origin: 0 50%;
+}
+.meter.is-animated > span { animation: meter-grow .62s cubic-bezier(.22, 1, .36, 1) backwards; }
+@keyframes meter-grow { from { transform: scaleX(0); } }
 .meta-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 
 /* ---------- charts ---------- */
@@ -418,8 +426,6 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .chart text { fill: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .chart .gridline { stroke: var(--border); stroke-width: 1; }
 .chart .axis { stroke: var(--border-strong); stroke-width: 1; }
-.chart rect { transition: opacity .12s ease; }
-.chart rect:hover { opacity: .82; }
 .chart-empty { padding: 18px 0; color: var(--muted); font-size: 13px; text-align: center; }
 .legend { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 10px;
   font-size: 12px; color: var(--muted); }
@@ -429,8 +435,91 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .trend-card { display: grid; gap: 8px; padding: 14px 16px; }
 .trend-card .chart { height: 84px; }
 .storage-bar { display: flex; height: 10px; border-radius: 999px; background: var(--track);
-  overflow: hidden; margin: 4px 0 12px; }
-.storage-bar > span { display: block; height: 100%; }
+  margin: 4px 0 12px; }
+.storage-bar > span {
+  display: block; height: 100%; transform-origin: 0 50%; cursor: default;
+  transition: transform .2s cubic-bezier(.34, 1.56, .64, 1), filter .18s ease;
+}
+.storage-bar > span:first-child { border-radius: 999px 0 0 999px; }
+.storage-bar > span:last-child { border-radius: 0 999px 999px 0; }
+.storage-bar > span:only-child { border-radius: 999px; }
+.storage-bar.is-animated > span { animation: storage-grow .6s cubic-bezier(.22, 1, .36, 1) backwards; }
+.storage-bar > span:hover, .storage-bar > span:focus-visible {
+  transform: scaleY(1.7); filter: brightness(1.1) drop-shadow(0 2px 5px rgba(15, 23, 42, .25));
+  position: relative; z-index: 1;
+}
+@keyframes storage-grow { from { transform: scaleX(0); } }
+
+/* ---------- chart motion: entrance ---------- */
+.chart-bar-rise { transform-box: fill-box; transform-origin: 50% 100%; }
+.chart-bars.is-animated .chart-bar-rise {
+  animation: chart-rise .48s cubic-bezier(.22, 1, .36, 1) backwards;
+}
+@keyframes chart-rise { from { transform: scaleY(0); opacity: .25; } }
+
+.spark-line { stroke-dasharray: 1; stroke-dashoffset: 0; }
+.spark.is-animated .spark-line { animation: spark-draw .82s cubic-bezier(.22, 1, .36, 1) backwards; }
+.spark.is-animated .spark-area { animation: spark-fade .7s ease .16s backwards; }
+.spark-point { transform-box: fill-box; transform-origin: 50% 50%; cursor: default; }
+.spark.is-animated .spark-point { animation: spark-pop .36s cubic-bezier(.22, 1, .36, 1) backwards; }
+@keyframes spark-draw { from { stroke-dashoffset: 1; } }
+@keyframes spark-fade { from { opacity: 0; } }
+@keyframes spark-pop { from { opacity: 0; transform: scale(.3); } }
+
+/* ---------- chart motion: hover / focus feedback ---------- */
+.chart-band {
+  fill: var(--brand); fill-opacity: .06; stroke: var(--brand); stroke-opacity: .16; stroke-width: 1;
+  opacity: 0; pointer-events: none; transition: opacity .18s ease;
+}
+.chart-col:hover .chart-band, .chart-col:focus-within .chart-band { opacity: 1; }
+
+.chart-bar {
+  transform-box: fill-box; transform-origin: 50% 100%; cursor: default;
+  transition: transform .2s cubic-bezier(.34, 1.56, .64, 1), opacity .18s ease, filter .18s ease;
+}
+.chart-bar.is-segment { transform-origin: 50% 50%; }
+.chart-bars:has(.chart-bar:hover) .chart-bar:not(:hover):not(:focus-visible),
+.chart-bars:has(.chart-bar:focus-visible) .chart-bar:not(:hover):not(:focus-visible) {
+  opacity: .52;
+}
+.chart-bar:hover, .chart-bar:focus-visible {
+  transform: scale(1.08, 1.05);
+  filter: brightness(1.08) drop-shadow(0 4px 8px rgba(15, 23, 42, .2));
+}
+.chart-bar:focus-visible { outline: none; stroke: var(--text); stroke-width: 1.5; paint-order: stroke; }
+.chart-bar.is-segment:hover, .chart-bar.is-segment:focus-visible {
+  stroke: rgba(15, 23, 42, .55); stroke-width: 1.5; paint-order: stroke;
+}
+
+.spark-hit { fill: var(--brand); fill-opacity: 0; pointer-events: all; }
+.spark-halo {
+  fill: var(--brand); fill-opacity: .16; stroke: none; opacity: 0;
+  transform-box: fill-box; transform-origin: 50% 50%;
+  transition: opacity .18s ease, transform .2s cubic-bezier(.34, 1.56, .64, 1);
+}
+.spark-dot { transform-box: fill-box; transform-origin: 50% 50%;
+  transition: transform .2s cubic-bezier(.34, 1.56, .64, 1), fill .18s ease; }
+.spark-point:focus-visible { outline: none; }
+.spark-point:hover .spark-dot, .spark-point:focus-visible .spark-dot {
+  transform: scale(1.7); fill: var(--brand);
+}
+.spark-point:hover .spark-halo, .spark-point:focus-visible .spark-halo { opacity: 1; transform: scale(1.15); }
+
+/* ---------- floating chart tooltip ---------- */
+.chart-tooltip {
+  position: fixed; left: 0; top: 0; z-index: 80; min-width: 132px; max-width: 264px;
+  padding: 8px 11px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--surface); box-shadow: var(--shadow-md); pointer-events: none;
+  font-size: 12px; line-height: 1.45; color: var(--text-2);
+}
+.chart-tooltip[hidden] { display: none; }
+.tip-head { margin-bottom: 4px; font-size: 11.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums; }
+.tip-row { display: flex; align-items: center; gap: 7px; }
+.tip-row + .tip-row { margin-top: 2px; }
+.tip-swatch { width: 8px; height: 8px; border-radius: 2.5px; flex: none; }
+.tip-name { flex: 1; min-width: 0; }
+.tip-value { font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; }
 
 /* ---------- table ---------- */
 .table {
@@ -634,6 +723,16 @@ body.detail-lock { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .app, .sidebar, .sidebar > *,
   #sidebar-collapse .sidebar-pane, #sidebar-collapse .sidebar-chevron { transition: none; }
+  .chart-bars.is-animated .chart-bar-rise,
+  .spark.is-animated .spark-line, .spark.is-animated .spark-area, .spark.is-animated .spark-point,
+  .ring.is-animated .arc, .meter.is-animated > span, .storage-bar.is-animated > span {
+    animation: none;
+  }
+  .chart-band, .chart-bar, .spark-dot, .spark-halo, .storage-bar > span { transition: none; }
+  .chart-bar:hover, .chart-bar:focus-visible,
+  .spark-point:hover .spark-dot, .spark-point:focus-visible .spark-dot,
+  .spark-point:hover .spark-halo, .spark-point:focus-visible .spark-halo,
+  .storage-bar > span:hover, .storage-bar > span:focus-visible { transform: none; }
 }
 
 /* ---------- responsive (container queries follow the width left by the sidebar) ---------- */
@@ -810,6 +909,7 @@ body.detail-lock { overflow: hidden; }
   <div class="detail-body" id="detail-body"></div>
   <footer class="detail-foot" id="detail-foot" hidden></footer>
 </aside>
+<div class="chart-tooltip" id="chart-tooltip" role="tooltip" hidden></div>
 <script>
 const NS = 'http://www.w3.org/2000/svg';
 const view = document.querySelector('#view');
@@ -840,6 +940,7 @@ let token = locationURL.searchParams.get('token') || '';
 let current = 'monitor', requestId = 0, pending = false, timer, retry, lastProbe, detailOpen = false;
 let sessionChannel = '', severityFilter = '', categoryFilter = '';
 let probeFeedback, probeFlashTimer, lastDiagnostics;
+let entryMotion = true;
 if (locationURL.searchParams.has('token')) {
   locationURL.searchParams.delete('token');
   history.replaceState(null, '', locationURL);
@@ -1015,7 +1116,7 @@ function pill(parent, label, tone, signal = false) {
 function meter(parent, label, percent) {
   if (!Number.isFinite(percent)) return;
   const value = Math.max(0, Math.min(100, percent));
-  const track = add(parent, 'div', undefined, 'meter');
+  const track = add(parent, 'div', undefined, 'meter' + (entryMotion ? ' is-animated' : ''));
   track.setAttribute('role', 'meter');
   track.setAttribute('aria-label', label);
   track.setAttribute('aria-valuemin', 0);
@@ -1065,7 +1166,8 @@ async function load(paths, render, {automatic = false, remember = true} = {}) {
     const data = Array.isArray(paths) ? await Promise.all(paths.map(api)) : await api(paths);
     if (id !== requestId) return;
     if (automatic && isEditing()) return;
-    render(data);
+    entryMotion = !automatic;
+    render(data, {automatic});
     document.querySelector('#updated').textContent = '更新 ' + time(new Date().toISOString());
     notice.hidden = true;
   } catch (error) {
@@ -1126,12 +1228,13 @@ function healthPanel(parent, data, {stacked = false, categories = true, summary 
   const block = panel(parent, '健康总览', 'panel');
   const [label, tone] = healthStates[data.status] ?? mutedState;
   const body = add(block, 'div', undefined, 'health' + (stacked ? ' stacked' : ''));
-  const ring = svg(body, 132, 132, '健康分 ' + num(data.score), 'ring ' + tone);
+  const ring = svg(body, 132, 132, '健康分 ' + num(data.score),
+    'ring ' + tone + (entryMotion ? ' is-animated' : ''));
   const center = {cx:66, cy:66, r:54};
+  const score = Math.max(0, Math.min(100, Number(data.score) || 0));
   svgNode(ring, 'circle', {...center, class:'track'});
   svgNode(ring, 'circle', {...center, class:'arc', pathLength:100,
-    'stroke-dasharray':Math.max(0, Math.min(100, data.score)) + ' 100',
-    transform:'rotate(-90 66 66)'});
+    'stroke-dasharray':score + ' 100', transform:'rotate(-90 66 66)'}).style.setProperty('--score', score);
   svgNode(ring, 'text', {x:66,y:70,'font-size':32}, num(data.score));
   svgNode(ring, 'text', {x:66,y:88,class:'sub'}, '健康分');
   if (summary) {
@@ -1222,9 +1325,61 @@ function legend(parent, items) {
   }
 }
 const chartColors = ['#165DFF','#0EA5E9','#7C3AED','#00B42A','#F59E0B','#EF4444','#64748B'];
+
+/* ---------- floating chart tooltip ---------- */
+const tooltip = document.querySelector('#chart-tooltip');
+const tipHead = add(tooltip, 'div', undefined, 'tip-head');
+const tipRows = add(tooltip, 'div', undefined, 'tip-rows');
+let tipAnchor = null, tipPointer = false;
+function hideTip() {
+  tipAnchor = null;
+  if (tooltip.hidden) return;
+  tooltip.hidden = true;
+}
+function placeTip() {
+  const box = tipAnchor.getBoundingClientRect();
+  if (box.bottom < 0 || box.top > window.innerHeight || !tipAnchor.isConnected) { hideTip(); return; }
+  const box2 = tooltip.getBoundingClientRect();
+  const gap = 10, margin = 8;
+  const clamp = (value, max) => Math.min(Math.max(margin, value), Math.max(margin, max - margin));
+  const x = clamp(box.left + box.width / 2 - box2.width / 2, window.innerWidth - box2.width);
+  let y = box.top - box2.height - gap;
+  if (y < margin) y = box.bottom + gap;
+  tooltip.style.transform = 'translate(' + Math.round(x) + 'px,' +
+    Math.round(clamp(y, window.innerHeight - box2.height)) + 'px)';
+}
+function showTip(anchor, heading, rows, pointer) {
+  if (!anchor.isConnected) return;
+  tipAnchor = anchor;
+  tipPointer = pointer;
+  tipHead.textContent = heading;
+  tipRows.replaceChildren();
+  for (const [color, name, value] of rows) {
+    const row = add(tipRows, 'div', undefined, 'tip-row');
+    add(row, 'span', undefined, 'tip-swatch').style.backgroundColor = color;
+    add(row, 'span', name, 'tip-name');
+    add(row, 'strong', value, 'tip-value');
+  }
+  tooltip.hidden = false;
+  placeTip();
+}
+function tipTarget(node, heading, rows) {
+  node.addEventListener('pointerenter', () => showTip(node, heading, rows, true));
+  node.addEventListener('pointerleave', hideTip);
+  node.addEventListener('focus', () => showTip(node, heading, rows, false));
+  node.addEventListener('blur', hideTip);
+}
+function trackTip() {
+  if (!tipAnchor) return;
+  if (tipPointer) hideTip();
+  else placeTip();
+}
+window.addEventListener('scroll', trackTip, true);
+window.addEventListener('resize', trackTip);
+
 function bars(parent, rows, series, labelFor, title, {stacked = false, sizeY = 210} = {}) {
   if (!rows.length) { add(parent, 'p', blank, 'chart-empty'); return; }
-  const width = 720, left = 51, right = 12, top = 12, bottom = sizeY - 30;
+  const width = 720, left = 51, right = 16, top = 18, bottom = sizeY - 30;
   const maximum = Math.max(0, ...rows.map(row => {
     const values = series.map(([key]) => row[key] ?? 0);
     return stacked ? values.reduce((sum, value) => sum + value, 0) : Math.max(...values);
@@ -1232,7 +1387,8 @@ function bars(parent, rows, series, labelFor, title, {stacked = false, sizeY = 2
   const gridStep = Math.max(1, Math.ceil(maximum / 4));
   const step = (width - left - right) / rows.length;
   const scale = (bottom - top) / (gridStep * 4);
-  const graphic = svg(add(parent,'div',undefined,'chart-scroll'), width, sizeY, title);
+  const graphic = svg(add(parent,'div',undefined,'chart-scroll'), width, sizeY, title,
+    'chart chart-bars' + (entryMotion ? ' is-animated' : ''));
   for (let tick = 0; tick <= 4; tick++) {
     const y = bottom - tick * gridStep * scale;
     svgNode(graphic, 'line', {x1:left, x2:width - right, y1:y, y2:y, class:'gridline'});
@@ -1242,20 +1398,30 @@ function bars(parent, rows, series, labelFor, title, {stacked = false, sizeY = 2
     const center = left + step * (index + .5);
     const groupWidth = Math.min(step * .78, 78);
     const barWidth = stacked ? groupWidth : groupWidth / series.length;
+    const heading = labelFor(row, true);
+    const column = svgNode(graphic, 'g', {class:'chart-col'});
+    svgNode(column, 'rect', {
+      class:'chart-band', x:center - step / 2, y:top - 8,
+      width:step, height:bottom - top + 8, rx:6
+    });
+    const rise = svgNode(column, 'g', {class:'chart-bar-rise'});
+    rise.style.animationDelay = Math.min(index * 16, 260) + 'ms';
     let offset = 0;
     series.forEach(([key, label, fill], seriesIndex) => {
       const count = row[key] ?? 0;
       if (count <= 0) return;
       const height = count * scale;
-      const rect = svgNode(graphic, 'rect', {
+      const rect = svgNode(rise, 'rect', {
+        class:'chart-bar' + (stacked ? ' is-segment' : ''),
         x:center - groupWidth / 2 + (stacked ? 0 : seriesIndex * barWidth),
-        y:bottom - height - offset, width:barWidth, height, fill, rx:3
+        y:bottom - height - offset, width:barWidth, height, fill, rx:3, tabindex:0
       });
-      svgNode(rect, 'title', {}, labelFor(row, true) + ' · ' + label + ' ' + num(count));
+      svgNode(rect, 'title', {}, heading + ' · ' + label + ' ' + num(count));
+      tipTarget(rect, heading, [[fill, label, num(count)]]);
       if (stacked) offset += height;
     });
     if (index % Math.ceil(rows.length / 8) === 0 || index === rows.length - 1) {
-      svgNode(graphic, 'text', {x:center,y:bottom + 18,'text-anchor':'middle'}, labelFor(row));
+      svgNode(column, 'text', {x:center,y:bottom + 18,'text-anchor':'middle'}, labelFor(row));
     }
   });
   legend(parent, series);
@@ -1995,7 +2161,7 @@ function sparkline(parent, history, key, label, fixedMax) {
   add(head,'strong',format(values.at(-1)),'res-value');
   if (!values.some(Number.isFinite)) { add(card,'p',blank,'chart-empty'); return; }
   const width = 260, height = 84, bottom = 72, padding = 8;
-  const graphic = svg(card,width,height,label);
+  const graphic = svg(card,width,height,label,'chart spark' + (entryMotion ? ' is-animated' : ''));
   const maximum = fixedMax ?? Math.max(1, ...values.filter(Number.isFinite));
   for (const tick of [0, .5, 1]) {
     const y = bottom - tick * (bottom - padding);
@@ -2018,16 +2184,33 @@ function sparkline(parent, history, key, label, fixedMax) {
   });
   if (points.length > 1) {
     svgNode(graphic,'path',{
+      class:'spark-area',
       d:path + ' L ' + lastPoint + ' ' + bottom + ' L ' + first + ' ' + bottom + ' Z',
       fill:'#165DFF', 'fill-opacity':.08, stroke:'none'
     });
   }
-  svgNode(graphic,'path',{d:path,fill:'none',stroke:'#165DFF','stroke-width':2,
-    'stroke-linejoin':'round','stroke-linecap':'round'});
-  for (const {x,y,value,index} of points) {
-    const point = svgNode(graphic,'circle',{cx:x,cy:y,r:2.4,fill:'#FFFFFF',stroke:'#165DFF','stroke-width':1.6});
-    svgNode(point,'title',{},time(history[index].ts) + ' · ' + format(value));
-  }
+  svgNode(graphic,'path',{class:'spark-line', d:path, pathLength:1, fill:'none', stroke:'#165DFF',
+    'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'});
+  points.forEach(({x,y,value,index}, order) => {
+    const heading = time(history[index].ts);
+    const point = svgNode(graphic,'g',{class:'spark-point', tabindex: order ? -1 : 0});
+    point.style.animationDelay = (180 + Math.min(order * 22, 320)) + 'ms';
+    svgNode(point,'circle',{class:'spark-hit',cx:x,cy:y,r:9});
+    svgNode(point,'circle',{class:'spark-halo',cx:x,cy:y,r:7});
+    svgNode(point,'circle',{class:'spark-dot',cx:x,cy:y,r:2.4,fill:'#FFFFFF',stroke:'#165DFF','stroke-width':1.6});
+    svgNode(point,'title',{},heading + ' · ' + format(value));
+    tipTarget(point, heading, [['#165DFF', label, format(value)]]);
+  });
+  graphic.addEventListener('keydown', event => {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+    const nodes = [...graphic.querySelectorAll('.spark-point')];
+    const at = step ? nodes.indexOf(document.activeElement) : -1;
+    if (at < 0 || !nodes[at + step]) return;
+    event.preventDefault();
+    nodes[at].setAttribute('tabindex','-1');
+    nodes[at + step].setAttribute('tabindex','0');
+    nodes[at + step].focus();
+  });
 }
 function storageBreakdown(parent, storage) {
   const block = panel(parent,'工作区存储分布','panel','按目录统计占用，全部为脱敏相对路径');
@@ -2046,15 +2229,21 @@ function storageBreakdown(parent, storage) {
     ['tool_outputs/',storage.tool_outputs_size_mb,num(storage.tool_outputs_count) + ' 个文件']
   ];
   const total = entries.reduce((sum,[,value]) => sum + (value ?? 0),0);
-  const bar = add(block,'div',undefined,'storage-bar');
-  bar.setAttribute('role','img');
+  const bar = add(block,'div',undefined,'storage-bar' + (entryMotion ? ' is-animated' : ''));
+  bar.setAttribute('role','group');
   bar.setAttribute('aria-label','工作区存储分布，总计 ' + size(total));
   for (const [index,[name,value]] of entries.entries()) {
     if (!(total > 0 && value > 0)) continue;
+    const share = 100 * value / total;
     const segment = add(bar,'span');
-    segment.style.width = (100 * value / total) + '%';
+    segment.style.width = share + '%';
     segment.style.backgroundColor = chartColors[index];
+    segment.style.animationDelay = (index * 45) + 'ms';
     segment.title = name + ' · ' + size(value);
+    segment.tabIndex = 0;
+    segment.setAttribute('role','img');
+    segment.setAttribute('aria-label',name + ' ' + size(value) + ' · 占比 ' + pct(share));
+    tipTarget(segment, name, [[chartColors[index], '占用', size(value) + ' · ' + pct(share)]]);
   }
   legend(block,entries.map(([name],index) => [name,name,chartColors[index]]));
   table(block,entries.map(([name,value,detail]) => ({name,value,detail})),[
@@ -2139,11 +2328,13 @@ const viewMeta = {
   runs:['流水线','工作区与运维'], traces:['链路追踪','工作区与运维'], documents:['知识库','工作区与运维'],
   jobs:['Scheduled Jobs','工作区与运维']
 };
-function draw(name, render) {
+function draw(name, render, {automatic = false} = {}) {
+  hideTip();
   const focused = document.activeElement;
   const nav = document.querySelector('[data-view="' + name + '"]');
   const focusFallback = view.contains(focused);
   const fragment = document.createDocumentFragment();
+  entryMotion = !automatic;
   render(fragment);
   view.replaceChildren(fragment);
   if (focusFallback) nav.focus({preventScroll:true});
@@ -2158,7 +2349,8 @@ const monitoring = {
 };
 function refreshMonitoring(name, automatic = false) {
   const [paths,render] = monitoring[name];
-  return load(paths,data => draw(name,parent => render(parent,data)),{automatic,remember:false});
+  return load(paths,(data,options) => draw(name,parent => render(parent,data),options),
+    {automatic,remember:false});
 }
 
 function renderOverview(parent, data) {
@@ -2317,6 +2509,7 @@ function selectView(name) {
   retry = undefined;
   detailOpen = false;
   if (name !== 'diagnostics') resetProbeState();
+  hideTip();
   view.replaceChildren();
   const [title, group] = viewMeta[name] ?? [name, ''];
   setPageTitle(title, group);
