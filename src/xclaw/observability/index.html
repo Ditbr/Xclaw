@@ -239,6 +239,38 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 }
 .status[hidden] { display: none; }
 
+/* ---------- endpoint probe feedback ---------- */
+.probe-summary {
+  display: grid; gap: 8px; min-width: 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--neutral));
+  border-radius: 10px; background: var(--tone-soft, var(--neutral-soft));
+  color: var(--text-2); font-size: 12.5px;
+}
+.probe-summary strong { font-size: 13px; font-weight: 650; color: var(--tone, var(--text)); }
+.probe-summary p { overflow-wrap: anywhere; }
+.probe-summary-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 4px 12px; flex-wrap: wrap; min-width: 0;
+}
+.probe-summary-head strong { overflow-wrap: anywhere; }
+.probe-time { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.probe-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.probe-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
+  padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-2); font-size: 12px;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.probe-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--tone, var(--neutral)); }
+@keyframes probe-flash {
+  from { box-shadow: 0 0 0 3px var(--tone-soft, var(--brand-soft)); }
+  to { box-shadow: 0 0 0 0 transparent; }
+}
+.probe-flash { animation: probe-flash .9s ease-out 1; }
+@media (prefers-reduced-motion: reduce) {
+  .probe-flash { animation: none; }
+}
+
 /* ---------- generic blocks ---------- */
 .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
 .span-4 { grid-column: span 4; }
@@ -807,6 +839,7 @@ const encoded = encodeURIComponent;
 let token = locationURL.searchParams.get('token') || '';
 let current = 'monitor', requestId = 0, pending = false, timer, retry, lastProbe, detailOpen = false;
 let sessionChannel = '', severityFilter = '', categoryFilter = '';
+let probeFeedback, probeFlashTimer, lastDiagnostics;
 if (locationURL.searchParams.has('token')) {
   locationURL.searchParams.delete('token');
   history.replaceState(null, '', locationURL);
@@ -1424,32 +1457,125 @@ const detailFields = {
   ok:['可连接',yesNo], error:['错误',display], age_hours:['备份年龄',ageHours],
   size_mb:['大小',size], coverage:['向量覆盖率',rate], searchable_chunks:['可搜索分块',num]
 };
+function paintProbeButton(button, mode) {
+  button.disabled = mode === 'busy';
+  button.classList.toggle('copied', mode === 'done');
+  button.replaceChildren();
+  if (mode === 'busy') {
+    add(button, 'span', undefined, 'detail-spinner').setAttribute('aria-hidden', 'true');
+    add(button, 'span', '探测中…');
+  } else {
+    add(button, 'span', mode === 'done' ? '已探测' : '探测外部连通性');
+  }
+}
+function renderProbeSummary(heading, feedback) {
+  const flash = feedback.justCompleted ? ' probe-flash' : '';
+  if (feedback.error) {
+    const banner = add(heading, 'div', undefined, 'probe-summary bad' + flash);
+    banner.setAttribute('role', 'alert');
+    add(banner, 'strong', '探测失败');
+    add(banner, 'p', feedback.error);
+    return;
+  }
+  const rows = feedback.rows || [];
+  const reachable = rows.filter(row => row.ok).length;
+  const tone = rows.length ? (reachable === rows.length ? 'good' : 'bad') : 'neutral';
+  const banner = add(heading, 'div', undefined, 'probe-summary ' + tone + flash);
+  banner.setAttribute('role', 'status');
+  const head = add(banner, 'div', undefined, 'probe-summary-head');
+  add(head, 'strong', rows.length
+    ? '已探测 ' + reachable + ' / ' + rows.length + ' 端点可连接' +
+      (reachable === rows.length ? '' : '，' + (rows.length - reachable) + ' 个异常')
+    : '已完成探测 · 当前未配置可探测的外部端点');
+  add(head, 'span', '探测于 ' + time(feedback.checked_at), 'probe-time');
+  if (!rows.length) return;
+  const chips = add(banner, 'div', undefined, 'probe-chips');
+  for (const row of rows) {
+    const chip = add(chips, 'span', undefined, 'probe-chip ' + (row.ok ? 'good' : 'bad'));
+    add(chip, 'span', undefined, 'probe-dot').setAttribute('aria-hidden', 'true');
+    add(chip, 'span', display(row.name) + ' · ' + (row.ok
+      ? ms(row.latency_ms)
+      : present(row.error) ? String(row.error) : '连接失败'));
+  }
+}
+function armProbeSettle() {
+  clearTimeout(probeFlashTimer);
+  probeFlashTimer = setTimeout(() => {
+    if (!probeFeedback) return;
+    probeFeedback = {...probeFeedback, justCompleted: false};
+    const button = view.querySelector('.probe-button');
+    if (button && !button.disabled) paintProbeButton(button, 'idle');
+    for (const node of view.querySelectorAll('.probe-flash')) node.classList.remove('probe-flash');
+  }, 2400);
+}
+function resetProbeState() {
+  clearTimeout(probeFlashTimer);
+  probeFeedback = undefined;
+  lastProbe = undefined;
+}
+async function runEndpointProbe(probe) {
+  paintProbeButton(probe, 'busy');
+  const id = ++requestId;
+  pending = true;
+  let rerender = null;
+  try {
+    const [result, llm] = await Promise.all([api('diagnostics?probe=true'), api('analytics')]);
+    if (id === requestId) {
+      lastProbe = {checked_at: result.checked_at, rows: result.probes || []};
+      probeFeedback = {checked_at: lastProbe.checked_at, rows: lastProbe.rows, justCompleted: true, error: ''};
+      notice.hidden = true;
+      document.querySelector('#updated').textContent = '更新 ' + time(new Date().toISOString());
+      rerender = target => renderDiagnostics(target, result, llm);
+    }
+  } catch (error) {
+    if (id === requestId) {
+      probeFeedback = {checked_at: lastProbe?.checked_at, rows: lastProbe?.rows || [],
+        justCompleted: true, error: error.message};
+      if (lastDiagnostics) {
+        rerender = target => renderDiagnostics(target, lastDiagnostics.data, lastDiagnostics.analytics);
+      } else {
+        notice.hidden = false;
+        notice.textContent = error.message;
+        paintProbeButton(probe, 'idle');
+      }
+    }
+  } finally {
+    if (id === requestId) pending = false;
+  }
+  if (id !== requestId) {
+    if (probe.isConnected) paintProbeButton(probe, 'idle');
+    return;
+  }
+  armProbeSettle();
+  if (rerender) {
+    try {
+      draw('diagnostics', rerender);
+    } catch (error) {
+      notice.hidden = false;
+      notice.textContent = error.message;
+      if (probe.isConnected) paintProbeButton(probe, 'idle');
+      return;
+    }
+  }
+  const button = view.querySelector('.probe-button');
+  if (button) button.focus({preventScroll: true});
+}
 function renderDiagnostics(parent, data, analytics) {
+  lastDiagnostics = {data, analytics};
   const heading = panel(parent, '问题检测', 'panel',
     '健康分 ' + num(data.score) + ' · 检查于 ' + time(data.checked_at));
-  const probe = add(heading.head, 'button', '探测外部连通性', 'btn');
+  const probe = add(heading.head, 'button', undefined, 'btn probe-button');
   probe.type = 'button';
-  probe.onclick = async () => {
-    probe.disabled = true;
-    try {
-      await load(['diagnostics?probe=true','analytics'], ([result,llm]) => {
-        lastProbe = {checked_at:result.checked_at, rows:result.probes};
-        draw('diagnostics',target => renderDiagnostics(target,result,llm));
-      }, {remember:false});
-    } finally {
-      probe.disabled = false;
-    }
-  };
+  paintProbeButton(probe, probeFeedback?.justCompleted && !probeFeedback.error ? 'done' : 'idle');
+  probe.onclick = () => runEndpointProbe(probe);
+  if (probeFeedback) renderProbeSummary(heading, probeFeedback);
   updateHealth(data);
-  healthPanel(parent, data, {summary: true});
-  const categoryNodes = categoryCards(parent, data, categoryFilter, key => {
-    categoryFilter = categoryFilter === key ? '' : key;
-    render();
-  });
   if (lastProbe) {
     const block = panel(parent,'端点探测结果','panel','探测时间 ' + time(lastProbe.checked_at));
-    if (lastProbe.rows.length) {
-      table(block,lastProbe.rows,[
+    if (probeFeedback?.justCompleted) block.classList.add('probe-flash');
+    const rows = lastProbe.rows || [];
+    if (rows.length) {
+      table(block,rows,[
         ['name','端点'],['target_masked','目标'],['ok','状态',ok =>
           ok ? badge('可连接','good') : badge('连接失败','bad')],
         ['latency_ms','延迟',ms],['error','错误']
@@ -1458,6 +1584,11 @@ function renderDiagnostics(parent, data, analytics) {
       add(block,'p','没有配置可探测的端点。','chart-empty');
     }
   }
+  healthPanel(parent, data, {summary: true});
+  const categoryNodes = categoryCards(parent, data, categoryFilter, key => {
+    categoryFilter = categoryFilter === key ? '' : key;
+    render();
+  });
   const section = panel(parent,'诊断检查','panel',
     '共 ' + num(data.checks.length) + ' 项检查 · 待处理问题 ' + num(data.issues.length));
   const note = section.head.querySelector('.panel-sub');
@@ -2185,6 +2316,7 @@ function selectView(name) {
   current = name;
   retry = undefined;
   detailOpen = false;
+  if (name !== 'diagnostics') resetProbeState();
   view.replaceChildren();
   const [title, group] = viewMeta[name] ?? [name, ''];
   setPageTitle(title, group);
@@ -2251,7 +2383,8 @@ document.querySelector('#auth').onsubmit = event => {
     rememberBox.checked = false;
   }
   syncClearToken();
-  lastProbe = undefined;
+  lastDiagnostics = undefined;
+  resetProbeState();
   updateHealth();
   selectView(current);
 };
@@ -2267,7 +2400,8 @@ clearTokenButton.onclick = () => {
   storageWrite('localStorage', savedTokenKey, '');
   storageWrite('sessionStorage', sessionTokenKey, '');
   syncClearToken();
-  lastProbe = undefined;
+  lastDiagnostics = undefined;
+  resetProbeState();
   updateHealth();
   selectView(current);
 };
