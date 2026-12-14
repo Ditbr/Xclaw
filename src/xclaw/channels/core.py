@@ -718,6 +718,7 @@ class AssistantService:
         enable_ingest: bool = True,
         help_text: str | None = None,
         extra_tools_registrar: Callable[[ToolRegistry, str, str], None] | None = None,
+        tool_output_limit: int = 8000,
         plugins: Sequence[ChannelPlugin] = (),
     ) -> None:
         self._db = db
@@ -748,6 +749,7 @@ class AssistantService:
         self._enable_ingest = enable_ingest
         self._help_text = help_text
         self._extra_tools_registrar = extra_tools_registrar
+        self._tool_output_limit = tool_output_limit
         self._plugins = tuple(plugins)
         self._vault = vault if vault is not None else MarkdownVault(settings.vault_dir)
         self._retriever = HybridRetriever(db, settings)
@@ -1891,7 +1893,7 @@ class AssistantService:
 
         async with self._model_router() as router:
             with ContextManager(
-                self._settings.data_dir / "tool_outputs", output_limit=8000
+                self._settings.data_dir / "tool_outputs", output_limit=self._tool_output_limit
             ) as context:
                 registry = ToolRegistry(timeout=max(20.0, self._settings.llm_timeout_seconds))
                 if self._enable_knowledge_tools:

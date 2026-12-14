@@ -1721,7 +1721,7 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT group_openid, member_openid, updated_at,
+                SELECT group_openid, member_openid, updated_at, display_name AS alias,
                        COALESCE(NULLIF(display_name, ''), observed_name) AS display_name
                 FROM qq_group_members
                 WHERE group_openid = ?
