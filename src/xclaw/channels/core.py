@@ -7,6 +7,7 @@ import logging
 import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -685,6 +686,32 @@ def build_saved_digest_card(doc: DocumentRecord) -> dict[str, Any]:
     )
 
 
+def configure_bot_thread_pool(
+    loop: asyncio.AbstractEventLoop, settings: Settings,
+) -> ThreadPoolExecutor:
+    """Install the default I/O executor on a bot-owned event loop."""
+    executor = ThreadPoolExecutor(
+        max_workers=settings.bot_thread_pool_workers, thread_name_prefix="xclaw-io",
+    )
+    loop.set_default_executor(executor)
+    return executor
+
+
+@asynccontextmanager
+async def shared_model_router(
+    settings: Settings, db: Database,
+) -> AsyncIterator[ModelRouter | None]:
+    """Keep model clients open for the lifetime of the bot runtime."""
+    try:
+        from xclaw.llm.router import ModelRouter
+    except ModuleNotFoundError:
+        yield None
+        return
+
+    async with ModelRouter(settings, db) as router:
+        yield router
+
+
 class AssistantService:
     """Process assistant messages independently of the channel transport."""
 
@@ -695,6 +722,7 @@ class AssistantService:
         messenger: ChannelMessenger,
         *,
         router: ModelRouter | None = None,
+        chat_semaphore: asyncio.Semaphore | None = None,
         embed_provider: EmbeddingProvider | None = None,
         vault: MarkdownVault | None = None,
         admin_open_ids: frozenset[str] | None = None,
@@ -757,7 +785,12 @@ class AssistantService:
             db, settings, messenger, router=router, embed_provider=embed_provider,
             chat_filter=chat_filter,
         )
+        # Each session acquires its chat lock before taking a shared model slot.
         self._chat_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._chat_semaphore = (
+            chat_semaphore if chat_semaphore is not None
+            else asyncio.Semaphore(settings.chat_concurrency)
+        )
         self._seen_messages: OrderedDict[str, None] = OrderedDict()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._reporter: BotRuntimeReporter | None = None
@@ -1167,13 +1200,14 @@ class AssistantService:
             vision_prompt = prompt or self._image_prompt
             if prompt and self._image_prompt_with_caption:
                 vision_prompt = f"{self._image_prompt}\n{prompt}"
-            analysis = await analyze_image(
-                data, prompt=self._speaker_question(
-                    chat_id, sender_open_id, vision_prompt,
-                ), settings=self._settings, db=self._db,
-                run_id=f"vision-{classify_channel(chat_id)}-{uuid4().hex[:10]}",
-                on_partial=on_partial,
-            )
+            async with self._chat_semaphore:
+                analysis = await analyze_image(
+                    data, prompt=self._speaker_question(
+                        chat_id, sender_open_id, vision_prompt,
+                    ), settings=self._settings, db=self._db,
+                    run_id=f"vision-{classify_channel(chat_id)}-{uuid4().hex[:10]}",
+                    on_partial=on_partial,
+                )
         except IngestError as error:
             self._record_error(error)
             text = f"图片下载失败：{error}"
@@ -1247,6 +1281,11 @@ class AssistantService:
                 self._schedule(self._ingest(chat_id, message_id, url))
         elif self._enable_watchlist and cmd in _JOB_COMMANDS:
             await self._handle_watch_command(chat_id, message_id, cmd, argument)
+        elif cmd == "/help":
+            if self._help_text is None:
+                await self._send_reply_card(message_id, build_help_card())
+            else:
+                await self._send_text(message_id, self._help_text)
         elif chat_id:
             async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
                 await self._handle_message(chat_id, message_id, cleaned, sender_open_id)
@@ -1308,13 +1347,6 @@ class AssistantService:
     ) -> None:
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
-
-        if cmd == "/help":
-            if self._help_text is None:
-                await self._send_reply_card(message_id, build_help_card())
-            else:
-                await self._send_text(message_id, self._help_text)
-            return
 
         if not self._enable_knowledge_tools and cmd in _KNOWLEDGE_COMMANDS:
             await self._send_text(message_id, _UNKNOWN_COMMAND_REPLY)
@@ -1891,7 +1923,7 @@ class AssistantService:
         async def get_latest_image() -> bytes | None:
             return await asyncio.to_thread(self._load_chat_latest_image, chat_id)
 
-        async with self._model_router() as router:
+        async with self._chat_semaphore, self._model_router() as router:
             with ContextManager(
                 self._settings.data_dir / "tool_outputs", output_limit=self._tool_output_limit
             ) as context:
@@ -2098,12 +2130,12 @@ class AssistantService:
             yield router
 
     async def _run_rag_answer(self, question: str) -> GroundedAnswer:
-        async with self._model_router() as router:
+        async with self._chat_semaphore, self._model_router() as router:
             rag = AgenticRAG(self._db, router, self._settings, retriever=self._retriever)
             return await rag.answer(question, provider=self._embed_provider)
 
     async def _run_deep_dive(self, doc_id: str) -> GroundedAnswer:
-        async with self._model_router() as router:
+        async with self._chat_semaphore, self._model_router() as router:
             rag = AgenticRAG(self._db, router, self._settings, retriever=self._retriever)
             return await rag.deep_dive(doc_id, include_inbox=True, provider=self._embed_provider)
 
@@ -2120,7 +2152,8 @@ class AssistantService:
 
     async def _push_deep_dive(self, chat_id: str, doc_id: str) -> None:
         try:
-            grounded = await self._run_deep_dive(doc_id)
+            async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
+                grounded = await self._run_deep_dive(doc_id)
         except Exception as error:
             self._record_error(error)
             logger.exception("Feishu background deep dive failed for %s", doc_id)

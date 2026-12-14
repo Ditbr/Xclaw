@@ -126,6 +126,10 @@ class Settings(BaseSettings):
     bocha_api_key: str = ""
     web_search_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
 
+    # Shared bot runtime
+    bot_thread_pool_workers: int = Field(default=16, ge=4, le=64)
+    chat_concurrency: int = Field(default=10, ge=1, le=64)
+
     # Feishu bot (Stage 4)
     feishu_app_id: str = ""
     feishu_app_secret: str = ""

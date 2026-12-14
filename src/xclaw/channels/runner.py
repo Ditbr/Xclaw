@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from xclaw.channels.core import AssistantService
+from xclaw.channels.core import AssistantService, configure_bot_thread_pool, shared_model_router
 from xclaw.channels.feishu import LarkAPIMessenger, _load_feishu_sdk, build_feishu_ws_client
 from xclaw.channels.onebot import (
     _ACTION_TIMEOUT,
@@ -239,6 +239,8 @@ async def _serve_all_on_loop(
                 and not with_heartbeat
             ):
                 provider = await stack.enter_async_context(configured_embeddings(settings, db))
+            router = await stack.enter_async_context(shared_model_router(settings, db))
+            chat_semaphore = asyncio.Semaphore(settings.chat_concurrency)
 
             if "feishu" in channels:
                 lark, sdk_ws, toast_response = await _load_feishu_sdk()
@@ -251,6 +253,7 @@ async def _serve_all_on_loop(
                 )
                 assistant = AssistantService(
                     db, settings, messenger, vault=vault, embed_provider=provider,
+                    router=router, chat_semaphore=chat_semaphore,
                     chat_filter=lambda cid: not cid.startswith(("qq:", "onebot:")),
                 )
                 reporter = reporters["feishu"]
@@ -285,6 +288,7 @@ async def _serve_all_on_loop(
                 )
                 qq_service = QQBotService(
                     db, settings, qq_messenger, vault=vault, embed_provider=provider,
+                    router=router, chat_semaphore=chat_semaphore,
                 )
                 qq_gateway = QQWebSocketClient(
                     tokens, qq_http, qq_service, api_base=api_base, reporter=reporters["qq"],
@@ -302,6 +306,7 @@ async def _serve_all_on_loop(
                 )
                 onebot_service = OneBotService(
                     db, settings, onebot_messenger, vault=vault, embed_provider=provider,
+                    router=router, chat_semaphore=chat_semaphore,
                 )
                 onebot_gateway = OneBotWebSocketClient(
                     settings, actions, onebot_service, reporter=reporters["onebot"],
@@ -344,7 +349,7 @@ def run_all_bots(
     with_heartbeat: bool = False,
     interval_minutes: int | None = None,
 ) -> None:
-    """Run bot channels with a shared embedding provider and optional Heartbeat."""
+    """Run bot channels with shared model clients and optional Heartbeat."""
     if interval_minutes is not None and (not with_heartbeat or interval_minutes < 1):
         raise ValueError("A positive --interval requires --with-heartbeat.")
     active = _validate_channels(
@@ -352,6 +357,7 @@ def run_all_bots(
     )
     loop = asyncio.new_event_loop()
     try:
+        configure_bot_thread_pool(loop, settings)
         loop.run_until_complete(_serve_all_on_loop(
             settings, db, vault, active,
             with_heartbeat=with_heartbeat, interval_minutes=interval_minutes,

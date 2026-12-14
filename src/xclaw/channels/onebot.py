@@ -12,7 +12,7 @@ from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Iterable, Iterator
-from contextlib import nullcontext
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -27,6 +27,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from xclaw.channels.core import configure_bot_thread_pool, shared_model_router
 from xclaw.channels.feishu import _CHAT_MATH_PROMPT, FeishuBotService
 from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
 from xclaw.channels.qq import (
@@ -702,6 +703,7 @@ class OneBotService:
     def __init__(
         self, db: Database, settings: Settings, messenger: OneBotAPIMessenger, *,
         vault: MarkdownVault | None = None, router: ModelRouter | None = None,
+        chat_semaphore: asyncio.Semaphore | None = None,
         embed_provider: EmbeddingProvider | None = None,
     ) -> None:
         casual = settings.onebot_mode == "casual"
@@ -712,6 +714,7 @@ class OneBotService:
         self._allowed_users = settings.onebot_allowed_user_set
         self._service = FeishuBotService(
             db, settings, messenger, vault=vault, router=router, embed_provider=embed_provider,
+            chat_semaphore=chat_semaphore,
             admin_open_ids=settings.onebot_admin_user_id_set,
             digest_chat_setting_key=ONEBOT_DIGEST_CHAT_KEY,
             default_chat_id="", chat_filter=lambda cid: not casual and cid.startswith("onebot:"),
@@ -1124,17 +1127,19 @@ async def _serve_onebot(
             handlers[sig] = signal.getsignal(sig)
             loop.add_signal_handler(sig, stop)
     try:
-        embeddings = (
-            nullcontext() if settings.onebot_mode == "casual" and heartbeat is None
-            else configured_embeddings(settings, db)
-        )
-        async with embeddings as provider:
+        async with AsyncExitStack() as stack:
+            provider = None
+            if settings.onebot_mode != "casual" or heartbeat is not None:
+                provider = await stack.enter_async_context(configured_embeddings(settings, db))
+            router = await stack.enter_async_context(shared_model_router(settings, db))
             actions = OneBotActionClient(loop)
             messenger = OneBotAPIMessenger(
                 actions, db, sanitize_urls=settings.onebot_sanitize_urls,
                 download_timeout=min(settings.http_timeout_seconds, _ACTION_TIMEOUT),
             )
-            service = OneBotService(db, settings, messenger, vault=vault, embed_provider=provider)
+            service = OneBotService(
+                db, settings, messenger, vault=vault, embed_provider=provider, router=router,
+            )
             service._service.attach_reporter(reporter)
             alerter = build_onebot_alert_tracker(settings)
             gateway = OneBotWebSocketClient(
@@ -1180,7 +1185,9 @@ def run_onebot_bot(
         from xclaw.pipeline.heartbeat import Heartbeat
 
         heartbeat = Heartbeat(db, vault, settings)
-    asyncio.run(_serve_onebot(settings, db, vault, heartbeat, interval_minutes, connect))
+    with asyncio.Runner() as runner:
+        configure_bot_thread_pool(runner.get_loop(), settings)
+        runner.run(_serve_onebot(settings, db, vault, heartbeat, interval_minutes, connect))
 
 
 if TYPE_CHECKING:

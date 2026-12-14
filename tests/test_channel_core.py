@@ -3,18 +3,29 @@
 import asyncio
 import json
 import signal
+import sys
 from collections import Counter
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from threading import current_thread
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from pydantic import ValidationError
 from test_agent import ScriptedRouter, call_chunks, choice
 from test_feishu import Messenger
 
-from xclaw.channels import AssistantService, BaseChannelPlugin, ChannelMessenger, feishu, runner
+from xclaw.channels import (
+    AssistantService,
+    BaseChannelPlugin,
+    ChannelMessenger,
+    core,
+    feishu,
+    runner,
+)
 from xclaw.channels.qq import QQBotService
 from xclaw.config import Settings
+from xclaw.llm import router as llm_router
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.heartbeat import Heartbeat
 from xclaw.storage.db import Database
@@ -35,6 +46,147 @@ def workspace(settings):
     db = Database(settings.db_path)
     db.init_schema()
     return db, MarkdownVault(settings.vault_dir)
+
+
+@pytest.mark.parametrize(("field", "default", "minimum", "maximum"), [
+    ("bot_thread_pool_workers", 16, 4, 64),
+    ("chat_concurrency", 10, 1, 64),
+])
+def test_bot_runtime_settings(monkeypatch, field, default, minimum, maximum):
+    env_name = f"XCLAW_{field.upper()}"
+    monkeypatch.delenv(env_name, raising=False)
+    assert getattr(Settings(_env_file=None), field) == default
+
+    for value in (minimum, maximum):
+        monkeypatch.setenv(env_name, str(value))
+        assert getattr(Settings(_env_file=None), field) == value
+
+    for value in (minimum - 1, maximum + 1):
+        monkeypatch.setenv(env_name, str(value))
+        with pytest.raises(ValidationError) as error:
+            Settings(_env_file=None)
+        assert error.value.errors()[0]["loc"] == (field,)
+
+
+async def test_shared_model_router_without_optional_dependency(workspace, settings, monkeypatch):
+    db, _ = workspace
+    monkeypatch.setitem(sys.modules, "xclaw.llm.router", None)
+    async with core.shared_model_router(settings, db) as router:
+        assert router is None
+
+
+async def test_assistant_reuses_shared_model_router_across_turns(workspace, settings, monkeypatch):
+    db, vault = workspace
+    factory = Mock(wraps=llm_router.ModelRouter)
+    monkeypatch.setattr(llm_router, "ModelRouter", factory)
+    model = ScriptedRouter([
+        [choice({"content": "First answer"}, "stop")],
+        [choice({"content": "Second answer"}, "stop")],
+    ])
+
+    async with core.shared_model_router(settings, db) as router:
+        stack = router._stack
+        assert stack is not None
+        monkeypatch.setattr(router, "stream", model.stream)
+        service = AssistantService(db, settings, Messenger(), vault=vault, router=router)
+        for turn, question in enumerate(("First question", "Second question"), start=1):
+            assert await service.handle_text_message(
+                chat_id="chat", message_id=f"turn-{turn}", text=question,
+            )
+            assert router._stack is stack
+
+    factory.assert_called_once_with(settings, db)
+    assert router._stack is None
+    assert len(model.requests) == 2
+    assert model.requests[1][0][-3:] == [
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "First answer"},
+        {"role": "user", "content": "Second question"},
+    ]
+    assert db.list_recent_chat_messages("chat")[-1]["content"] == "Second answer"
+
+
+async def test_chat_and_vision_share_model_slots(workspace, settings, monkeypatch):
+    db, vault = workspace
+    settings.chat_concurrency = 2
+    settings.vision_api_key = "offline-test"
+    names = ("turn-0", "vision-1", "vision-2", "turn-3", "turn-4", "turn-0-followup")
+    releases = {name: asyncio.Event() for name in names}
+    started = asyncio.Queue()
+    active = peak = 0
+
+    @asynccontextmanager
+    async def model_call(name):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        started.put_nowait(name)
+        try:
+            await releases[name].wait()
+            yield
+        finally:
+            active -= 1
+
+    class BlockingRouter(ScriptedRouter):
+        @asynccontextmanager
+        async def stream(self, messages, **kwargs):
+            async with (
+                model_call(messages[-1]["content"]),
+                super().stream(messages, **kwargs) as chunks,
+            ):
+                yield chunks
+
+    async def analyze(data, *, prompt, **kwargs):
+        async with model_call(prompt):
+            return "Image answer"
+
+    monkeypatch.setattr(core, "analyze_image", analyze)
+    router = BlockingRouter([[choice({"content": "Chat answer"}, "stop")]] * 4)
+    messenger = Messenger()
+    chat = AssistantService(db, settings, messenger, vault=vault, router=router)
+    semaphore = chat._chat_semaphore
+    vision = AssistantService(db, settings, messenger, vault=vault, chat_semaphore=semaphore)
+    monkeypatch.setattr(vision, "_download_chat_image", AsyncMock(return_value=b"image"))
+
+    async def text_turn(chat_id, name):
+        return await chat.handle_text_message(chat_id=chat_id, message_id=name, text=name)
+
+    async def image_turn(chat_id, name):
+        return await vision.handle_image_message(
+            chat_id=chat_id, message_id=name, image_key="image", prompt=name,
+        )
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        requests = [
+            tasks.create_task(text_turn("chat-0", "turn-0")),
+            tasks.create_task(image_turn("chat-1", "vision-1")),
+        ]
+        assert {await started.get(), await started.get()} == {"turn-0", "vision-1"}
+        assert semaphore.locked()
+        requests.extend([
+            tasks.create_task(text_turn("chat-0", "turn-0-followup")),
+            tasks.create_task(image_turn("chat-2", "vision-2")),
+            tasks.create_task(text_turn("chat-3", "turn-3")),
+            tasks.create_task(text_turn("chat-4", "turn-4")),
+        ])
+        for chat_id, command in (("chat-0", "/help"), ("chat-0", "/jobs"), ("idle", "/clear")):
+            assert await chat.handle_text_message(chat_id=chat_id, message_id=command, text=command)
+        assert {message_id for message_id, _ in messenger.replies} >= {"/help", "/jobs"}
+        assert messenger.texts[-1][0] == "/clear"
+        assert started.empty() and active == 2
+
+        releases["vision-1"].set()
+        assert await started.get() in {"vision-2", "turn-3", "turn-4"}
+        assert active == 2 and semaphore.locked()
+        for release in releases.values():
+            release.set()
+
+    assert all(request.result() for request in requests)
+    assert len(router.requests) == 4
+    assert peak == 2 and active == 0
+    async with asyncio.timeout(1), semaphore, semaphore:
+        assert semaphore.locked()
+    assert not semaphore.locked()
 
 
 def test_feishu_aliases_and_qq_plugin_forwarding(workspace, settings):
@@ -162,19 +314,23 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
     settings.feishu_app_id = settings.qq_app_id = "offline-app"
     settings.feishu_app_secret = settings.qq_app_secret = "offline"
     settings.onebot_ws_url = "ws://example.test:3001"
+    settings.bot_thread_pool_workers = 7
     _, sdk_ws, _ = asyncio.run(feishu._load_feishu_sdk())
     previous_loop = sdk_ws.loop
     previous_signal = signal.getsignal(signal.SIGTERM)
     starts = Counter()
     closed = Counter()
     loops = []
-    provider_refs = []
+    assistants = []
+    executors = []
     heartbeat_intervals = []
     embedding_provider = object()
     onebot_online = asyncio.Event()
     feishu_online = asyncio.Event()
     heartbeat_started = asyncio.Event()
     ended_after_retries = False
+    router_factory = Mock(wraps=llm_router.ModelRouter)
+    monkeypatch.setattr(llm_router, "ModelRouter", router_factory)
 
     def note_start(channel):
         starts[channel] += 1
@@ -184,6 +340,8 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
     async def embeddings(current_settings, current_db):
         assert current_settings is settings and current_db is db
         note_start("embeddings")
+        executors.append(asyncio.get_running_loop()._default_executor)
+        assert (await asyncio.to_thread(lambda: current_thread().name)).startswith("xclaw-io")
         watchdog = loops[-1].call_later(5, signal.raise_signal, signal.SIGTERM)
         try:
             yield embedding_provider
@@ -196,8 +354,12 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
 
     original_builder = runner.build_feishu_ws_client
 
+    def note_assistant(assistant):
+        assert assistant._router is not None and assistant._router._stack is not None
+        assistants.append(assistant)
+
     def build_feishu(*args):
-        provider_refs.append(args[4]._embed_provider)
+        note_assistant(args[4])
         return original_builder(*args)
 
     async def discover(self, url, *, headers, json):
@@ -234,7 +396,7 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
     async def run_qq(self, *, connect):
         nonlocal ended_after_retries
         note_start("qq")
-        provider_refs.append(self._service._service._embed_provider)
+        note_assistant(self._service._service)
         if starts["qq"] == 1:
             await onebot_online.wait()
             raise RuntimeError("offline QQ failure")
@@ -250,7 +412,7 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
 
     async def run_onebot(self, *, connect):
         note_start("onebot")
-        provider_refs.append(self._service._service._embed_provider)
+        note_assistant(self._service._service)
         try:
             self._reporter.mark_connected()
             onebot_online.set()
@@ -288,7 +450,16 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
     assert closed == {"feishu": 2, "ping": 2, "qq": 1, "onebot": 1, "heartbeat": 1, "embeddings": 1}
     [loop] = set(loops)
     assert loop.is_closed()
-    assert provider_refs == [embedding_provider] * 4
+    [executor] = executors
+    assert executor._max_workers == settings.bot_thread_pool_workers
+    with pytest.raises(RuntimeError, match="shutdown"):
+        executor.submit(lambda: None)
+    assert len(assistants) == 4
+    assert all(assistant._embed_provider is embedding_provider for assistant in assistants)
+    [shared_router] = {assistant._router for assistant in assistants}
+    router_factory.assert_called_once_with(settings, db)
+    assert shared_router._stack is None
+    assert len({assistant._chat_semaphore for assistant in assistants}) == 1
     assert heartbeat_intervals == [5]
     assert sdk_ws.loop is previous_loop
     assert signal.getsignal(signal.SIGTERM) is previous_signal

@@ -13,6 +13,7 @@ from _thread import LockType
 from base64 import b64encode
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from html import escape
 from threading import Lock, current_thread, main_thread
@@ -27,6 +28,8 @@ from xclaw.channels.core import (
     _CHAT_MATH_PROMPT,
     AssistantService,
     ChannelPlugin,
+    configure_bot_thread_pool,
+    shared_model_router,
 )
 from xclaw.channels.math_format import (
     MENTION_PLACEHOLDER_RE,
@@ -603,6 +606,7 @@ class QQBotService:
         *,
         vault: MarkdownVault | None = None,
         router: ModelRouter | None = None,
+        chat_semaphore: asyncio.Semaphore | None = None,
         embed_provider: EmbeddingProvider | None = None,
         plugins: Sequence[ChannelPlugin] = (),
     ) -> None:
@@ -611,6 +615,7 @@ class QQBotService:
         self._messenger.set_database(db)
         self._service = AssistantService(
             db, settings, messenger, vault=vault, router=router, embed_provider=embed_provider,
+            chat_semaphore=chat_semaphore,
             admin_open_ids=settings.qq_admin_open_id_set,
             digest_chat_setting_key=QQ_DIGEST_CHAT_KEY,
             default_chat_id="", chat_filter=lambda cid: cid.startswith("qq:"),
@@ -987,35 +992,37 @@ async def _serve_qq(
             loop.add_signal_handler(sig, stop, sig)
 
     try:
-        async with configured_embeddings(settings, db) as provider:
-            with (
-                httpx.Client(timeout=settings.http_timeout_seconds) as client,
-                httpx.Client(timeout=settings.http_timeout_seconds, trust_env=False) as attachments,
-            ):
-                tokens = QQTokenProvider(
-                    settings.qq_app_id.strip(), settings.qq_app_secret.strip(), client
-                )
-                api_base = QQ_SANDBOX_API_BASE if settings.qq_sandbox else QQ_API_BASE
-                messenger = QQAPIMessenger(
-                    tokens, client, attachments, api_base=api_base,
-                    sanitize_urls=settings.qq_sanitize_urls,
-                )
-                service = QQBotService(
-                    db, settings, messenger, embed_provider=provider, vault=vault,
-                )
-                service._service.attach_reporter(reporter)
-                gateway = QQWebSocketClient(
-                    tokens, client, service, api_base=api_base, reporter=reporter,
-                )
-                async with asyncio.TaskGroup() as tasks:
-                    tasks.create_task(gateway.run_forever(connect=connect))
-                    tasks.create_task(reporter.run_forever(
-                        lambda: len(gateway._event_tasks) + len(service._service._background_tasks),
-                    ))
-                    tasks.create_task(service._service._watch_scheduler.run_forever())
-                    if heartbeat is not None:
-                        interval = interval_minutes or settings.heartbeat_interval_minutes
-                        tasks.create_task(_run_heartbeat(heartbeat, service._service, interval))
+        async with AsyncExitStack() as stack:
+            provider = await stack.enter_async_context(configured_embeddings(settings, db))
+            router = await stack.enter_async_context(shared_model_router(settings, db))
+            client = stack.enter_context(httpx.Client(timeout=settings.http_timeout_seconds))
+            attachments = stack.enter_context(
+                httpx.Client(timeout=settings.http_timeout_seconds, trust_env=False)
+            )
+            tokens = QQTokenProvider(
+                settings.qq_app_id.strip(), settings.qq_app_secret.strip(), client
+            )
+            api_base = QQ_SANDBOX_API_BASE if settings.qq_sandbox else QQ_API_BASE
+            messenger = QQAPIMessenger(
+                tokens, client, attachments, api_base=api_base,
+                sanitize_urls=settings.qq_sanitize_urls,
+            )
+            service = QQBotService(
+                db, settings, messenger, embed_provider=provider, vault=vault, router=router,
+            )
+            service._service.attach_reporter(reporter)
+            gateway = QQWebSocketClient(
+                tokens, client, service, api_base=api_base, reporter=reporter,
+            )
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(gateway.run_forever(connect=connect))
+                tasks.create_task(reporter.run_forever(
+                    lambda: len(gateway._event_tasks) + len(service._service._background_tasks),
+                ))
+                tasks.create_task(service._service._watch_scheduler.run_forever())
+                if heartbeat is not None:
+                    interval = interval_minutes or settings.heartbeat_interval_minutes
+                    tasks.create_task(_run_heartbeat(heartbeat, service._service, interval))
     except asyncio.CancelledError:
         if received_signal is None:
             raise
@@ -1052,4 +1059,6 @@ def run_qq_bot(
         from xclaw.pipeline.heartbeat import Heartbeat
 
         heartbeat = Heartbeat(db, vault, settings)
-    asyncio.run(_serve_qq(settings, db, vault, heartbeat, interval_minutes, connect))
+    with asyncio.Runner() as runner:
+        configure_bot_thread_pool(runner.get_loop(), settings)
+        runner.run(_serve_qq(settings, db, vault, heartbeat, interval_minutes, connect))

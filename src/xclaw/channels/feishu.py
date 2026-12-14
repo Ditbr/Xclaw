@@ -12,7 +12,7 @@ from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Any
 
 from xclaw.channels import core
-from xclaw.channels.core import AssistantService
+from xclaw.channels.core import AssistantService, configure_bot_thread_pool, shared_model_router
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.ingest import IngestError
@@ -373,6 +373,7 @@ def run_feishu_bot(
 
     loop = asyncio.new_event_loop()
     try:
+        configure_bot_thread_pool(loop, settings)
         lark, sdk_ws, toast_response = loop.run_until_complete(_load_feishu_sdk())
         previous_loop = sdk_ws.loop
         sdk_ws.loop = loop
@@ -488,8 +489,11 @@ def _serve_on_loop(
         provider = loop.run_until_complete(
             stack.enter_async_context(configured_embeddings(settings, db))
         )
+        router = loop.run_until_complete(
+            stack.enter_async_context(shared_model_router(settings, db))
+        )
         service = FeishuBotService(
-            db, settings, messenger, embed_provider=provider, vault=vault,
+            db, settings, messenger, embed_provider=provider, vault=vault, router=router,
             chat_filter=lambda cid: not cid.startswith(("qq:", "onebot:")),
         )
         service.attach_reporter(reporter)
