@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
 import json
+import zlib
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -269,7 +271,7 @@ async def test_heartbeat_passes_collection_age_setting(tmp_path, monkeypatch):
     assert collect.call_args.kwargs["max_age_days"] == 17
 
 
-@pytest.mark.parametrize("transient", [503, "network"])
+@pytest.mark.parametrize("transient", [500, 503, "network"])
 async def test_arxiv_keywords_retry_after_and_minimum_spacing(monkeypatch, transient) -> None:
     elapsed = 0.0
     attempts = []
@@ -292,7 +294,7 @@ async def test_arxiv_keywords_retry_after_and_minimum_spacing(monkeypatch, trans
         if len(attempts) == 2:
             if transient == "network":
                 raise httpx.ReadError("connection reset", request=request)
-            return httpx.Response(503)
+            return httpx.Response(transient)
         return httpx.Response(200, text=ARXIV_FIXTURE)
 
     source = SourceConfig(
@@ -503,7 +505,7 @@ async def test_github_refetches_when_collection_window_is_disabled(tmp_path):
     assert len(list(vault.vault_dir.rglob("*.md"))) == 1
 
 
-@pytest.mark.parametrize("transient", [httpx.ConnectTimeout, httpx.ReadTimeout, 503])
+@pytest.mark.parametrize("transient", [httpx.ConnectTimeout, httpx.ReadTimeout, 502, 503])
 async def test_rss_retries_transient_failures(monkeypatch, transient) -> None:
     sleep = AsyncMock()
     monkeypatch.setattr(base.asyncio, "sleep", sleep)
@@ -528,6 +530,102 @@ async def test_rss_retries_transient_failures(monkeypatch, transient) -> None:
     assert item.external_id == "post-1"
     assert attempts == 3
     assert sleep.await_count == 2
+
+
+@pytest.mark.parametrize("collector", [RSSCollector, ArxivCollector])
+@pytest.mark.parametrize("over_limit", ["content-length", "chunked"])
+async def test_collectors_reject_oversized_feed_without_retry(collector, over_limit):
+    source = SourceConfig(
+        id="feed", name="Test Feed",
+        type=SourceType.RSS if collector is RSSCollector else SourceType.ARXIV,
+        params={"url": "https://example.test/feed.xml"},
+    )
+    attempts = 0
+    reads = 0
+    closed = False
+    limit = base.MAX_FEED_BYTES
+
+    class OversizedFeed(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal reads
+            assert over_limit == "chunked"
+            for chunk in (b" " * limit, b"x"):
+                reads += 1
+                yield chunk
+            pytest.fail("Read past the byte limit")
+
+        async def aclose(self):
+            nonlocal closed
+            closed = True
+
+    def handler(request):
+        nonlocal attempts
+        attempts += 1
+        assert attempts == 1
+        headers = {"Content-Length": str(limit + 1)} if over_limit == "content-length" else {}
+        return httpx.Response(200, headers=headers, stream=OversizedFeed())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match=f"Feed response exceeds the {limit} byte size limit"):
+            await collector().fetch(source, client)
+
+    assert attempts == 1 and closed
+    assert reads == (2 if over_limit == "chunked" else 0)
+
+
+async def test_feed_follows_redirect_without_buffering_its_body():
+    closed = False
+
+    class RedirectBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("Read the redirect response body")
+            yield b""
+
+        async def aclose(self):
+            nonlocal closed
+            closed = True
+
+    def handler(request):
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": "/rss.xml"}, stream=RedirectBody())
+        assert closed and request.url.path == "/rss.xml"
+        return httpx.Response(200, text=RSS_FIXTURE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        body = await base.fetch_bounded_bytes(
+            client, "https://example.test/redirect", max_bytes=len(RSS_FIXTURE),
+        )
+
+    assert body == RSS_FIXTURE.encode()
+
+
+@pytest.mark.parametrize(("encoding", "compress"), [
+    ("gzip", gzip.compress), ("deflate", zlib.compress),
+])
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_feed_caps_decompressed_size(encoding, compress, oversized):
+    limit = base.MAX_FEED_BYTES
+    payload = b" " * (limit + 1) if oversized else RSS_FIXTURE.encode()
+    wire = compress(payload)
+
+    class CompressedFeed(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield wire
+
+    def handler(request):
+        assert encoding in request.headers["Accept-Encoding"]
+        return httpx.Response(
+            200, headers={"Content-Length": str(len(wire)), "Content-Encoding": encoding},
+            stream=CompressedFeed(),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        url = "https://example.test/feed.xml"
+        if oversized:
+            with pytest.raises(ValueError, match="Feed response exceeds"):
+                await base.fetch_bounded_bytes(client, url)
+        else:
+            assert await base.fetch_bounded_bytes(client, url) == payload
 
 
 async def test_atom_prefers_alternate_url_and_skips_incomplete_entries():

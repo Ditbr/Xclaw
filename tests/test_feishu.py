@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_agent import ScriptedRouter, call_chunks, choice
@@ -860,11 +860,12 @@ async def test_non_admin_read_commands_and_agent_tool_isolation(workspace):
     )
     tools = {tool["function"]["name"]: tool["function"] for tool in router.requests[0][1]["tools"]}
     assert "update_profile" not in tools
+    assert "ingest_url" not in tools
     assert tools["manage_sources"]["parameters"]["properties"]["action"]["const"] == "list"
     assert {
         "search_knowledge", "get_document", "ask_knowledge_base", "list_recent_items",
         "get_system_status", "read_profile", "web_search", "read_url", "github_repo_updates",
-        "ingest_url", "record_feedback", "create_watch_job", "list_watch_jobs", "manage_watch_job",
+        "record_feedback", "create_watch_job", "list_watch_jobs", "manage_watch_job",
     } <= tools.keys()
     results = [json.loads(messages[-1]["content"]) for messages, _ in router.requests[1:]]
     assert [result["ok"] for result in results] == [False, False, False, False, True, True]
@@ -889,6 +890,71 @@ async def test_non_admin_read_commands_and_agent_tool_isolation(workspace):
     )
     assert db.get_app_setting(PROFILE_OVERRIDE_KEY) == "新管理员画像"
     assert db.get_source_enabled_overrides() == {"demo": True}
+
+
+async def test_feishu_guest_cannot_archive_or_download_attachment(workspace, monkeypatch):
+    db, settings, _ = workspace
+    settings.feishu_admin_open_ids = "ou_admin"
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=ScriptedRouter([]))
+    download = Mock()
+    archive = AsyncMock()
+    monkeypatch.setattr(messenger, "download_message_resource", download, raising=False)
+    monkeypatch.setattr(service, "_ingest", archive)
+    monkeypatch.setattr(service, "_ingest_pdf", archive)
+
+    sender = {"chat_id": "chat", "sender_open_id": "ou_guest"}
+    for accepted in (True, False):
+        assert await service.handle_text_message(
+            **sender, message_id="command", text="/ingest https://example.test/guide",
+        ) is accepted
+        assert await service.handle_file_message(
+            **sender, message_id="file", file_key="offline-key", file_name="guide.pdf",
+        ) is accepted
+
+    await service.drain()
+    assert messenger.texts == [
+        ("command", "该操作仅限管理员执行。"), ("file", "该操作仅限管理员执行。"),
+    ]
+    download.assert_not_called()
+    archive.assert_not_called()
+    assert not messenger.cards and not messenger.replies
+
+
+async def test_feishu_guest_bare_link_is_read_only(workspace, monkeypatch):
+    db, settings, _ = workspace
+    settings.feishu_admin_open_ids = "ou_admin"
+    url = "https://example.test/guide"
+    router = ScriptedRouter([
+        call_chunks("ingest_url", json.dumps({"url": url}), "archive"),
+        call_chunks("read_url", json.dumps({"url": url}), "read-url"),
+        [choice({"content": "这是测试指南。"}, "stop")],
+    ])
+    fetch = AsyncMock(
+        return_value=FetchedPage(url, "测试指南", "摘要", "正文", SourceType.RSS, [], None)
+    )
+    archive = AsyncMock()
+    monkeypatch.setattr("xclaw.tools.web.fetch_url_content", fetch)
+    monkeypatch.setattr(core, "ingest_url", archive)
+    monkeypatch.setattr("xclaw.tools.web.ingest_url", archive)
+    vault = MarkdownVault(settings.vault_dir)
+    messenger = Messenger()
+    service = FeishuBotService(db, settings, messenger, router=router, vault=vault)
+    stats = db.get_stats()
+    vault_files = sorted(settings.vault_dir.rglob("*.md"))
+
+    assert await service.handle_text_message(
+        chat_id="chat", message_id="link", text=url, sender_open_id="ou_guest",
+    )
+    await service.drain()
+    denied_tool = json.loads(router.requests[1][0][-1]["content"])
+    assert denied_tool["error"] == "Unknown tool: ingest_url"
+    fetch.assert_awaited_once_with(url, settings=settings)
+    archive.assert_not_called()
+    assert db.get_stats() == stats
+    assert sorted(settings.vault_dir.rglob("*.md")) == vault_files
+    assert not messenger.texts and not messenger.cards
+    assert messenger.replies[-1][1]["elements"][-1]["content"] == "这是测试指南。"
 
 
 @pytest.mark.parametrize("outcome", ["notes", "empty", "busy", "source-error"])
@@ -1127,6 +1193,57 @@ async def test_openapi_messenger_builds_patch_request_and_checks_response(monkey
         messenger.patch_card("om_reply", card)
 
 
+async def test_feishu_drops_new_inbound_events_at_capacity(workspace, monkeypatch, caplog):
+    pytest.importorskip("lark_oapi")
+    db, settings, _ = workspace
+    lark, _, toast_response = await feishu._load_feishu_sdk()
+    service = FeishuBotService(db, settings, Messenger())
+    reporter = feishu.BotRuntimeReporter(settings.data_dir, "feishu")
+    client = feishu.build_feishu_ws_client(
+        lark, toast_response, "app", "offline", service, reporter,
+    )
+    release_messages = asyncio.Event()
+    release_scheduler = asyncio.Event()
+    handled = []
+
+    async def handle(*, message_id, **kwargs):
+        handled.append(message_id)
+        await release_messages.wait()
+
+    def dispatch(message_id, kind="text"):
+        client._event_handler._do_without_validation(json.dumps({
+            "schema": "2.0",
+            "header": {"event_type": "im.message.receive_v1", "event_id": message_id},
+            "event": {"message": {
+                "message_id": message_id, "chat_id": "chat", "message_type": kind,
+                "content": json.dumps({"text": "offline message"}),
+            }},
+        }).encode())
+
+    monkeypatch.setattr(service, "handle_text_message", handle)
+    monkeypatch.setattr(service, "handle_unsupported_media", handle)
+    scheduler = service._schedule(release_scheduler.wait())
+    accepted = [f"message-{index}" for index in range(feishu._MAX_EVENT_TASKS - 1)]
+    try:
+        for message_id in accepted:
+            dispatch(message_id)
+        dispatch("audio", "audio")
+        dispatch("overflow")
+        release_messages.set()
+        await asyncio.gather(*(service._background_tasks - {scheduler}))
+        assert handled == [*accepted, "audio"]
+        assert not scheduler.done()
+        warning = "Dropping Feishu message because event workers are busy"
+        assert ("xclaw.channels.feishu", 30, warning) in caplog.record_tuples
+        dispatch("after-capacity")
+        await asyncio.gather(*(service._background_tasks - {scheduler}))
+        assert handled[-1] == "after-capacity"
+    finally:
+        release_messages.set()
+        release_scheduler.set()
+        await service.drain()
+
+
 @pytest.mark.parametrize("heartbeat_mode", ["disabled", "normal", "retry"])
 def test_websocket_dispatch_and_signal_shutdown(
     workspace, monkeypatch, heartbeat_mode, source_errors, caplog
@@ -1261,7 +1378,7 @@ def test_websocket_dispatch_and_signal_shutdown(
                 for replay in (1, 2):
                     payload = event(
                         "im.message.receive_v1", f"evt-{kind}-{replay}",
-                        {"message": {
+                        {"sender": {"sender_id": {"open_id": "ou_admin"}}, "message": {
                             "message_type": kind, "message_id": f"om_{kind}", "chat_id": "chat",
                             "content": json.dumps({
                                 "image_key": "image_key",
@@ -1393,6 +1510,7 @@ async def test_feishu_link_ingest_acknowledges_then_pushes(
     workspace, monkeypatch, message, expected_url, already_exists
 ):
     db, settings, [note, _] = workspace
+    settings.feishu_admin_open_ids = "ou_admin"
     messenger = Messenger()
     router = object()
     service = FeishuBotService(db, settings, messenger, router=router)
@@ -1408,12 +1526,14 @@ async def test_feishu_link_ingest_acknowledges_then_pushes(
         return IngestResult(note, already_exists, 0)
 
     monkeypatch.setattr(core, "ingest_url", archive)
-    assert await service.handle_text_message(chat_id="chat", message_id="link", text=message)
+    assert await service.handle_text_message(
+        chat_id="chat", message_id="link", text=message, sender_open_id="ou_admin",
+    )
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
         assert messenger.cards == []
         assert not await service.handle_text_message(
-            chat_id="chat", message_id="link", text=message
+            chat_id="chat", message_id="link", text=message, sender_open_id="ou_admin",
         )
     finally:
         finish.set()
@@ -1527,8 +1647,10 @@ async def test_feishu_web_command_and_help(workspace, monkeypatch):
     assert "直接发送单个链接" in help_card["elements"][0]["content"]
 
 
-async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeypatch):
+@pytest.mark.parametrize("admin_ids", ["", "ou_admin"])
+async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeypatch, admin_ids):
     db, settings, [note, _] = workspace
+    settings.feishu_admin_open_ids = admin_ids
     messenger = Messenger()
     source_url = note.source_url
     router = ScriptedRouter([
@@ -1553,7 +1675,8 @@ async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeyp
     service = FeishuBotService(db, settings, messenger, router=router)
     await service.handle_text_message(chat_id="chat", message_id="search", text="联网查 cursor")
     await service.handle_text_message(
-        chat_id="chat", message_id="archive", text=f"归档 {source_url}"
+        chat_id="chat", message_id="archive", text=f"归档 {source_url}",
+        sender_open_id="ou_admin" if admin_ids else "",
     )
     assert not messenger.texts
     search_payload = json.loads(router.requests[1][0][-1]["content"])
@@ -1907,6 +2030,7 @@ async def test_feishu_file_message_acks_before_background_ingest(
     workspace, monkeypatch, caplog, filename, outcome,
 ):
     db, settings, [note, _] = workspace
+    settings.feishu_admin_open_ids = "ou_admin"
     messenger = Messenger()
     router = ScriptedRouter([])
     service = FeishuBotService(db, settings, messenger, router=router)
@@ -1956,7 +2080,10 @@ async def test_feishu_file_message_acks_before_background_ingest(
     monkeypatch.setattr(core, archive_function, archive)
     monkeypatch.setattr(messenger, "send_card", send_card)
     chat_id = "" if outcome == "no_chat" else "chat"
-    kwargs = dict(chat_id=chat_id, message_id="attachment", file_key="key", file_name=filename)
+    kwargs = dict(
+        chat_id=chat_id, message_id="attachment", file_key="key", file_name=filename,
+        sender_open_id="ou_admin",
+    )
     assert await service.handle_file_message(**kwargs)
     assert messenger.texts == [("attachment", acknowledgement)]
     assert not await service.handle_file_message(**kwargs)

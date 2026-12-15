@@ -837,7 +837,7 @@ async def test_service_document_ingest_replies_passively_and_writes_shared_kb(
         messenger = qq.QQAPIMessenger(tokens, client, attachments)
         service = qq.QQBotService(db, settings, messenger, vault=vault, router=router)
         assert await service.handle_event("C2C_MESSAGE_CREATE", {
-            "id": "attachment", "author": {"user_openid": "user"}, "attachments": [
+            "id": "attachment", "author": {"user_openid": "qq-admin"}, "attachments": [
                 {"filename": filename, "url": "//cdn.example.test/file"},
             ],
         })
@@ -848,7 +848,7 @@ async def test_service_document_ingest_replies_passively_and_writes_shared_kb(
     replies = [json.loads(request.content) for request in requests]
     assert [reply["msg_seq"] for reply in replies] == [1, 2]
     assert {reply["msg_id"] for reply in replies} == {"attachment"}
-    assert db.list_recent_chat_messages("qq:c2c:user")[0]["content"] == f"[文档] {filename}"
+    assert db.list_recent_chat_messages("qq:c2c:qq-admin")[0]["content"] == f"[文档] {filename}"
 
 
 async def test_schedulers_leave_other_channels_jobs_due(workspace, transport):
@@ -900,6 +900,39 @@ class FakeSocket:
 
     async def sent(self):
         return await asyncio.wait_for(self.outbound.get(), timeout=2)
+
+
+async def test_qq_drops_new_inbound_events_at_capacity(transport, caplog):
+    tokens, http, _ = transport
+    release = asyncio.Event()
+    handled = []
+
+    async def handle_event(event_type, payload):
+        handled.append(payload["id"])
+        await release.wait()
+
+    gateway = qq.QQWebSocketClient(tokens, http, Mock(handle_event=handle_event))
+
+    def dispatch(message_id):
+        gateway._dispatch({"t": "C2C_MESSAGE_CREATE", "d": {"id": message_id}})
+
+    accepted = [f"message-{index}" for index in range(qq._MAX_EVENT_TASKS)]
+    try:
+        for message_id in accepted:
+            dispatch(message_id)
+        dispatch("overflow")
+        assert len(gateway._event_tasks) == qq._MAX_EVENT_TASKS
+        warning = "Dropping QQ message because event workers are busy"
+        assert ("xclaw.channels.qq", 30, warning) in caplog.record_tuples
+    finally:
+        release.set()
+        await asyncio.gather(*gateway._event_tasks)
+
+    assert not gateway._event_tasks
+    assert handled == accepted
+    dispatch("after-capacity")
+    await asyncio.gather(*gateway._event_tasks)
+    assert handled == [*accepted, "after-capacity"]
 
 
 async def test_gateway_handshake_dispatch_heartbeat_reconnect_resume_and_shutdown(

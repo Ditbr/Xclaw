@@ -386,6 +386,7 @@ def register_web_tools(
     router: ModelRouter,
     embed_provider: EmbeddingProvider | None = None,
     vault: MarkdownVault | None = None,
+    allow_ingest: bool = True,
 ) -> None:
     async def search(args: WebSearchArguments) -> dict:
         try:
@@ -466,11 +467,12 @@ def register_web_tools(
         github_repo_updates,
         timeout=settings.http_timeout_seconds + 1,
     )
-    registry.register(
-        "ingest_url",
-        "Read and archive a public HTTP(S) URL as a local knowledge note. "
-        "Use when the user asks to save, archive, or deep-study a link in the knowledge base.",
-        UrlArguments,
-        archive,
-        timeout=settings.llm_timeout_seconds + 6 * settings.http_timeout_seconds,
-    )
+    if allow_ingest:
+        registry.register(
+            "ingest_url",
+            "Read and archive a public HTTP(S) URL as a local knowledge note. "
+            "Use when the user asks to save, archive, or deep-study a link in the knowledge base.",
+            UrlArguments,
+            archive,
+            timeout=settings.llm_timeout_seconds + 6 * settings.http_timeout_seconds,
+        )

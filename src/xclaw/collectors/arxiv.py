@@ -13,8 +13,8 @@ from xclaw.collectors.base import (
     USER_AGENT,
     BaseCollector,
     clean_text,
+    fetch_bounded_bytes,
     parse_datetime,
-    request_with_retry,
 )
 from xclaw.models import RawItem, SourceConfig, SourceType
 
@@ -82,29 +82,31 @@ class ArxivCollector(BaseCollector):
         else:
             search_query = cat_expr or query_expr
 
-        async def request() -> httpx.Response:
+        async def wait_for_request_slot() -> None:
             delay = self._next_request_at - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
             self._next_request_at = time.monotonic() + ARXIV_REQUEST_INTERVAL
-            return await client.get(
-                ARXIV_API_URL,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/atom+xml, application/xml;q=0.9",
-                },
-                params={
-                    "search_query": search_query,
-                    "start": 0,
-                    "max_results": max_results,
-                    "sortBy": "submittedDate",
-                    "sortOrder": "descending",
-                },
-            )
 
         try:
             async with self._request_lock:
-                response = await request_with_retry(request)
+                body = await fetch_bounded_bytes(
+                    client,
+                    ARXIV_API_URL,
+                    headers={
+                        "User-Agent": USER_AGENT,
+                        "Accept": "application/atom+xml, application/xml;q=0.9",
+                    },
+                    params={
+                        "search_query": search_query,
+                        "start": 0,
+                        "max_results": max_results,
+                        "sortBy": "submittedDate",
+                        "sortOrder": "descending",
+                    },
+                    follow_redirects=client.follow_redirects,
+                    before_request=wait_for_request_slot,
+                )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 403:
                 raise
@@ -116,10 +118,10 @@ class ArxivCollector(BaseCollector):
                 request=exc.request,
                 response=exc.response,
             ) from exc
-        return self._parse_atom(source.id, response.text)
+        return self._parse_atom(source.id, body)
 
     @staticmethod
-    def _parse_atom(source_id: str, xml_text: str) -> list[RawItem]:
+    def _parse_atom(source_id: str, xml_text: str | bytes) -> list[RawItem]:
         root = ET.fromstring(xml_text)
         items: list[RawItem] = []
 

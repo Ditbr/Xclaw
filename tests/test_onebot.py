@@ -208,9 +208,8 @@ async def test_private_text_admin_and_channel_settings(workspace, wire):
     assert messages[-1] == {"role": "user", "content": "你好"}
     assert "实时搜索后端" in messages[0]["content"]
     tool_names = {tool["function"]["name"] for tool in options["tools"]}
-    assert {
-        "search_knowledge", "web_search", "create_watch_job", "remember_fact", "ingest_url",
-    } <= tool_names
+    assert {"search_knowledge", "web_search", "create_watch_job", "remember_fact"} <= tool_names
+    assert "ingest_url" not in tool_names
     assert socket.requests[0][0] == "send_private_msg"
     assert socket.requests[0][1]["user_id"] == USER
     assert replies(socket)[0] == "QQ：\n\n看 https://example.com。"

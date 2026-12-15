@@ -81,6 +81,23 @@ def workspace(tmp_path):
     return settings, db
 
 
+@pytest.mark.parametrize(("path", "status"), [
+    ("/", 200), ("/api/overview", 200), ("/missing", 404),
+])
+def test_dashboard_security_headers(workspace, path, status):
+    response = TestClient(create_dashboard_app(*workspace)).get(path)
+    assert response.status_code == status
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Content-Security-Policy"] == (
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+
+
 def test_overview_and_offline_shell(workspace):
     client = TestClient(create_dashboard_app(*workspace))
     page = client.get("/")

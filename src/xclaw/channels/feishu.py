@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import signal
+from collections.abc import Coroutine
 from contextlib import AsyncExitStack
 from io import BytesIO
 from sqlite3 import Error as SQLiteError
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from xclaw.storage.vault import MarkdownVault
 
 logger = logging.getLogger(__name__)
+_MAX_EVENT_TASKS = 128
 
 # Retain the original Feishu import paths for shared assistant APIs.
 FeishuBotService = AssistantService
@@ -275,14 +277,24 @@ def build_feishu_ws_client(
     reporter: BotRuntimeReporter,
 ) -> Any:
     """Build a Feishu WebSocket client on the running event loop."""
+    event_tasks: set[asyncio.Task[Any]] = set()
+
+    def schedule_message(coro: Coroutine[Any, Any, Any]) -> None:
+        task = service._schedule(coro)
+        event_tasks.add(task)
+        task.add_done_callback(event_tasks.discard)
+
     def on_message(data: Any) -> None:
         event = getattr(data, "event", None)
         message = getattr(event, "message", None)
         if message is None or not message.message_id:
             return
+        if len(event_tasks) >= _MAX_EVENT_TASKS:
+            logger.warning("Dropping Feishu message because event workers are busy")
+            return
         message_type = message.message_type
         if message_type in {"audio", "media"}:
-            service._schedule(service.handle_unsupported_media(message_id=message.message_id))
+            schedule_message(service.handle_unsupported_media(message_id=message.message_id))
             return
         sender_id = getattr(getattr(event, "sender", None), "sender_id", None)
         metadata = {
@@ -294,21 +306,21 @@ def build_feishu_ws_client(
             attachment = _extract_feishu_file(message.content or "")
             if attachment is not None:
                 key, name = attachment
-                service._schedule(
+                schedule_message(
                     service.handle_file_message(file_key=key, file_name=name, **metadata)
                 )
         elif message_type in {"image", "post"}:
             text, image_key = _extract_feishu_content(message_type, message.content or "")
             if image_key:
-                service._schedule(
+                schedule_message(
                     service.handle_image_message(image_key=image_key, prompt=text or "", **metadata)
                 )
             elif text is not None:
-                service._schedule(service.handle_text_message(text=text, **metadata))
+                schedule_message(service.handle_text_message(text=text, **metadata))
         else:
             text = _extract_feishu_message_text(message_type, message.content or "")
             if text is not None:
-                service._schedule(service.handle_text_message(text=text, **metadata))
+                schedule_message(service.handle_text_message(text=text, **metadata))
 
     def on_card_action(data: Any) -> Any:
         event = getattr(data, "event", None)

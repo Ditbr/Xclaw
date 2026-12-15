@@ -179,7 +179,8 @@ _ASSISTANT_TOOL_PROMPT = (
     "找到足够的结果后直接综合回答，通常调用工具 1–2 次即可。"
     "引用工具返回的 URL，标记为「🌐 联网检索来源」。"
     "快速阅读网页、论文或仓库并回答问题时，用 read_url(url)，无需保存。"
-    "用户要求保存、归档或深入研读链接并纳入知识库时，用 ingest_url(url)，回复摘要与文档 ID。"
+    "用户要求保存、归档或深入研读链接并纳入知识库时，若有 ingest_url 工具，"
+    "调用后回复摘要与文档 ID。"
     "用 list_recent_items 看采集条目，get_system_status 查看运行状态，"
     "manage_sources 查看信源，record_feedback 记录反馈，read_profile 读取兴趣画像。"
     "只有用户明确请求时才执行修改或记录反馈。"
@@ -948,6 +949,9 @@ class AssistantService:
             return False
         if self._reporter is not None:
             self._reporter.record_message_received()
+        if self._enable_ingest and not self._is_admin(sender_open_id):
+            await self._send_text(message_id, "该操作仅限管理员执行。")
+            return True
         name = file_name.strip().lower()
         if name.endswith(".pdf"):
             await self._send_text(
@@ -1245,6 +1249,13 @@ class AssistantService:
         if self._reporter is not None:
             self._reporter.record_message_received()
         chat_id = chat_id.strip()
+        cmd, *tail = cleaned.split(maxsplit=1)
+        argument = tail[0] if tail else ""
+        is_admin = self._is_admin(sender_open_id)
+        if self._enable_ingest and cmd == "/ingest" and not is_admin:
+            await self._send_text(message_id, "该操作仅限管理员执行。")
+            return True
+
         for plugin in self._plugins:
             reply = await plugin.handle_message(
                 chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
@@ -1255,8 +1266,6 @@ class AssistantService:
                 await self._send_text(message_id, reply)
                 return True
 
-        cmd, *tail = cleaned.split(maxsplit=1)
-        argument = tail[0] if tail else ""
         admin_command = (
             cmd in {"/bind", "/unbind", "/collect", "/weekly"}
             or (cmd in {"/profile", "/prefix"} and bool(argument))
@@ -1265,14 +1274,16 @@ class AssistantService:
                 and argument.split(maxsplit=1)[0] in {"enable", "disable", "reset", "add", "remove"}
             )
         )
-        if self._enable_knowledge_tools and admin_command and not self._is_admin(sender_open_id):
+        if self._enable_knowledge_tools and admin_command and not is_admin:
             await self._send_text(message_id, "该操作仅限管理员执行。")
         elif self._enable_knowledge_tools and cmd == "/collect":
             await self._send_text(message_id, "正在触发采集与情报漏斗，完成后自动推送结果...")
             self._schedule(self._collect(chat_id, message_id))
         elif self._enable_knowledge_tools and cmd == "/weekly":
             await self._schedule_weekly(chat_id, message_id, argument)
-        elif self._enable_ingest and (cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned)):
+        elif self._enable_ingest and is_admin and (
+            cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned)
+        ):
             url = argument if cmd == "/ingest" else cleaned
             if not url:
                 await self._send_text(message_id, "用法：/ingest <URL>")
@@ -1915,7 +1926,7 @@ class AssistantService:
                         ]
                     )
 
-        is_admin = self._enable_knowledge_tools and self._is_admin(sender_open_id)
+        is_admin = self._is_admin(sender_open_id)
         memory_scope = (sender_open_id.strip() or chat_id.strip()) if self._enable_memory else ""
         channel = classify_channel(chat_id)
         run_id = f"chat-{channel}-{uuid4().hex[:10]}"
@@ -1952,6 +1963,7 @@ class AssistantService:
                     register_web_tools(
                         registry, db=self._db, settings=self._settings, router=router,
                         embed_provider=self._embed_provider, vault=self._vault,
+                        allow_ingest=is_admin,
                     )
                 if self._enable_watchlist:
                     register_watchlist_tools(registry, db=self._db, chat_id=chat_id)
@@ -1984,7 +1996,7 @@ class AssistantService:
                         "\n当前会话已有最近一张图片，如用户要求修改、换背景、加元素、改风格，"
                         "请直接调用 edit_image。"
                     )
-                if is_admin:
+                if self._enable_knowledge_tools and is_admin:
                     prompt += (
                         "\n用 manage_sources 管理信源，用 add_custom_source 和 "
                         "remove_custom_source 添加或移除自定义信源。"
@@ -2104,10 +2116,11 @@ class AssistantService:
         label = "已暂停" if action == "pause_job" else "已删除"
         return CardToast("success", f"{label}任务 #{job_id}。")
 
-    def _schedule(self, coro: Coroutine[Any, Any, Any]) -> None:
+    def _schedule(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
         task.add_done_callback(self._task_finished)
+        return task
 
     def _task_finished(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.discard(task)

@@ -88,6 +88,7 @@ _MARKDOWN_RULE_RE = re.compile(r"(?m)^[^\S\r\n]*(?:-{3,}|\*{3,}|_{3,})[^\S\r\n]*
 _MARKDOWN_EMPHASIS_RE = re.compile(r"(\*\*|__|~~)([^\n]+?)\1")
 _EXCESS_BLANK_LINES_RE = re.compile(r"\r?\n(?:[ \t]*\r?\n){2,}")
 _MESSAGE_TYPES = {"C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"}
+_MAX_EVENT_TASKS = 128
 _QQ_ASSISTANT_PROMPT = (
     "你是 QQ 里的 Xclaw 助手。像在 QQ 上帮朋友一样聊，用日常中文直接回答，"
     "句子和段落都尽量短，结合当前会话理解追问，必要时跟随用户的语言。"
@@ -813,6 +814,9 @@ class QQWebSocketClient:
                 self._reporter.mark_connected()
             logger.info("QQ gateway ready")
         elif isinstance(event_type, str) and event_type in _MESSAGE_TYPES:
+            if len(self._event_tasks) >= _MAX_EVENT_TASKS:
+                logger.warning("Dropping QQ message because event workers are busy")
+                return
             task = asyncio.create_task(self._handle_event(event_type, payload))
             self._event_tasks.add(task)
             task.add_done_callback(self._event_tasks.discard)
