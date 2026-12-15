@@ -85,13 +85,18 @@ def test_compose_uses_loopback_and_shared_workspace():
     assert dashboard["build"]["context"] == "."
     assert dashboard["build"]["args"]["PYPI_INDEX_URL"] == "${PYPI_INDEX_URL:-}"
     assert dashboard["ports"] == ["127.0.0.1:8000:8000"]
+    assert dashboard["mem_limit"] == "${DASHBOARD_MEM_LIMIT:-512m}"
     assert "profiles" not in dashboard
     assert bot["profiles"] == ["feishu"]
     assert bot["command"] == ["xclaw", "serve", "--with-heartbeat"]
+    assert bot["mem_limit"] == "${BOT_MEM_LIMIT:-512m}"
     assert qq["profiles"] == ["qq"]
     assert qq["command"] == ["xclaw", "serve-qq"]
+    assert qq["mem_limit"] == "${BOT_MEM_LIMIT:-512m}"
+    assert services["bot-onebot"]["mem_limit"] == "${BOT_MEM_LIMIT:-512m}"
     assert bot_all["profiles"] == ["all"]
     assert bot_all["command"] == ["xclaw", "serve-all", "--with-heartbeat"]
+    assert bot_all["mem_limit"] == "${BOT_ALL_MEM_LIMIT:-768m}"
     for service in (bot, qq, bot_all):
         assert "ports" not in service
         assert service["image"] == dashboard["image"]

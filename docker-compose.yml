@@ -16,6 +16,7 @@ services:
     env_file: &env_file
       - path: .env
         required: false
+    mem_limit: ${DASHBOARD_MEM_LIMIT:-512m}
     restart: unless-stopped
     healthcheck:
       test:
@@ -40,6 +41,7 @@ services:
     env_file: *env_file
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve", "--with-heartbeat"]
+    mem_limit: ${BOT_MEM_LIMIT:-512m}
     restart: unless-stopped
 
   bot-qq:
@@ -51,6 +53,7 @@ services:
     env_file: *env_file
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-qq"]
+    mem_limit: ${BOT_MEM_LIMIT:-512m}
     restart: unless-stopped
 
   bot-onebot:
@@ -62,6 +65,7 @@ services:
     env_file: *env_file
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-onebot"]
+    mem_limit: ${BOT_MEM_LIMIT:-512m}
     restart: unless-stopped
 
   bot-all:
@@ -73,4 +77,5 @@ services:
     env_file: *env_file
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-all", "--with-heartbeat"]
+    mem_limit: ${BOT_ALL_MEM_LIMIT:-768m}
     restart: unless-stopped
