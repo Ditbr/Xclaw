@@ -409,8 +409,6 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   font-variant-numeric: tabular-nums; }
 .res-detail { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere; }
-.res-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
-  gap: 16px; }
 .meter { height: 8px; border-radius: 999px; background: var(--track); overflow: hidden; }
 .meter > span {
   display: block; height: 100%; border-radius: inherit; background: var(--tone, var(--brand));
@@ -419,6 +417,39 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .meter.is-animated > span { animation: meter-grow .62s cubic-bezier(.22, 1, .36, 1) backwards; }
 @keyframes meter-grow { from { transform: scaleX(0); } }
 .meta-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+
+/* ---------- resource gauges ---------- */
+.gauge-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px;
+  grid-auto-rows: 1fr; }
+.gauge-card {
+  display: grid; grid-template-rows: auto auto 1fr; gap: 10px; justify-items: center;
+  min-width: 0; padding: 18px 16px 16px; text-align: center;
+  transition: transform .18s cubic-bezier(.22, 1, .36, 1), box-shadow .18s ease, border-color .18s ease;
+}
+.gauge-card:hover {
+  transform: translateY(-2px); border-color: var(--border-strong); box-shadow: var(--shadow-md);
+}
+.gauge { display: block; width: 124px; height: 124px; }
+.gauge .gauge-track { fill: none; stroke: var(--track); stroke-width: 10; }
+.gauge .gauge-track.is-dashed {
+  stroke: var(--border-strong); stroke-dasharray: 1.5 7; stroke-linecap: round;
+}
+.gauge .gauge-arc {
+  fill: none; stroke: var(--tone, var(--brand)); stroke-width: 10; stroke-linecap: round;
+}
+.gauge.is-animated .gauge-arc { animation: gauge-sweep .9s cubic-bezier(.22, 1, .36, 1) backwards; }
+@keyframes gauge-sweep { from { stroke-dasharray: 0 100; } }
+.gauge text { fill: var(--text); text-anchor: middle; font-weight: 700;
+  font-variant-numeric: tabular-nums; }
+.gauge text.gauge-sub { fill: var(--muted); font-weight: 600; font-size: 10px; letter-spacing: .04em; }
+.gauge-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.gauge-facts { display: grid; gap: 5px; align-content: start; width: 100%; margin: 0; }
+.gauge-facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.gauge-facts dt { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.gauge-facts dd {
+  margin: 0; font-size: 12px; color: var(--text-2); text-align: right;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
 
 /* ---------- charts ---------- */
 .chart-scroll { overflow-x: auto; }
@@ -432,9 +463,26 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   font-size: 12px; color: var(--muted); }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
 .swatch { width: 9px; height: 9px; border-radius: 3px; flex: none; }
-.trend-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
-.trend-card { display: grid; gap: 8px; padding: 14px 16px; }
-.trend-card .chart { height: 84px; }
+.trend-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.trend-card { display: grid; gap: 10px; padding: 16px 18px 14px; min-width: 0; }
+.trend-card .chart { height: 148px; }
+.trend-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 6px 12px; flex-wrap: wrap;
+}
+.trend-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px;
+  font-weight: 600; color: var(--text); }
+.trend-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--series, var(--brand));
+  flex: none; }
+.trend-value { font-size: 20px; font-weight: 700; color: var(--text); line-height: 1.2;
+  letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.trend-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.trend-stat {
+  display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface-3);
+  font-size: 11.5px; color: var(--muted);
+}
+.trend-stat b { font-weight: 650; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .storage-bar { display: flex; height: 10px; border-radius: 999px; background: var(--track);
   margin: 4px 0 12px; }
 .storage-bar > span {
@@ -450,6 +498,24 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   position: relative; z-index: 1;
 }
 @keyframes storage-grow { from { transform: scaleX(0); } }
+.offsite-strip {
+  display: grid; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--neutral));
+  background: var(--tone-soft, var(--neutral-soft));
+}
+.offsite-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.offsite-head strong { font-size: 13px; font-weight: 650; color: var(--text); }
+.offsite-facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 8px 14px; margin: 0;
+}
+.offsite-facts > div { display: grid; gap: 1px; min-width: 0; }
+.offsite-facts dt { font-size: 11.5px; color: var(--muted); }
+.offsite-facts dd {
+  margin: 0; font-size: 12.5px; color: var(--text-2);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.offsite-error { font-size: 12px; color: var(--bad); overflow-wrap: anywhere; }
 
 /* ---------- chart motion: entrance ---------- */
 .chart-bar-rise { transform-box: fill-box; transform-origin: 50% 100%; }
@@ -458,14 +524,23 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 }
 @keyframes chart-rise { from { transform: scaleY(0); opacity: .25; } }
 
-.spark-line { stroke-dasharray: 1; stroke-dashoffset: 0; }
-.spark.is-animated .spark-line { animation: spark-draw .82s cubic-bezier(.22, 1, .36, 1) backwards; }
-.spark.is-animated .spark-area { animation: spark-fade .7s ease .16s backwards; }
-.spark-point { transform-box: fill-box; transform-origin: 50% 50%; cursor: default; }
-.spark.is-animated .spark-point { animation: spark-pop .36s cubic-bezier(.22, 1, .36, 1) backwards; }
-@keyframes spark-draw { from { stroke-dashoffset: 1; } }
-@keyframes spark-fade { from { opacity: 0; } }
-@keyframes spark-pop { from { opacity: 0; transform: scale(.3); } }
+/* ---------- sampling trend: smooth area + interactive scrubber ---------- */
+.trend-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round;
+  stroke-dasharray: 1; stroke-dashoffset: 0; }
+.trend-band, .trend-area { pointer-events: none; }
+.trend.is-animated .trend-line { animation: trend-draw .9s cubic-bezier(.22, 1, .36, 1) backwards; }
+.trend.is-animated .trend-area, .trend.is-animated .trend-band {
+  animation: trend-fade .7s ease .12s backwards;
+}
+@keyframes trend-draw { from { stroke-dashoffset: 1; } }
+@keyframes trend-fade { from { opacity: 0; } }
+.trend-hit { fill: var(--brand); fill-opacity: 0; pointer-events: all; cursor: crosshair; }
+.trend-cursor { opacity: 0; pointer-events: none; transition: opacity .15s ease; }
+.trend-cursor.is-active { opacity: 1; }
+.trend-cursor-line { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 3 3; }
+.trend-cursor-halo { fill: var(--series, var(--brand)); fill-opacity: .16; }
+.trend-cursor-dot { fill: #FFFFFF; stroke: var(--series, var(--brand)); stroke-width: 2; }
+.trend-marker { pointer-events: none; }
 
 /* ---------- chart motion: hover / focus feedback ---------- */
 .chart-band {
@@ -491,20 +566,6 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .chart-bar.is-segment:hover, .chart-bar.is-segment:focus-visible {
   stroke: rgba(15, 23, 42, .55); stroke-width: 1.5; paint-order: stroke;
 }
-
-.spark-hit { fill: var(--brand); fill-opacity: 0; pointer-events: all; }
-.spark-halo {
-  fill: var(--brand); fill-opacity: .16; stroke: none; opacity: 0;
-  transform-box: fill-box; transform-origin: 50% 50%;
-  transition: opacity .18s ease, transform .2s cubic-bezier(.34, 1.56, .64, 1);
-}
-.spark-dot { transform-box: fill-box; transform-origin: 50% 50%;
-  transition: transform .2s cubic-bezier(.34, 1.56, .64, 1), fill .18s ease; }
-.spark-point:focus-visible { outline: none; }
-.spark-point:hover .spark-dot, .spark-point:focus-visible .spark-dot {
-  transform: scale(1.7); fill: var(--brand);
-}
-.spark-point:hover .spark-halo, .spark-point:focus-visible .spark-halo { opacity: 1; transform: scale(1.15); }
 
 /* ---------- floating chart tooltip ---------- */
 .chart-tooltip {
@@ -731,27 +792,35 @@ body.detail-lock { overflow: hidden; }
   .app, .sidebar, .sidebar > *,
   #sidebar-collapse .sidebar-pane, #sidebar-collapse .sidebar-chevron { transition: none; }
   .chart-bars.is-animated .chart-bar-rise,
-  .spark.is-animated .spark-line, .spark.is-animated .spark-area, .spark.is-animated .spark-point,
+  .trend.is-animated .trend-line, .trend.is-animated .trend-area, .trend.is-animated .trend-band,
+  .gauge.is-animated .gauge-arc,
   .ring.is-animated .arc, .meter.is-animated > span, .storage-bar.is-animated > span {
     animation: none;
   }
-  .chart-band, .chart-bar, .spark-dot, .spark-halo, .storage-bar > span { transition: none; }
-  .chart-bar:hover, .chart-bar:focus-visible,
-  .spark-point:hover .spark-dot, .spark-point:focus-visible .spark-dot,
-  .spark-point:hover .spark-halo, .spark-point:focus-visible .spark-halo,
+  .chart-band, .chart-bar, .gauge-card, .trend-cursor, .storage-bar > span { transition: none; }
+  .chart-bar:hover, .chart-bar:focus-visible, .gauge-card:hover,
   .storage-bar > span:hover, .storage-bar > span:focus-visible { transform: none; }
 }
 
 /* ---------- responsive (container queries follow the width left by the sidebar) ---------- */
+@container content (max-width: 1060px) {
+  .gauge-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @container content (max-width: 960px) {
-  .kpis, .trend-grid, .cat-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpis, .cat-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .span-4, .span-5, .span-7, .span-8 { grid-column: span 12; }
+}
+@container content (max-width: 820px) {
+  .gauge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container content (max-width: 740px) {
   .bot-cards { grid-template-columns: minmax(0, 1fr); }
   .stat-grid.wide { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .span-6 { grid-column: span 12; }
   .ops-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@container content (max-width: 520px) {
+  .gauge-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container content (max-width: 440px) {
   .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide {
@@ -782,7 +851,8 @@ body.detail-lock { overflow: hidden; }
   #sidebar-collapse { display: none; }
   .topbar { padding-inline: 16px; }
   .content { padding: 16px; }
-  .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards, .ops-grid {
+  .kpis, .checks, .trend-grid, .gauge-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards,
+  .ops-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
@@ -2333,65 +2403,244 @@ document.addEventListener('keydown', event => {
   }
 });
 
-function sparkline(parent, history, key, label, fixedMax) {
-  const card = add(parent,'div',undefined,'card trend-card');
-  const head = add(card,'div',undefined,'res-head');
-  add(head,'span',label,'res-label');
-  const values = history.map(point => point[key]);
+const trendBucketSize = 36;
+const toneColors = {good:'#00B42A', warn:'#D97706', bad:'#EF4444', neutral:'#64748B', info:'#165DFF'};
+const clockFormat = new Intl.DateTimeFormat(undefined, {
+  hour:'2-digit', minute:'2-digit', hourCycle:'h23'
+});
+const dayClockFormat = new Intl.DateTimeFormat(undefined, {
+  month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23'
+});
+const axisTime = (at, span) => (span > 12 * 3600000 ? dayClockFormat : clockFormat).format(new Date(at));
+const stamp = at => time(new Date(at).toISOString());
+const usageTone = percent => !Number.isFinite(percent) ? 'neutral'
+  : percent >= 85 ? 'bad' : percent >= 70 ? 'warn' : 'good';
+
+function gaugeCard(parent, {title, sub, percent, value, facts, tone}) {
+  const state = tone || usageTone(percent);
+  const card = add(parent,'article',undefined,'card gauge-card ' + state);
+  const ring = svg(card,120,120,title + ' ' + display(value),
+    'gauge' + (entryMotion ? ' is-animated' : ''));
+  const center = {cx:60, cy:60, r:48};
+  const finite = Number.isFinite(percent);
+  svgNode(ring,'circle',{...center, class:'gauge-track' + (finite ? '' : ' is-dashed')});
+  if (finite) {
+    svgNode(ring,'circle',{...center, class:'gauge-arc', pathLength:100,
+      'stroke-dasharray':Math.max(0, Math.min(100, percent)) + ' 100', transform:'rotate(-90 60 60)'});
+  }
+  const main = display(value);
+  svgNode(ring,'text',{x:60, y:63, 'font-size':main.length > 6 ? 15 : main.length > 4 ? 18 : 21}, main);
+  svgNode(ring,'text',{x:60, y:81, class:'gauge-sub'}, sub);
+  add(card,'h4',title,'gauge-title');
+  const list = add(card,'dl',undefined,'gauge-facts');
+  for (const [name, text] of facts) {
+    const item = add(list,'div');
+    add(item,'dt',name);
+    add(item,'dd',display(text));
+  }
+  tipTarget(card, title, [[toneColors[state], sub, main]]);
+  return card;
+}
+
+function niceCeiling(value) {
+  if (!(value > 0)) return 1;
+  const magnitude = 10 ** Math.floor(Math.log10(value));
+  const scaled = value / magnitude;
+  return (scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10) * magnitude;
+}
+function smoothPath(points) {
+  if (points.length < 3) {
+    return points.map((point, index) => (index ? 'L ' : 'M ') + point.x + ' ' + point.y).join(' ');
+  }
+  const count = points.length, gaps = [], slopes = [], tangents = [];
+  for (let index = 0; index < count - 1; index++) {
+    gaps[index] = points[index + 1].x - points[index].x || 1;
+    slopes[index] = (points[index + 1].y - points[index].y) / gaps[index];
+  }
+  tangents[0] = slopes[0];
+  for (let index = 1; index < count - 1; index++) {
+    tangents[index] = slopes[index - 1] * slopes[index] <= 0 ? 0
+      : (slopes[index - 1] + slopes[index]) / 2;
+  }
+  tangents[count - 1] = slopes[count - 2];
+  for (let index = 0; index < count - 1; index++) {
+    if (slopes[index] === 0) { tangents[index] = 0; tangents[index + 1] = 0; continue; }
+    const first = tangents[index] / slopes[index], second = tangents[index + 1] / slopes[index];
+    const weight = first * first + second * second;
+    if (weight > 9) {
+      const scale = 3 / Math.sqrt(weight);
+      tangents[index] = scale * first * slopes[index];
+      tangents[index + 1] = scale * second * slopes[index];
+    }
+  }
+  let path = 'M ' + points[0].x + ' ' + points[0].y;
+  for (let index = 0; index < count - 1; index++) {
+    const from = points[index], to = points[index + 1], step = gaps[index] / 3;
+    path += ' C ' + (from.x + step) + ' ' + (from.y + tangents[index] * step) + ' ' +
+      (to.x - step) + ' ' + (to.y - tangents[index + 1] * step) + ' ' + to.x + ' ' + to.y;
+  }
+  return path;
+}
+
+function prepareTrend(history, key, label, color, fixedMax) {
+  const samples = [];
+  for (const point of history) {
+    const at = Date.parse(point.ts), value = point[key];
+    if (Number.isFinite(at) && Number.isFinite(value)) samples.push({at, value});
+  }
+  samples.sort((first, second) => first.at - second.at);
+  const values = samples.map(sample => sample.value);
+  const total = values.reduce((sum, value) => sum + value, 0);
+  const series = {
+    key, label, color, fixedMax, count: samples.length,
+    from: samples.length ? samples[0].at : 0, to: samples.length ? samples.at(-1).at : 0,
+    latest: values.length ? values.at(-1) : NaN,
+    min: values.length ? Math.min(...values) : NaN,
+    max: values.length ? Math.max(...values) : NaN,
+    avg: values.length ? total / values.length : NaN,
+    bucketed: false, points: []
+  };
+  const raw = () => samples.map(sample => ({at:sample.at, avg:sample.value, min:sample.value,
+    max:sample.value, count:1, start:sample.at, end:sample.at}));
+  const span = series.to - series.from;
+  if (samples.length <= 40 || !(span > 0)) { series.points = raw(); return series; }
+  const width = span / trendBucketSize;
+  const buckets = new Map();
+  for (const sample of samples) {
+    const index = Math.min(trendBucketSize - 1, Math.floor((sample.at - series.from) / width));
+    let bucket = buckets.get(index);
+    if (!bucket) {
+      bucket = {sum:0, count:0, min:sample.value, max:sample.value, start:sample.at, end:sample.at};
+      buckets.set(index, bucket);
+    }
+    bucket.sum += sample.value;
+    bucket.count += 1;
+    bucket.min = Math.min(bucket.min, sample.value);
+    bucket.max = Math.max(bucket.max, sample.value);
+    bucket.start = Math.min(bucket.start, sample.at);
+    bucket.end = Math.max(bucket.end, sample.at);
+  }
+  series.bucketed = true;
+  series.points = [...buckets.keys()].sort((first, second) => first - second).map(index => {
+    const bucket = buckets.get(index);
+    return {at:series.from + (index + .5) * width, avg:bucket.sum / bucket.count,
+      min:bucket.min, max:bucket.max, count:bucket.count, start:bucket.start, end:bucket.end};
+  });
+  return series;
+}
+
+let trendSequence = 0;
+function trendChart(parent, series) {
+  const {label, color, fixedMax, points, bucketed, from, to} = series;
   const format = fixedMax ? pct : num;
-  add(head,'strong',format(values.at(-1)),'res-value');
-  if (!values.some(Number.isFinite)) { add(card,'p',blank,'chart-empty'); return; }
-  const width = 260, height = 84, bottom = 72, padding = 8;
-  const graphic = svg(card,width,height,label,'chart spark' + (entryMotion ? ' is-animated' : ''));
-  const maximum = fixedMax ?? Math.max(1, ...values.filter(Number.isFinite));
+  const card = add(parent,'div',undefined,'card trend-card');
+  card.style.setProperty('--series', color);
+  const head = add(card,'div',undefined,'trend-head');
+  const title = add(head,'span',undefined,'trend-title');
+  add(title,'span',undefined,'trend-dot');
+  add(title,'span',label);
+  add(head,'strong',format(series.latest),'trend-value');
+  const chips = add(card,'div',undefined,'trend-stats');
+  for (const [name, value] of [['最低',series.min],['平均',series.avg],['峰值',series.max]]) {
+    const chip = add(chips,'span',undefined,'trend-stat');
+    add(chip,'span',name);
+    add(chip,'b',format(value));
+  }
+  if (!points.length) { add(card,'p',blank,'chart-empty'); return card; }
+  const width = 560, height = 148, left = 44, right = 14, top = 12, bottom = height - 28;
+  const plotWidth = width - left - right, plotHeight = bottom - top;
+  const span = to - from, count = points.length;
+  const maximum = fixedMax ?? niceCeiling(series.max);
+  const xOf = (at, index) => span > 0 ? left + (at - from) / span * plotWidth
+    : count > 1 ? left + index / (count - 1) * plotWidth : left + plotWidth / 2;
+  const yOf = value => bottom - Math.min(Math.max(value, 0) / maximum, 1) * plotHeight;
+  const graphic = svg(card, width, height, label + ' 采样趋势',
+    'chart trend' + (entryMotion ? ' is-animated' : ''));
   for (const tick of [0, .5, 1]) {
-    const y = bottom - tick * (bottom - padding);
-    svgNode(graphic,'line',{x1:padding,x2:width - padding,y1:y,y2:y,class:'gridline'});
+    const y = bottom - tick * plotHeight;
+    svgNode(graphic,'line',{x1:left, x2:width - right, y1:y, y2:y, class:'gridline'});
+    svgNode(graphic,'text',{x:left - 8, y:y + 4, 'text-anchor':'end'}, format(tick * maximum));
   }
-  let path = '', previous = false, first = null, lastPoint = null;
-  const points = [];
-  const timestamps = history.map(point => Date.parse(point.ts));
-  const span = timestamps.at(-1) - timestamps[0];
-  values.forEach((value,index) => {
-    if (!Number.isFinite(value)) { previous = false; return; }
-    const position = span > 0 ? (timestamps[index] - timestamps[0]) / span : .5;
-    const x = padding + position * (width - 2 * padding);
-    const y = bottom - (bottom - padding) * Math.min(value / maximum, 1);
-    path += (previous ? ' L ' : ' M ') + x + ' ' + y;
-    previous = true;
-    if (first === null) first = x;
-    lastPoint = x;
-    points.push({x,y,value,index});
+  const plotted = points.map((point, index) => ({x:xOf(point.at, index), y:yOf(point.avg), point}));
+  const ticks = span > 0 ? [from, from + span / 2, to] : [from];
+  ticks.forEach((at, index) => {
+    const anchor = ticks.length === 1 ? 'middle'
+      : index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle';
+    svgNode(graphic,'text',{x:span > 0 ? xOf(at, 0) : left + plotWidth / 2, y:height - 8,
+      'text-anchor':anchor}, axisTime(at, span));
   });
-  if (points.length > 1) {
-    svgNode(graphic,'path',{
-      class:'spark-area',
-      d:path + ' L ' + lastPoint + ' ' + bottom + ' L ' + first + ' ' + bottom + ' Z',
-      fill:'#165DFF', 'fill-opacity':.08, stroke:'none'
+  if (bucketed && count > 1) {
+    const upper = plotted.map(item => item.x + ' ' + yOf(item.point.max));
+    const lower = plotted.map(item => item.x + ' ' + yOf(item.point.min)).reverse();
+    svgNode(graphic,'path',{class:'trend-band', fill:color, 'fill-opacity':.1,
+      d:'M ' + upper.join(' L ') + ' L ' + lower.join(' L ') + ' Z'});
+  }
+  const gradientId = 'trend-fill-' + (++trendSequence);
+  const gradient = svgNode(svgNode(graphic,'defs',{}),'linearGradient',{id:gradientId, x1:0, y1:0, x2:0, y2:1});
+  svgNode(gradient,'stop',{offset:'0%', 'stop-color':color, 'stop-opacity':.24});
+  svgNode(gradient,'stop',{offset:'100%', 'stop-color':color, 'stop-opacity':0});
+  if (count > 1) {
+    const line = smoothPath(plotted);
+    svgNode(graphic,'path',{class:'trend-area', fill:'url(#' + gradientId + ')',
+      d:line + ' L ' + plotted.at(-1).x + ' ' + bottom + ' L ' + plotted[0].x + ' ' + bottom + ' Z'});
+    svgNode(graphic,'path',{class:'trend-line', d:line, pathLength:1, stroke:color});
+  } else {
+    svgNode(graphic,'circle',{class:'trend-marker', cx:plotted[0].x, cy:plotted[0].y, r:4,
+      fill:'#FFFFFF', stroke:color, 'stroke-width':2});
+  }
+  const hit = svgNode(graphic,'rect',{class:'trend-hit', x:left, y:top, width:plotWidth, height:plotHeight});
+  const cursor = svgNode(graphic,'g',{class:'trend-cursor'});
+  const cursorLine = svgNode(cursor,'line',{class:'trend-cursor-line', x1:0, x2:0, y1:top, y2:bottom});
+  const cursorHalo = svgNode(cursor,'circle',{class:'trend-cursor-halo', r:9, cx:0, cy:0});
+  const cursorDot = svgNode(cursor,'circle',{class:'trend-cursor-dot', r:4, cx:0, cy:0});
+  let active = -1;
+  const release = () => {
+    active = -1;
+    cursor.classList.remove('is-active');
+    hideTip();
+  };
+  const reveal = (index, pointer) => {
+    const item = plotted[index];
+    if (!item) return;
+    active = index;
+    cursorLine.setAttribute('x1', item.x);
+    cursorLine.setAttribute('x2', item.x);
+    cursorHalo.setAttribute('cx', item.x);
+    cursorHalo.setAttribute('cy', item.y);
+    cursorDot.setAttribute('cx', item.x);
+    cursorDot.setAttribute('cy', item.y);
+    cursor.classList.add('is-active');
+    const point = item.point;
+    const heading = point.start === point.end ? stamp(point.at)
+      : stamp(point.start) + ' ~ ' + stamp(point.end);
+    const rows = bucketed
+      ? [[color,'均值',format(point.avg)],
+        [color,'波动范围',format(point.min) + ' ~ ' + format(point.max)],
+        [toneColors.neutral,'样本数',num(point.count)]]
+      : [[color,'当前值',format(point.avg)]];
+    showTip(cursorDot, heading, rows, pointer);
+  };
+  hit.addEventListener('pointermove', event => {
+    const matrix = graphic.getScreenCTM();
+    const x = matrix ? (event.clientX - matrix.e) / matrix.a : left;
+    let nearest = 0;
+    plotted.forEach((item, index) => {
+      if (Math.abs(item.x - x) < Math.abs(plotted[nearest].x - x)) nearest = index;
     });
-  }
-  svgNode(graphic,'path',{class:'spark-line', d:path, pathLength:1, fill:'none', stroke:'#165DFF',
-    'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'});
-  points.forEach(({x,y,value,index}, order) => {
-    const heading = time(history[index].ts);
-    const point = svgNode(graphic,'g',{class:'spark-point', tabindex: order ? -1 : 0});
-    point.style.animationDelay = (180 + Math.min(order * 22, 320)) + 'ms';
-    svgNode(point,'circle',{class:'spark-hit',cx:x,cy:y,r:9});
-    svgNode(point,'circle',{class:'spark-halo',cx:x,cy:y,r:7});
-    svgNode(point,'circle',{class:'spark-dot',cx:x,cy:y,r:2.4,fill:'#FFFFFF',stroke:'#165DFF','stroke-width':1.6});
-    svgNode(point,'title',{},heading + ' · ' + format(value));
-    tipTarget(point, heading, [['#165DFF', label, format(value)]]);
+    reveal(nearest, true);
   });
+  hit.addEventListener('pointerleave', release);
+  graphic.setAttribute('tabindex','0');
+  graphic.addEventListener('focus', () => reveal(active < 0 ? count - 1 : active, false));
+  graphic.addEventListener('blur', release);
   graphic.addEventListener('keydown', event => {
     const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
-    const nodes = [...graphic.querySelectorAll('.spark-point')];
-    const at = step ? nodes.indexOf(document.activeElement) : -1;
-    if (at < 0 || !nodes[at + step]) return;
+    if (!step) return;
     event.preventDefault();
-    nodes[at].setAttribute('tabindex','-1');
-    nodes[at + step].setAttribute('tabindex','0');
-    nodes[at + step].focus();
+    const base = active < 0 ? count - 1 : active;
+    reveal(Math.min(count - 1, Math.max(0, base + step)), false);
   });
+  return card;
 }
 function storageBreakdown(parent, storage) {
   const block = panel(parent,'工作区存储分布','panel','按目录统计占用，全部为脱敏相对路径');
@@ -2436,6 +2685,28 @@ function storageBreakdown(parent, storage) {
   add(quotaHead,'span','生成文件配额','res-label');
   add(quotaHead,'strong',pct(storage.generated_quota_percent),'res-value');
   meter(quota,'生成文件配额',storage.generated_quota_percent);
+  const offsite = storage.offsite_backup;
+  if (!offsite) return;
+  const strip = add(block,'div',undefined,'offsite-strip ' + (offsite.ok ? 'good' : 'bad'));
+  const stripHead = add(strip,'div',undefined,'offsite-head');
+  add(stripHead,'strong','异地加密灾备');
+  pill(stripHead, offsite.ok ? '已同步' : '同步异常', offsite.ok ? 'good' : 'bad', true);
+  if (offsite.encrypted === true) pill(stripHead,'已加密','good');
+  else if (offsite.encrypted === false) pill(stripHead,'未加密','warn');
+  const offsiteFacts = add(strip,'dl',undefined,'offsite-facts');
+  const offsiteEntries = [
+    ['归档',display(offsite.archive_name)],
+    ['分支',display(offsite.branch)],
+    ['提交',present(offsite.commit_sha) ? String(offsite.commit_sha).slice(0,7) : blank],
+    ['体积',size(offsite.payload_size_mb)],
+    ['同步时间',time(offsite.synced_at)]
+  ];
+  for (const [name,value] of offsiteEntries) {
+    const item = add(offsiteFacts,'div');
+    add(item,'dt',name);
+    add(item,'dd',value);
+  }
+  if (offsite.error) add(strip,'p',display(offsite.error),'offsite-error');
 }
 function renderHardware(parent, data) {
   const {host:h,cpu:c,memory:m,disk:d,storage:s,history} = data;
@@ -2451,22 +2722,40 @@ function renderHardware(parent, data) {
     add(card,'span',label,'kpi-label');
     add(card,'strong',display(value),'kpi-value');
   }
-  const grid = add(parent,'div',undefined,'res-grid');
-  const cpu = resource(grid,'CPU 与负载',c.cpu_percent,num(c.cores) + ' 核 · 每核负载 ' + num(c.load_ratio));
-  metrics(cpu,[['负载 · 1m / 5m / 15m',[c.load_1m,c.load_5m,c.load_15m].map(num).join(' / ')]]);
-  resource(grid,'主机内存',m.ram_percent,pair(m.ram_used_mb,m.ram_total_mb,size) +
-    ' · 可用 ' + unit(m.ram_available_mb,' MiB'));
-  resource(grid,'交换空间',m.swap_percent,pair(m.swap_used_mb,m.swap_total_mb,size));
-  resource(grid,'容器 Cgroup 内存',m.container_percent,pair(m.container_usage_mb,m.container_limit_mb,size));
-  resource(grid,'工作区磁盘',d.percent,pair(d.used_gb,d.total_gb,value => unit(value,' GiB')) +
-    ' · 空闲 ' + unit(d.free_gb,' GiB'));
-  const trend = panel(parent,'采样趋势','panel',
-    '控制台打开或轮询硬件数据时积累采样，历史点至少间隔 15 秒');
+  const gauges = panel(parent,'实时资源负载','panel','环形仪表盘展示当前采样快照');
+  const grid = add(gauges,'div',undefined,'gauge-grid');
+  const gib = value => unit(value,' GiB');
+  gaugeCard(grid,{title:'CPU 与负载', sub:'CPU', percent:c.cpu_percent, value:pct(c.cpu_percent),
+    facts:[['核心数',num(c.cores) + ' 核'], ['每核负载',num(c.load_ratio)],
+      ['1m/5m/15m',[c.load_1m,c.load_5m,c.load_15m].map(num).join(' / ')]]});
+  gaugeCard(grid,{title:'主机内存', sub:'RAM', percent:m.ram_percent, value:pct(m.ram_percent),
+    facts:[['已用/总量',pair(m.ram_used_mb,m.ram_total_mb,size)],
+      ['可用',unit(m.ram_available_mb,' MiB')]]});
+  const swapOff = !(m.swap_total_mb > 0) || !Number.isFinite(m.swap_percent);
+  gaugeCard(grid,{title:'交换空间', sub:'Swap', percent:swapOff ? null : m.swap_percent,
+    value:swapOff ? '未启用' : pct(m.swap_percent), tone:swapOff ? 'neutral' : undefined,
+    facts:[['已用/总量',pair(m.swap_used_mb,m.swap_total_mb,size)]]});
+  gaugeCard(grid,{title:'工作区磁盘', sub:'磁盘', percent:d.percent, value:pct(d.percent),
+    facts:[['已用/总量',pair(d.used_gb,d.total_gb,gib)], ['空闲',gib(d.free_gb)]]});
+  const bounded = Number.isFinite(m.container_percent);
+  gaugeCard(grid,{title:'容器内存 (Cgroup)', sub:bounded ? 'Cgroup' : '无上限',
+    percent:bounded ? m.container_percent : null,
+    value:bounded ? pct(m.container_percent) : size(m.container_usage_mb),
+    tone:bounded ? undefined : 'neutral',
+    facts:bounded ? [['已用/总量',pair(m.container_usage_mb,m.container_limit_mb,size)]]
+      : [['当前用量',size(m.container_usage_mb) + ' · 未设硬上限']]});
+  const series = [
+    ['ram_percent','内存 %','#165DFF',100],
+    ['cpu_percent','CPU %','#0EA5E9',100],
+    ['swap_percent','Swap %','#F59E0B',100],
+    ['load_1m','1 分钟负载','#7C3AED',null]
+  ].map(([key,label,color,fixedMax]) => prepareTrend(history,key,label,color,fixedMax));
+  const stamps = history.map(point => Date.parse(point.ts)).filter(Number.isFinite);
+  const span = stamps.length > 1 ? (stamps.at(-1) - stamps[0]) / 1000 : 0;
+  const trend = panel(parent,'采样趋势','panel','共 ' + num(history.length) + ' 条采样 · 时间跨度 ' +
+    duration(span) + (series.some(item => item.bucketed) ? ' · 已按时间桶平滑聚合' : ''));
   const charts = add(trend,'div',undefined,'trend-grid');
-  sparkline(charts,history,'ram_percent','内存 %',100);
-  sparkline(charts,history,'swap_percent','Swap %',100);
-  sparkline(charts,history,'cpu_percent','CPU %',100);
-  sparkline(charts,history,'load_1m','1 分钟负载');
+  for (const item of series) trendChart(charts, item);
   storageBreakdown(parent,s);
 }
 
