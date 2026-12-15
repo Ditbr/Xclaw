@@ -21,6 +21,8 @@ from xclaw.observability.runtime import (
 )
 from xclaw.storage.db import Database
 
+LATENCY_BASELINE_KEY = "dashboard_latency_baseline_at"
+
 _STUCK_AFTER = timedelta(minutes=30)
 _OVERDUE_AFTER = timedelta(minutes=15)
 
@@ -278,6 +280,21 @@ def _windows(now: datetime) -> dict[str, str]:
     }
 
 
+def _latency_window(
+    conn: Connection, now: datetime, windows: dict[str, str],
+) -> tuple[str, str | None]:
+    if _table_exists(conn, "app_settings") and {"key", "value"} <= _columns(conn, "app_settings"):
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?", (LATENCY_BASELINE_KEY,),
+        ).fetchone()
+        if row is not None:
+            baseline_at = parse_timestamp(row["value"])
+            if baseline_at is not None and now - timedelta(days=1) < baseline_at <= now:
+                baseline = baseline_at.isoformat()
+                return baseline, baseline
+    return windows["day_ago"], None
+
+
 def _ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 0.0
 
@@ -358,6 +375,7 @@ def _empty_trace_summary() -> dict[str, Any]:
         interactive_p50_latency_ms_24h=None, interactive_second_max_latency_ms_24h=None,
         pipeline_calls_24h=0, pipeline_p95_latency_ms_24h=None,
         batch_calls_24h=0, batch_p95_latency_ms_24h=None,
+        latency_baseline_at=None,
     )
 
 
@@ -540,11 +558,12 @@ def _latency_category(conn: Connection, source: str) -> str:
 
 
 _RECENT = "julianday(created_at) BETWEEN julianday(:day_ago) AND julianday(:now)"
-_LATENCY_SAMPLE = f"status = 'ok' AND latency_ms IS NOT NULL AND {_RECENT}"
+_LATENCY_SAMPLE = """status = 'ok' AND latency_ms IS NOT NULL
+    AND julianday(created_at) BETWEEN julianday(:latency_since) AND julianday(:now)"""
 
 
 def _llm_latency_breakdown(
-    conn: Connection, windows: dict[str, str], source: str,
+    conn: Connection, windows: dict[str, str], source: str, *, latency_since: str | None = None,
 ) -> dict[str, Any]:
     category = _latency_category(conn, "trace")
     row = conn.execute(f"""
@@ -576,7 +595,7 @@ def _llm_latency_breakdown(
                    WHERE category = 'batch' AND rank = (95 * n + 99) / 100
                ) AS batch_p95_latency_ms_24h
         FROM ranked
-    """, windows).fetchone()
+    """, {**windows, "latency_since": latency_since or windows["day_ago"]}).fetchone()
     return dict(row)
 
 
@@ -641,9 +660,12 @@ def llm_analytics(db: Database, *, now: datetime | None = None) -> dict[str, Any
     errors = []
     with db.connect() as conn:
         conn.execute("BEGIN")
+        latency_since, baseline_at = _latency_window(conn, current, windows)
         if source := _trace_source(conn):
             summary = _trace_rollups(conn, windows, source).get(None, summary)
-            summary.update(_llm_latency_breakdown(conn, windows, source))
+            summary.update(
+                _llm_latency_breakdown(conn, windows, source, latency_since=latency_since),
+            )
             models = _model_analytics(conn, windows, source)
             for row in conn.execute(f"""
                 SELECT date(created_at) AS date, COUNT(*) AS calls,
@@ -663,6 +685,7 @@ def llm_analytics(db: Database, *, now: datetime | None = None) -> dict[str, Any
                 ORDER BY julianday(created_at) DESC, id DESC LIMIT 30
             """):
                 errors.append(_trace_evidence(row))
+        summary["latency_baseline_at"] = baseline_at
     return {"summary": summary, "by_model": models, "daily_7d": list(daily.values()),
             "recent_errors": errors}
 
@@ -783,9 +806,13 @@ def pipeline_health(
 
 def diagnostic_traces(
     db: Database, now: datetime, *, channel: str | None = None, latency: str | None = None,
+    latency_since: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Select evidence before limiting, including older failures for channel checks."""
+    """Select evidence using the supplied diagnostic snapshot's window when available."""
+    now = utc_now(now)
+    windows = _windows(now)
     with db.connect() as conn:
+        conn.execute("BEGIN")
         source = _trace_source(conn)
         if not source:
             return []
@@ -794,13 +821,15 @@ def diagnostic_traces(
         if channel is not None:
             where = f"status != 'ok' AND ({_TRACE_CHANNEL}) = :channel"
         elif latency is not None:
+            if latency_since is None:
+                latency_since, _ = _latency_window(conn, now, windows)
             category = _latency_category(conn, "trace")
             where = f"{_LATENCY_SAMPLE} AND ({category}) = :latency"
             order = "latency_ms DESC, " + order
         rows = conn.execute(f"""
             SELECT created_at, run_id, span_name, model, status, latency_ms, meta_json
             FROM {source} AS trace WHERE {where} ORDER BY {order} LIMIT 15
-        """, {**_windows(now), "channel": channel, "latency": latency})
+        """, {**windows, "channel": channel, "latency": latency, "latency_since": latency_since})
         return [_trace_evidence(row) for row in rows]
 
 

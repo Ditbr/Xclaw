@@ -14,9 +14,10 @@ from pathlib import Path
 from stat import S_IMODE
 from threading import Event
 from time import monotonic, sleep
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 import yaml
 from fastapi.testclient import TestClient
@@ -27,6 +28,7 @@ from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig, SourceType
 from xclaw.observability import actions
 from xclaw.observability.app import create_dashboard_app
+from xclaw.observability.queries import LATENCY_BASELINE_KEY
 from xclaw.pipeline import heartbeat as heartbeat_module
 from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
 from xclaw.storage.db import Database
@@ -40,10 +42,17 @@ CHECK_ACTIONS = {
     "sqlite_wal": ["checkpoint_wal"],
     "heartbeat_freshness": ["trigger_heartbeat"],
     "stuck_runs": ["trigger_heartbeat"],
+    "llm_chat_latency": ["probe_llm_latency", "reset_latency_baseline"],
+    "llm_latency": ["probe_llm_latency", "reset_latency_baseline"],
 }
 POST_WAL = "/api/actions/checkpoint_wal"
 POST_TEST_ALERT = "/api/actions/send_test_alert"
 POST_SYNC = "/api/actions/sync_offsite_backup"
+POST_PROBE = "/api/actions/probe_llm_latency"
+POST_RESET_BASELINE = "/api/actions/reset_latency_baseline"
+PROBE_URL = "https://private-upstream.example/v1"
+PROBE_KEY = "private-upstream-token"
+PROXY_URL = "http://proxy-user:proxy-password@192.0.2.18:8123"
 ARCHIVE = "xclaw-backup-20260101.tar.gz"
 COMMIT = "acef0123" * 5
 OFFSITE_STATUS = {
@@ -62,7 +71,7 @@ def workspace(tmp_path):
     settings = Settings(
         _env_file=None, data_dir=tmp_path / "data", vault_dir=tmp_path / "vault",
         sources_config=config, dashboard_enable_actions=True, dashboard_token=uuid4().hex,
-        embed_api_key="", l1_api_key="", l2_api_key="",
+        embed_api_key="", l1_api_key="", l2_api_key="", llm_proxy_url="",
         checkpoint_retention_days=7, trace_retention_days=7,
         http_timeout_seconds=1.5, max_concurrent_collectors=2, collect_max_age_days=10,
     )
@@ -142,7 +151,7 @@ def test_action_capability_and_diagnostic_metadata(
         assert set(by_id) == {"send_test_alert"} | {
             action_id for action_ids in CHECK_ACTIONS.values() for action_id in action_ids
         }
-        assert len(payload["actions"]) == 8
+        assert len(payload["actions"]) == 10
         for action_id, metadata in by_id.items():
             assert set(metadata) == {
                 "id", "label", "description", "available", "disabled_reason", "confirm",
@@ -151,7 +160,7 @@ def test_action_capability_and_diagnostic_metadata(
             assert metadata["available"] is payload["available"]
             assert metadata["disabled_reason"] == reason
             assert bool(metadata["confirm"]) is (
-                action_id in {"trigger_heartbeat", "sync_offsite_backup"}
+                action_id in {"trigger_heartbeat", "sync_offsite_backup", "reset_latency_baseline"}
             )
         assert by_id["send_test_alert"]["confirm"] is None
         for check_id, action_ids in CHECK_ACTIONS.items():
@@ -168,6 +177,203 @@ def test_whitespace_dashboard_token_is_unconfigured(workspace):
     with dashboard(settings, db) as client:
         assert client.get("/api/actions").json()["token_configured"] is False
         assert client.post(POST_WAL).status_code == 403
+
+
+@pytest.fixture
+def probe_http(monkeypatch):
+    client_type = httpx.AsyncClient
+
+    def install(*results):
+        responses = iter(results)
+
+        def respond(request):
+            result = next(responses)
+            if isinstance(result, Exception):
+                raise result
+            return httpx.Response(result, text=f"{PROBE_URL} {PROBE_KEY} {PROXY_URL}")
+
+        handler = Mock(side_effect=respond)
+
+        def create_client(*, proxy, **kwargs):
+            return client_type(transport=httpx.MockTransport(handler), **kwargs)
+
+        factory = Mock(side_effect=create_client)
+        monkeypatch.setattr(actions.httpx, "AsyncClient", factory)
+        return factory, handler
+
+    return install
+
+
+def assert_probe_redacted(response, settings, caplog):
+    output = response.text + audit_path(settings).read_text() + caplog.text
+    for secret in (
+        PROBE_URL, "private-upstream.example", PROBE_KEY, PROXY_URL,
+        "192.0.2.18", ":8123", "proxy-user", "proxy-password",
+    ):
+        assert secret not in output
+
+
+@pytest.mark.parametrize(("l1_key", "l2_key", "base_url", "proxy", "message"), [
+    (" ", "your_api_key_here", PROBE_URL, "", "未配置 XCLAW_L1_API_KEY 或 XCLAW_L2_API_KEY"),
+    (PROBE_KEY, "", "ftp://private-upstream.example/v1", "", "上游模型接口地址配置无效"),
+    (PROBE_KEY, "", "https:///v1", "", "上游模型接口地址配置无效"),
+    (PROBE_KEY, "", PROBE_URL, "http://192.0.2.18:99999", "代理地址配置无效"),
+])
+def test_probe_preconditions(workspace, monkeypatch, probe_http, caplog,
+                             l1_key, l2_key, base_url, proxy, message):
+    settings, db = workspace
+    settings.l1_api_key, settings.l2_api_key = l1_key, l2_key
+    settings.l1_base_url, settings.llm_proxy_url = base_url, proxy
+    factory, _ = probe_http()
+    tcp = AsyncMock()
+    monkeypatch.setattr(actions.asyncio, "open_connection", tcp)
+
+    with dashboard(settings, db) as client:
+        response = client.post(POST_PROBE)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+
+    assert response.status_code == 400
+    assert entry["status"] == "failed"
+    assert message in entry["error"] == response.json()["detail"]
+    factory.assert_not_called()
+    tcp.assert_not_awaited()
+    assert_probe_redacted(response, settings, caplog)
+
+
+@pytest.mark.parametrize("status", [200, 204, 404, 405])
+def test_probe_deduplicates_targets_and_reports_latency(
+    workspace, monkeypatch, probe_http, caplog, status,
+):
+    settings, db = workspace
+    settings.l1_base_url, settings.l2_base_url = PROBE_URL, PROBE_URL + "//"
+    settings.l1_api_key, settings.l2_api_key = PROBE_KEY, f" {PROBE_KEY} "
+    settings.llm_proxy_url = f" {PROXY_URL} "
+    writer = Mock()
+    tcp = AsyncMock(return_value=(None, writer))
+    monkeypatch.setattr(actions.asyncio, "open_connection", tcp)
+    monkeypatch.setattr(actions, "perf_counter", Mock(side_effect=[1, 1.01234, 2, 2.05676]))
+    factory, handler = probe_http(status)
+
+    with dashboard(settings, db) as client:
+        response = client.post(POST_PROBE)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == entry["status"] == "completed"
+    assert payload["details"] == entry["details"] == {
+        "probed_targets": "l1/l2", "proxy_latency_ms": 12.3, "upstream_latency_ms": 56.8,
+        "all_ok": True,
+    }
+    assert "代理 TCP 12.3 ms" in payload["summary"] and "56.8 ms" in payload["summary"]
+    factory.assert_called_once_with(proxy=PROXY_URL, timeout=8.0, trust_env=False,
+                                    follow_redirects=False)
+    tcp.assert_awaited_once_with("192.0.2.18", 8123)
+    writer.close.assert_called_once_with()
+    handler.assert_called_once()
+    request = handler.call_args.args[0]
+    assert request.method == "GET" and request.url == f"{PROBE_URL}/models"
+    assert request.headers["Authorization"] == f"Bearer {PROBE_KEY}" and request.content == b""
+    assert db.get_app_setting(LATENCY_BASELINE_KEY) is None
+    assert_probe_redacted(response, settings, caplog)
+
+
+@pytest.mark.parametrize("l2_url", [PROBE_URL, "https://user:pass@second-upstream.example/v1"])
+def test_probe_separate_targets_use_max_latency(workspace, monkeypatch, probe_http, l2_url):
+    settings, db = workspace
+    settings.l1_base_url, settings.l2_base_url = PROBE_URL, l2_url
+    settings.l1_api_key, settings.l2_api_key = PROBE_KEY, "second-key"
+    monkeypatch.setattr(actions, "perf_counter", Mock(side_effect=[1, 1.06001, 2, 2.01001]))
+    factory, handler = probe_http(200, 405)
+
+    with dashboard(settings, db) as client:
+        response = client.post(POST_PROBE)
+
+    assert response.status_code == 200
+    assert response.json()["details"] == {
+        "probed_targets": "l1,l2", "proxy_latency_ms": None, "upstream_latency_ms": 60.0,
+        "all_ok": True,
+    }
+    assert factory.call_args.kwargs["proxy"] is None
+    requests = [call.args[0] for call in handler.call_args_list]
+    assert [str(req.url) for req in requests] == [f"{PROBE_URL}/models", f"{l2_url}/models"]
+    assert [req.headers["Authorization"] for req in requests] == [
+        f"Bearer {PROBE_KEY}", "Bearer second-key",
+    ]
+
+
+def test_reset_requires_every_target_to_pass(workspace, probe_http):
+    settings, db = workspace
+    settings.l1_base_url = settings.l2_base_url = PROBE_URL
+    settings.l1_api_key, settings.l2_api_key = PROBE_KEY, "second-key"
+    _, handler = probe_http(200, 429)
+    with db.connect() as conn:
+        conn.execute("DROP TABLE app_settings")
+
+    with dashboard(settings, db) as client:
+        response = client.post(POST_RESET_BASELINE)
+
+    assert response.status_code == 500
+    assert "l2 HTTP 429" in response.json()["detail"]
+    assert handler.call_count == 2
+    with db.connect() as conn:
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE name='app_settings'").fetchone()
+        assert table is None
+
+
+@pytest.mark.parametrize("path", [POST_PROBE, POST_RESET_BASELINE])
+@pytest.mark.parametrize(("result", "elapsed", "limit", "tcp_error", "reason"), [
+    (302, 0.02, 45_000, None, "HTTP 302"),
+    (401, 0.02, 45_000, None, "HTTP 401"),
+    (502, 0.02, 45_000, None, "HTTP 502"),
+    (httpx.ReadTimeout, 8, 45_000, None, "ReadTimeout"),
+    (TimeoutError, 8, 45_000, None, "TimeoutError"),
+    (OSError, 0.02, 45_000, None, "OSError"),
+    (None, 0.02, 45_000, ConnectionRefusedError, "代理 TCP ConnectionRefusedError"),
+    (None, 0.02, 45_000, TimeoutError, "代理 TCP TimeoutError"),
+    (200, 15.001, 45_000, None, "超过上限 15000.0 ms"),
+    (200, 0.501, 500, None, "超过上限 500.0 ms"),
+])
+def test_latency_actions_reject_unhealthy_chain(
+    workspace, monkeypatch, probe_http, caplog, path, result, elapsed, limit, tcp_error, reason,
+):
+    settings, db = workspace
+    settings.l2_base_url, settings.l2_api_key = PROBE_URL, PROBE_KEY
+    settings.dashboard_chat_p95_warning_ms = limit
+    sensitive_error = f"Credentials {PROBE_URL} private-upstream.example {PROBE_KEY} {PROXY_URL}"
+    if isinstance(result, type):
+        result = result(sensitive_error)
+    factory, handler = probe_http(result)
+    monkeypatch.setattr(actions, "perf_counter", Mock(side_effect=[0, elapsed]))
+    tcp = AsyncMock(side_effect=tcp_error(sensitive_error) if tcp_error else None)
+    monkeypatch.setattr(actions.asyncio, "open_connection", tcp)
+    if tcp_error:
+        settings.llm_proxy_url = PROXY_URL
+    baseline = "2026-01-01T00:00:00+00:00"
+    db.set_app_setting(LATENCY_BASELINE_KEY, baseline)
+    store = Mock(side_effect=AssertionError("failed probe must not write app_settings"))
+    monkeypatch.setattr(Database, "set_app_setting", store)
+
+    with dashboard(settings, db) as client:
+        response = client.post(path)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+
+    assert response.status_code == 500
+    assert entry["status"] == "failed" and entry["details"] == {}
+    assert reason in entry["error"] == response.json()["detail"]
+    expected_message = (
+        "已拒绝重置 p95 告警窗口" if path == POST_RESET_BASELINE else "当前链路尚未恢复"
+    )
+    assert expected_message in entry["error"]
+    if tcp_error:
+        tcp.assert_awaited_once_with("192.0.2.18", 8123)
+        factory.assert_not_called()
+    else:
+        tcp.assert_not_awaited()
+        handler.assert_called_once()
+    store.assert_not_called()
+    assert db.get_app_setting(LATENCY_BASELINE_KEY) == baseline
+    assert_probe_redacted(response, settings, caplog)
 
 
 @pytest.mark.parametrize(("token", "delivered", "code"), [

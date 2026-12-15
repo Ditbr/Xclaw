@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,7 +21,7 @@ from xclaw.channels.onebot import OneBotActionClient, OneBotWebSocketClient
 from xclaw.channels.qq import QQWebSocketClient
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
-from xclaw.observability import hardware, queries, runtime
+from xclaw.observability import actions, hardware, queries, runtime
 from xclaw.observability.app import create_dashboard_app
 from xclaw.observability.diagnostics import evaluate_diagnostics, probe_configured_endpoints
 from xclaw.storage.db import Database
@@ -1220,6 +1221,51 @@ def test_llm_analytics_splits_recent_successful_latency_samples(db):
     assert summary["p95_latency_ms_total"] == 3_000
 
 
+@pytest.mark.parametrize("value", [
+    None, "", "malformed", (NOW + timedelta(seconds=1)).isoformat(),
+    (NOW - timedelta(days=1)).isoformat(), (NOW - timedelta(days=2)).isoformat(),
+])
+def test_latency_window_falls_back_to_24_hours(db, value):
+    trace(db, "pipeline-boundary", NOW - timedelta(days=1), 12_000)
+    trace(db, "pipeline-outside", NOW - timedelta(days=1, seconds=1), 60_000)
+    if value is not None:
+        db.set_app_setting(queries.LATENCY_BASELINE_KEY, value)
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert summary["latency_baseline_at"] is None
+    assert summary["pipeline_calls_24h"] == 1 and summary["pipeline_p95_latency_ms_24h"] == 12_000
+    [row] = queries.diagnostic_traces(db, NOW, latency="pipeline")
+    assert row["run_id"] == "pipeline-boundary"
+
+
+@pytest.mark.parametrize("columns", [None, "key TEXT", "value TEXT"])
+def test_latency_window_handles_legacy_settings_schema(db, columns):
+    trace(db, "pipeline-legacy", NOW - timedelta(minutes=1), 95_000)
+    with db.connect() as conn:
+        conn.execute("DROP TABLE app_settings")
+        if columns:
+            conn.execute(f"CREATE TABLE app_settings ({columns})")
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert summary["latency_baseline_at"] is None
+    assert summary["pipeline_p95_latency_ms_24h"] == 95_000
+    [row] = queries.diagnostic_traces(db, NOW, latency="pipeline")
+    assert row["run_id"] == "pipeline-legacy"
+
+
+def test_latency_window_includes_baseline_and_normalizes_offset(db):
+    db.set_app_setting(queries.LATENCY_BASELINE_KEY, "2026-01-17T20:00:00+08:00")
+    trace(db, "pipeline-before", NOW - timedelta(seconds=1), 95_000)
+    trace(db, "pipeline-at", "2026-01-17T18:00:00+06:00", 4_000)
+    trace(db, "pipeline-after", NOW + timedelta(seconds=1), 95_000)
+
+    summary = queries.llm_analytics(db, now=NOW)["summary"]
+    assert summary["latency_baseline_at"] == NOW.isoformat()
+    assert summary["pipeline_calls_24h"] == 1 and summary["pipeline_p95_latency_ms_24h"] == 4_000
+    [row] = queries.diagnostic_traces(db, NOW, latency="pipeline")
+    assert row["run_id"] == "pipeline-at"
+
+
 def test_pipeline_health_with_database_records(db, settings):
     credential = uuid4().hex
     db.record_pipeline_run("complete", "digest", "completed")
@@ -1883,6 +1929,137 @@ def test_diagnostic_detail_llm_windows_and_rankings(detail_client, db, settings)
             expected = [400, 300, 250, *range(16, 4, -1)] if chat else [600, *range(116, 102, -1)]
             assert [r["latency_ms"] for r in rows] == expected
             assert all(r["status"] == "ok" for r in rows)
+
+
+def test_reset_latency_baseline_end_to_end(db, settings, monkeypatch):
+    settings.dashboard_enable_actions = True
+    settings.dashboard_token = "dashboard-test-token"
+    settings.l1_api_key, settings.l2_api_key = "upstream-test-key", ""
+    settings.l1_base_url = "https://upstream.invalid/v1"
+    client_type = httpx.AsyncClient
+    request = Mock(return_value=httpx.Response(200))
+    monkeypatch.setattr(actions.httpx, "AsyncClient", lambda **kwargs: client_type(
+        transport=httpx.MockTransport(request), **kwargs,
+    ))
+    monkeypatch.setattr(actions, "perf_counter", Mock(side_effect=[0, 0.0312]))
+    current = NOW
+    monkeypatch.setattr(actions, "utc_now", lambda: current)
+    monkeypatch.setattr("xclaw.observability.app.utc_now", lambda: current)
+
+    historical = NOW - timedelta(hours=1)
+    trace(db, "chat-qq-old", historical, 160_000)
+    trace(db, "chat-onebot-old", historical, 150_000)
+    trace(db, "pipeline-old", historical, 140_000)
+    trace(db, "weekly-old", historical, 130_000)
+    trace(db, "pipeline-error-old", historical, 180_000, status="error")
+    with db.connect() as conn:
+        traces_before = conn.execute("SELECT * FROM traces ORDER BY id").fetchall()
+        conn.execute("DROP TABLE app_settings")
+    before = queries.llm_analytics(db, now=NOW)
+    bots_before = queries.bot_analytics(db, settings, now=NOW)
+    latency_checks = {"llm_chat_latency", "llm_latency"}
+
+    def get_latency_checks(client):
+        response = client.get("/api/diagnostics")
+        assert response.status_code == 200
+        return {c["id"]: c for c in response.json()["checks"] if c["id"] in latency_checks}
+
+    with TestClient(
+        create_dashboard_app(settings, db, start_alert_monitor=False),
+        headers={"Authorization": f"Bearer {settings.dashboard_token}"},
+    ) as client:
+        assert {c["severity"] for c in get_latency_checks(client).values()} == {"warning"}
+
+        reset = client.post("/api/actions/reset_latency_baseline")
+        assert reset.status_code == 200
+        result = reset.json()
+        assert result["status"] == "completed"
+        baseline = NOW.isoformat()
+        assert result["details"] == {
+            "baseline_at": baseline, "probed_targets": "l1", "proxy_latency_ms": None,
+            "upstream_latency_ms": 31.2,
+        }
+        assert "31.2 ms" in result["summary"] and "重置 p95 延迟告警窗口" in result["summary"]
+        request.assert_called_once()
+        assert db.get_app_setting(queries.LATENCY_BASELINE_KEY) == baseline
+        with db.connect() as conn:
+            assert conn.execute("SELECT * FROM traces ORDER BY id").fetchall() == traces_before
+
+        after = queries.llm_analytics(db, now=NOW)
+        for key in ("by_model", "daily_7d", "recent_errors"):
+            assert after[key] == before[key]
+        for key, value in before["summary"].items():
+            if not key.startswith(("interactive_", "pipeline_", "batch_", "latency_baseline_at")):
+                assert after["summary"][key] == value
+        for category in ("interactive", "pipeline", "batch"):
+            assert after["summary"][f"{category}_calls_24h"] == 0
+            assert after["summary"][f"{category}_p95_latency_ms_24h"] is None
+        assert after["summary"]["latency_baseline_at"] == baseline
+        assert queries.bot_analytics(db, settings, now=NOW) == bots_before
+
+        skipped = get_latency_checks(client)
+        for check_id, check in skipped.items():
+            assert check["severity"] == "skipped"
+            assert check["details"]["baseline_since"] == baseline
+            data = detail(client, check_id, "analytics")
+            assert data["check"] == check
+            assert kv_fields(data)["延迟基线起点"] == baseline
+            assert data["sections"][-1]["rows"] == []
+            assert data["summary"] == (
+                f"延迟告警窗口已于 {baseline} 重置，重置后暂无新的成功调用，"
+                "待新请求进入后自动评估。"
+            )
+
+        trace(db, "chat-qq-new", NOW, 110_000)
+        data = detail(client, "llm_chat_latency", "analytics")
+        assert data["check"]["severity"] == "skipped"
+        assert data["summary"] == (
+            f"延迟告警窗口已于 {baseline} 重置，"
+            "重置后仅有 1 次成功的实时对话调用，样本不足 2 次，暂跳过 p95 延迟告警。"
+        )
+        [row] = data["sections"][-1]["rows"]
+        assert row["run_id"] == "chat-qq-new"
+
+        current = NOW + timedelta(minutes=1)
+        trace(db, "chat-onebot-new", current, 120_000)
+        trace(db, "pipeline-new", current, 125_000)
+        checks = get_latency_checks(client)
+        for check_id, ids in (
+            ("llm_chat_latency", ["chat-onebot-new", "chat-qq-new"]),
+            ("llm_latency", ["pipeline-new"]),
+        ):
+            data = client.get(f"/api/diagnostics/{check_id}").json()
+            check = checks[check_id]
+            assert check["severity"] == "warning" and data["check"] == check
+            assert check["details"]["baseline_since"] == baseline
+            assert [row["run_id"] for row in data["sections"][-1]["rows"]] == ids
+
+        current = NOW + timedelta(days=1, seconds=1)
+        checks = get_latency_checks(client)
+        assert all("baseline_since" not in check["details"] for check in checks.values())
+        assert checks["llm_chat_latency"]["severity"] == "skipped"
+        assert checks["llm_latency"]["severity"] == "warning"
+        assert queries.llm_analytics(db, now=current)["summary"]["latency_baseline_at"] is None
+        assert db.get_app_setting(queries.LATENCY_BASELINE_KEY) == baseline
+
+
+def test_latency_evidence_uses_snapshot_window_during_reset(detail_client, db, monkeypatch):
+    original_baseline = (NOW - timedelta(minutes=2)).isoformat()
+    db.set_app_setting(queries.LATENCY_BASELINE_KEY, original_baseline)
+    trace(db, "pipeline-before", NOW - timedelta(minutes=3), 135_000)
+    trace(db, "pipeline-in-window", NOW - timedelta(minutes=1), 95_000)
+    pipeline_health = queries.pipeline_health
+
+    def reset_after_analytics(*args, **kwargs):
+        db.set_app_setting(queries.LATENCY_BASELINE_KEY, (NOW + timedelta(seconds=1)).isoformat())
+        return pipeline_health(*args, **kwargs)
+
+    monkeypatch.setattr(queries, "pipeline_health", reset_after_analytics)
+    data = detail(detail_client, "llm_latency", "analytics")
+    assert data["check"]["details"]["baseline_since"] == original_baseline
+    assert data["check"]["details"]["latency_ms"] == 95_000
+    [row] = data["sections"][-1]["rows"]
+    assert row["run_id"] == "pipeline-in-window"
 
 
 @pytest.mark.parametrize("pipeline_latency", [1_000, None])

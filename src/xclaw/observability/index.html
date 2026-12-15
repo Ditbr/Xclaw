@@ -1669,7 +1669,8 @@ const detailFields = {
       .filter(Boolean).join(' · ')).join('；') || blank],
   name:['端点',display], target_masked:['目标',display],
   ok:['可连接',yesNo], error:['错误',display], age_hours:['备份年龄',ageHours],
-  size_mb:['大小',size], coverage:['向量覆盖率',rate], searchable_chunks:['可搜索分块',num]
+  size_mb:['大小',size], coverage:['向量覆盖率',rate], searchable_chunks:['可搜索分块',num],
+  baseline_since:['基线重置时间',time]
 };
 function paintProbeButton(button, mode) {
   button.disabled = mode === 'busy';
@@ -1777,20 +1778,25 @@ async function runEndpointProbe(probe) {
 /* ---------- whitelist self-healing panel ---------- */
 let actionsFeedback = null;
 const actionDetailKeys = [
-  ['archive_name','归档'], ['branch','分支'], ['commit_sha','提交'], ['payload_size_mb','体积']
+  ['archive_name','归档',display], ['branch','分支',display], ['commit_sha','提交',display],
+  ['probed_targets','探活目标',display],
+  ['proxy_latency_ms','代理延迟',ms], ['upstream_latency_ms','上游延迟',ms],
+  ['baseline_at','基线时间',time], ['payload_size_mb','体积',size]
 ];
-function actionDetailSummary(details) {
+const actionDetailNumeric = new Set(['proxy_latency_ms','upstream_latency_ms','payload_size_mb']);
+function actionDetailSummary(details, summary) {
   if (!details || typeof details !== 'object') return '';
+  const base = typeof summary === 'string' ? summary : '';
   const parts = [];
-  for (const [key, label] of actionDetailKeys) {
+  for (const [key, label, format] of actionDetailKeys) {
     const value = details[key];
     if (!present(value)) continue;
-    if (key === 'payload_size_mb') {
-      const amount = Number(value);
-      if (Number.isFinite(amount)) parts.push(label + ' ' + size(amount));
-      continue;
-    }
-    parts.push(label + ' ' + String(value));
+    const amount = Number(value);
+    const text = actionDetailNumeric.has(key)
+      ? (Number.isFinite(amount) ? format(amount) : '')
+      : format(value);
+    if (!text || text === blank || (base && base.includes(text))) continue;
+    parts.push(label + ' ' + text);
   }
   return parts.join(' · ');
 }
@@ -2183,11 +2189,13 @@ function detailActions(parent, check, actions) {
       add(busy, 'span', '正在执行…');
       try {
         const result = await apiPost('actions/' + encoded(action.id));
+        const summary = result.summary || '动作已执行。';
+        const extra = actionDetailSummary(result.details, summary);
         lastActionNotice = {
           checkId: check.id,
           tone: result.status === 'noop' ? 'neutral' : 'good',
           title: result.label || action.label,
-          message: result.summary
+          message: extra ? summary + ' · ' + extra : summary
         };
         updateHealth();
         if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);

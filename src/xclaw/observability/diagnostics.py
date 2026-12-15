@@ -2,7 +2,7 @@
 
 import asyncio
 import shlex
-from datetime import datetime
+from datetime import datetime, timedelta
 from time import perf_counter
 from typing import Any
 from urllib.parse import urlsplit
@@ -164,6 +164,8 @@ def evaluate_diagnostics(
             rate=metrics.get("error_rate_24h"), calls=metrics.get("calls_24h"))
 
     summary = llm.get("summary", {})
+    baseline_since = summary.get("latency_baseline_at")
+    baseline_details = {"baseline_since": baseline_since} if baseline_since else {}
     add("pipeline", "llm_errors", _llm_error_level(summary, 5), "LLM error rate over 24 hours",
         "模型错误率", _LLM_ERROR_SUGGESTION,
         rate=summary.get("error_rate_24h"), calls=summary.get("calls_24h"))
@@ -187,7 +189,7 @@ def evaluate_diagnostics(
         chat_status = "warning" if chat_p95 > chat_threshold_ms else "passed"
     add("pipeline", "llm_chat_latency", chat_status, "Interactive LLM p95 latency over 24 hours",
         "实时对话 p95 延迟", "排查对话模型响应时间、工具调用耗时与上游代理链路",
-        **chat_details)
+        **chat_details, **baseline_details)
 
     pipeline_p95 = summary.get("pipeline_p95_latency_ms_24h")
     if (
@@ -205,7 +207,7 @@ def evaluate_diagnostics(
     )
     add("pipeline", "llm_latency", latency_status, "Pipeline LLM p95 latency over 24 hours",
         "后台流水线 p95 延迟", "按模型和链路查看慢请求，检查上游响应时间与并发负载",
-        latency_ms=pipeline_p95, threshold_ms=threshold_ms, **pipeline_samples)
+        latency_ms=pipeline_p95, threshold_ms=threshold_ms, **pipeline_samples, **baseline_details)
     stuck = pipeline.get("stuck_runs", [])
     add("pipeline", "stuck_runs", "warning" if stuck else "passed",
         "Pipeline runs active for more than 30 minutes",
@@ -446,6 +448,9 @@ def _llm_evidence(
     db: Database, settings: Settings, check: dict[str, Any], metrics: dict[str, Any], now: datetime,
 ) -> dict[str, Any]:
     fields = _trace_metrics(metrics, 5)
+    baseline_since = metrics.get("latency_baseline_at")
+    if baseline_since:
+        fields["延迟基线起点"] = baseline_since
     fields.update({
         "实时对话调用次数": metrics["interactive_calls_24h"],
         "实时对话 p95 (ms)": metrics["interactive_p95_latency_ms_24h"],
@@ -464,12 +469,22 @@ def _llm_evidence(
             "批处理/周报 p95 (ms)": metrics.get("batch_p95_latency_ms_24h"),
         })
     latency = {"llm_chat_latency": "interactive", "llm_latency": "pipeline"}.get(check["id"])
+    latency_since = None
     if latency:
         details = check["details"]
-        summary = (f"近 24 小时{check['title']}为 {_display(details['latency_ms'], ' ms')}，"
+        calls = details.get("calls")
+        latency_ms = details["latency_ms"]
+        latency_since = baseline_since or (now - timedelta(days=1)).isoformat()
+        period = "基线重置后" if baseline_since else "近 24 小时"
+        summary = (f"{period}{check['title']}为 {_display(latency_ms, ' ms')}，"
                    f"超过 {details['threshold_ms']} ms 时告警。")
-        if latency == "interactive":
-            calls = details["calls"]
+        if baseline_since and (calls == 0 or latency_ms is None):
+            summary = (f"延迟告警窗口已于 {baseline_since} 重置，重置后暂无新的成功调用，"
+                       "待新请求进入后自动评估。")
+        elif baseline_since and latency == "interactive" and calls == 1:
+            summary = (f"延迟告警窗口已于 {baseline_since} 重置，"
+                       "重置后仅有 1 次成功的实时对话调用，样本不足 2 次，暂跳过 p95 延迟告警。")
+        elif latency == "interactive":
             if calls is not None and calls < 2:
                 summary = (
                     f"近 24 小时仅有 {calls} 次成功的实时对话调用，"
@@ -477,7 +492,7 @@ def _llm_evidence(
                 )
             elif details.get("outlier_exempted"):
                 summary = (
-                    f"近 24 小时实时对话原始 p95 为 {_display(details['latency_ms'], ' ms')}，"
+                    f"{period}实时对话原始 p95 为 {_display(latency_ms, ' ms')}，"
                     "受单次离群长调用影响。次慢调用与中位延迟均未超过警告阈值，本次通过。"
                 )
         title = "实时对话最慢的成功调用" if latency == "interactive" else "后台流水线最慢的成功调用"
@@ -487,7 +502,8 @@ def _llm_evidence(
         title = "最近失败的调用"
     return _evidence("analytics", summary, [
         _kv("近 24 小时模型调用", fields),
-        _table(title, _TRACE_COLUMNS, queries.diagnostic_traces(db, now, latency=latency),
+        _table(title, _TRACE_COLUMNS,
+               queries.diagnostic_traces(db, now, latency=latency, latency_since=latency_since),
                "近 24 小时没有符合条件的调用"),
     ])
 

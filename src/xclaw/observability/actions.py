@@ -13,15 +13,19 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from stat import S_ISREG
+from time import perf_counter
 from typing import Any, BinaryIO, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
+
+import httpx
 
 from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import SourceConfig
 from xclaw.observability.alerts import BEIJING_TIME, PushPlusNotifier
-from xclaw.observability.queries import pipeline_health
+from xclaw.observability.queries import LATENCY_BASELINE_KEY, pipeline_health
 from xclaw.observability.runtime import sanitize_error, utc_now
 from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
 from xclaw.storage.backup import OFFSITE_STATUS_FILENAME, create_workspace_backup
@@ -40,6 +44,8 @@ _SYNC_JSON_MAX_BYTES = 4096
 _SYNC_REQUEST = "offsite_sync_request.json"
 _SYNC_RESULT = "offsite_sync_result.json"
 _SYNC_SCRIPT_FAILED = "异地加密同步脚本执行失败，请检查宿主机备份同步日志。"
+_HTTP_PORTS = {"http": 80, "https": 443}
+_PROXY_PORTS = {**_HTTP_PORTS, "socks5": 1080, "socks5h": 1080}
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,18 @@ _ACTIONS = {
         ("heartbeat_freshness", "stuck_runs"),
         "确认在后台启动心跳流水线（若存在中断检查点将优先断点续跑）？",
     ),
+    "probe_llm_latency": ActionSpec(
+        "探活模型与代理延迟",
+        "零 Token 实测代理与 L1/L2 上游模型接口可达性与响应延迟，确认当前链路是否恢复",
+        ("llm_chat_latency", "llm_latency"),
+    ),
+    "reset_latency_baseline": ActionSpec(
+        "探活确认并重置 p95 窗口",
+        "先探活代理与上游模型接口；确认链路正常后记录基线时间，"
+        "使 24h p95 告警仅评估此后新请求（不删除任何历史 Trace）",
+        ("llm_chat_latency", "llm_latency"),
+        "确认先探活上游链路并在确认正常后重置 p95 延迟告警窗口（不会删除任何历史 Trace）？",
+    ),
 }
 
 
@@ -141,6 +159,92 @@ class ActionOutcome:
     status: Literal["started", "completed", "noop", "failed"]
     summary: str
     details: dict[str, str | int | float | bool | None]
+
+
+@dataclass(frozen=True)
+class _LLMProbeResult:
+    probed_targets: str
+    proxy_latency_ms: float | None
+    upstream_latency_ms: float | None
+    errors: tuple[str, ...] = ()
+
+
+def _probe_address(url: str, default_ports: dict[str, int], error_message: str) -> tuple[str, int]:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port if parsed.port is not None else default_ports.get(parsed.scheme)
+        if (
+            parsed.scheme in default_ports and host and port
+            and not re.search(r"[\s\x00-\x1f]", url)
+        ):
+            httpx.URL(url)
+            return host, port
+    except (ValueError, httpx.InvalidURL):
+        pass
+    raise ActionPreconditionError(error_message)
+
+
+async def _probe_llm_upstream(settings: Settings, timeout: float = 8.0) -> _LLMProbeResult:
+    targets: dict[tuple[str, str], list[str]] = {}
+    for label, base_url, api_key in (
+        ("l1", settings.l1_base_url, settings.l1_api_key),
+        ("l2", settings.l2_base_url, settings.l2_api_key),
+    ):
+        if has_api_key(api_key):
+            _probe_address(base_url, _HTTP_PORTS, "上游模型接口地址配置无效，无法执行探活。")
+            targets.setdefault((base_url.rstrip("/"), api_key.strip()), []).append(label)
+    if not targets:
+        raise ActionPreconditionError(
+            "未配置 XCLAW_L1_API_KEY 或 XCLAW_L2_API_KEY，无法探活上游模型服务。"
+        )
+
+    probed_targets = ",".join("/".join(labels) for labels in targets.values())
+    proxy_url = settings.llm_proxy_url.strip()
+    proxy_latency_ms = None
+    if proxy_url:
+        host, port = _probe_address(proxy_url, _PROXY_PORTS, "代理地址配置无效，无法执行探活。")
+        started = perf_counter()
+        try:
+            async with asyncio.timeout(3.0):
+                _, writer = await asyncio.open_connection(host, port)
+                proxy_latency_ms = round((perf_counter() - started) * 1000, 1)
+                writer.close()
+        except (OSError, TimeoutError) as error:
+            return _LLMProbeResult(
+                probed_targets, None, None, (f"代理 TCP {type(error).__name__}",),
+            )
+
+    errors = []
+    upstream_latency_ms = 0.0
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url or None, timeout=timeout, trust_env=False, follow_redirects=False,
+        ) as client:
+            for (base_url, api_key), labels in targets.items():
+                label = "/".join(labels)
+                started = perf_counter()
+                try:
+                    # Keep the Bearer header even if the URL contains credentials.
+                    response = await client.get(
+                        f"{base_url}/models", headers={"Authorization": f"Bearer {api_key}"},
+                        auth=httpx.Auth(),
+                    )
+                    status = response.status_code
+                    if not (200 <= status < 300 or status in (404, 405)):
+                        errors.append(f"{label} HTTP {status}")
+                except (httpx.HTTPError, TimeoutError, OSError) as error:
+                    errors.append(f"{label} {type(error).__name__}")
+                upstream_latency_ms = max(upstream_latency_ms, (perf_counter() - started) * 1000)
+    except ImportError as error:
+        return _LLMProbeResult(probed_targets, proxy_latency_ms, None, (type(error).__name__,))
+
+    probe_limit_ms = min(15_000.0, settings.dashboard_chat_p95_warning_ms)
+    if upstream_latency_ms > probe_limit_ms:
+        errors.append(f"上游延迟 {upstream_latency_ms:.1f} ms 超过上限 {probe_limit_ms:.1f} ms")
+    return _LLMProbeResult(
+        probed_targets, proxy_latency_ms, round(upstream_latency_ms, 1), tuple(errors),
+    )
 
 
 @contextmanager
@@ -430,6 +534,8 @@ class DashboardActionRunner:
             return await self._send_test_alert()
         if action_id == "sync_offsite_backup":
             return await self._sync_offsite_backup()
+        if action_id in ("probe_llm_latency", "reset_latency_baseline"):
+            return await self._check_llm_latency(reset=action_id == "reset_latency_baseline")
         if action_id == "backfill_vectors" and not has_api_key(settings.embed_api_key):
             raise ActionPreconditionError("未配置 XCLAW_EMBED_API_KEY，无法补齐向量。")
         db = Database(settings.db_path)
@@ -445,6 +551,41 @@ class DashboardActionRunner:
         if action_id == "reset_failed_items":
             return await asyncio.to_thread(self._reset_failed_items, db)
         raise UnknownActionError("未知修复动作。")
+
+    async def _check_llm_latency(self, *, reset: bool) -> ActionOutcome:
+        result = await _probe_llm_upstream(self._settings)
+        if result.errors:
+            error = "；".join(result.errors)
+            if reset:
+                raise ActionExecutionError(
+                    f"上游模型或代理当前仍不可达或延迟过高（{error}），"
+                    "已拒绝重置 p95 告警窗口，请先排查代理与上游链路。"
+                )
+            raise ActionExecutionError(f"上游模型或代理探活异常（{error}），当前链路尚未恢复。")
+
+        details = {
+            "probed_targets": result.probed_targets,
+            "proxy_latency_ms": result.proxy_latency_ms,
+            "upstream_latency_ms": result.upstream_latency_ms,
+        }
+        proxy = (f"代理 TCP {result.proxy_latency_ms:.1f} ms"
+                 if result.proxy_latency_ms is not None else "未配置代理")
+        summary = (f"探活成功（{proxy}，上游 {result.probed_targets} "
+                   f"最慢 {result.upstream_latency_ms:.1f} ms）。")
+        if reset:
+            baseline_at = await asyncio.to_thread(self._reset_latency_baseline)
+            return ActionOutcome(
+                "completed", f"{summary}已于 {baseline_at} 重置 p95 延迟告警窗口。",
+                {**details, "baseline_at": baseline_at},
+            )
+        return ActionOutcome("completed", summary, {**details, "all_ok": True})
+
+    def _reset_latency_baseline(self) -> str:
+        db = Database(self._settings.db_path)
+        self._init_schema(db)
+        baseline_at = utc_now().isoformat()
+        db.set_app_setting(LATENCY_BASELINE_KEY, baseline_at)
+        return baseline_at
 
     async def _send_test_alert(self) -> ActionOutcome:
         settings = self._settings
