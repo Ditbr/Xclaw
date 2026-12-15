@@ -730,6 +730,26 @@
 
 ---
 
+### FIX-042: 实时对话小样本 p95 单点离群误报、多通道共享进程 RSS 读数歧义与看板自愈/CI 门禁补齐
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-15
+* **影响位置**：`src/xclaw/observability/queries.py`、`src/xclaw/observability/diagnostics.py`、`src/xclaw/observability/runtime.py`、`src/xclaw/observability/alerts.py`、`src/xclaw/observability/actions.py`、`src/xclaw/observability/index.html`、`src/xclaw/config.py`、`.github/workflows/ci.yml`、`.github/scripts/check-dashboard-frontend.py`、`deploy/scripts/offsite-sync-trigger.sh`
+* **现象与复现**：
+  * 线上看板实时健康度长期停留在 `92 / 100`（`warning`）：近 24 小时仅 9 次实时对话调用，其中 8 次为 `1.1–7.7 s`，仅 1 次 3,090 tokens 长回复耗时 `175.36 s`，但最近秩公式 `ceil(0.95 * 9) = 9` 退化为取最大值（p100），触发 `llm_chat_latency`（阈值 `45 s`）误报。
+  * 单进程 `serve-all` 托管三机器人时，三个机器人卡片各自显示 `238 MiB`，易误解为三倍独立内存占用。
+  * 看板白名单自愈动作缺少「一键异地加密同步」与「发送 PushPlus 测试通知」，且 CI 尚未覆盖 `index.html` 的 `node --check` 语法与零 `innerHTML`/外链/NUL 字节门禁。
+* **根因分析**：
+  * `diagnostics.py` 直接以最近秩 `interactive_p95_latency_ms_24h > 45s` 判定，在 `n < 20` 时没有最小样本与单点离群保护（而在 `n >= 20` 时 p95 天然允许 1 次离群值）。
+  * `read_bot_runtimes()` 仅透出单通道 `pid`/`hostname`/`rss_mb`，未按 `(hostname, pid)` 聚合识别共享进程。
+  * 看板容器内刻意不含 `git`/`ssh` 与部署私钥，需通过零特权 `data/runtime/` 触发文件与宿主机 `systemd .path` 桥接完成异地加密同步。
+* **修复方案**：
+  1. `queries.py` 增补 `interactive_p50_latency_ms_24h` 与 `interactive_second_max_latency_ms_24h`；`diagnostics.py` 对 `llm_chat_latency` 采用连续小样本护栏（`< 2` 样本跳过、`2–19` 样本按次慢调用判定并在单点离群豁免时标记 `outlier_exempted=True`、`>= 20` 样本按原始 p95 判定），并在抽屉透出原始 p95、p50、次慢调用与说明。
+  2. `runtime.py` 按在线通道 `(hostname, pid)` 识别 `shared_process` 与 `shared_process_channels`（避免多容器各自 PID 1 误判），前端机器人卡片标注「共享进程」徽标与 `共享进程 · xxx MiB`，对比表与诊断抽屉同步标明进程模式。
+  3. `actions.py` 新增 `sync_offsite_backup`（支持 `script` 直调与 Docker 零特权 `trigger` 宿主机 `systemd .path` 桥接，严格 `O_NOFOLLOW` + `nlink == 1` + `flock`）与 `send_test_alert`（复用 `PushPlusNotifier` 发送脱敏测试消息），并在问题检测视图新增「白名单自愈与运维操作」面板。
+  4. 新增 `.github/scripts/check-dashboard-frontend.py` 并接入 CI 与 pytest，强制检验内联脚本 `node --check`、零 `innerHTML`/危险 API、零外链、零内联 `on*=` 与零 NUL 字节。
+* **修复结果**：全量测试 **1,255 passed**，`ruff check`、前端安全门禁、三轨离线评测与 `git diff --check` 全绿；线上部署后看板健康度恢复 `100 / 100`（`healthy`）。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

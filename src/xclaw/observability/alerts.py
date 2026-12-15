@@ -202,6 +202,8 @@ def build_onebot_alert_tracker(settings: Settings) -> OfflineAlertTracker | None
 
 _SEVERITY_RANK = {"warning": 1, "critical": 2}
 _DIAGNOSTIC_METRICS = {
+    "p50_latency_ms": ("中位延迟", ".1f", " ms"),
+    "second_max_latency_ms": ("次慢调用", ".1f", " ms"),
     "available_mb": ("可用内存", ".1f", " MB"),
     "percent": ("使用率", ".1f", "%"),
     "ratio": ("每核负载", ".2f", ""),

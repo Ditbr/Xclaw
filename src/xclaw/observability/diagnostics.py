@@ -169,13 +169,25 @@ def evaluate_diagnostics(
         rate=summary.get("error_rate_24h"), calls=summary.get("calls_24h"))
     chat_p95 = summary.get("interactive_p95_latency_ms_24h")
     chat_threshold_ms = settings.dashboard_chat_p95_warning_ms
-    chat_status = (
-        "skipped" if chat_p95 is None else ("warning" if chat_p95 > chat_threshold_ms else "passed")
-    )
+    chat_calls = summary.get("interactive_calls_24h")
+    chat_p50 = summary.get("interactive_p50_latency_ms_24h")
+    chat_second_max = summary.get("interactive_second_max_latency_ms_24h")
+    chat_details = dict(latency_ms=chat_p95, threshold_ms=chat_threshold_ms, calls=chat_calls)
+    if chat_p50 is not None:
+        chat_details["p50_latency_ms"] = chat_p50
+    if chat_second_max is not None:
+        chat_details["second_max_latency_ms"] = chat_second_max
+    if chat_p95 is None or (chat_calls is not None and chat_calls < 2):
+        chat_status = "skipped"
+    elif chat_calls is not None and chat_calls < 20 and chat_second_max is not None:
+        chat_status = "warning" if chat_second_max > chat_threshold_ms else "passed"
+        if chat_status == "passed" and chat_p95 > chat_threshold_ms:
+            chat_details["outlier_exempted"] = True
+    else:
+        chat_status = "warning" if chat_p95 > chat_threshold_ms else "passed"
     add("pipeline", "llm_chat_latency", chat_status, "Interactive LLM p95 latency over 24 hours",
         "实时对话 p95 延迟", "排查对话模型响应时间、工具调用耗时与上游代理链路",
-        latency_ms=chat_p95, threshold_ms=chat_threshold_ms,
-        calls=summary.get("interactive_calls_24h"))
+        **chat_details)
 
     pipeline_p95 = summary.get("pipeline_p95_latency_ms_24h")
     if (
@@ -399,13 +411,20 @@ def _bot_evidence(db: Database, bot: dict[str, Any], now: datetime) -> dict[str,
     count, error = unresolved_bot_error(runtime, now)
     status = runtime["effective_status"]
     channel = bot["channel"]
+    pid = runtime.get("pid")
+    process_mode = None
+    if runtime.get("shared_process"):
+        shared_channels = runtime["shared_process_channels"]
+        process_mode = f"共享进程（PID {pid}，共 {len(shared_channels)} 通道）"
+    elif pid is not None:
+        process_mode = f"独立进程（PID {pid}）"
     summary = (
         f"{bot['display_name']} 当前状态为 {status}，未解决错误 {count} 次。"
         f"近 24 小时模型调用 {metrics['calls_24h']} 次，失败 {metrics['errors_24h']} 次。"
     )
     return _evidence("bots", summary, [
         _kv("通道运行状态", {
-            "通道": channel, "状态": status, "模式": runtime["mode"],
+            "通道": channel, "状态": status, "模式": runtime["mode"], "进程模式": process_mode,
             "上次心跳": runtime["updated_at"], "距上次心跳 (秒)": runtime["heartbeat_age_seconds"],
             "连续重连次数": runtime["consecutive_reconnects"],
             "近 1 小时断开次数": runtime["disconnect_count_1h"],
@@ -435,6 +454,10 @@ def _llm_evidence(
         "后台流水线 p95 (ms)": metrics["pipeline_p95_latency_ms_24h"],
         "后台流水线警告阈值 (ms)": settings.dashboard_llm_p95_warning_ms,
     })
+    if (p50 := metrics.get("interactive_p50_latency_ms_24h")) is not None:
+        fields["实时对话中位延迟 p50 (ms)"] = p50
+    if (second_max := metrics.get("interactive_second_max_latency_ms_24h")) is not None:
+        fields["实时对话次慢调用 (ms)"] = second_max
     if metrics.get("batch_calls_24h", 0) > 0:
         fields.update({
             "批处理/周报调用次数": metrics["batch_calls_24h"],
@@ -445,6 +468,18 @@ def _llm_evidence(
         details = check["details"]
         summary = (f"近 24 小时{check['title']}为 {_display(details['latency_ms'], ' ms')}，"
                    f"超过 {details['threshold_ms']} ms 时告警。")
+        if latency == "interactive":
+            calls = details["calls"]
+            if calls is not None and calls < 2:
+                summary = (
+                    f"近 24 小时仅有 {calls} 次成功的实时对话调用，"
+                    "样本不足 2 次，跳过 p95 延迟告警。"
+                )
+            elif details.get("outlier_exempted"):
+                summary = (
+                    f"近 24 小时实时对话原始 p95 为 {_display(details['latency_ms'], ' ms')}，"
+                    "受单次离群长调用影响。次慢调用与中位延迟均未超过警告阈值，本次通过。"
+                )
         title = "实时对话最慢的成功调用" if latency == "interactive" else "后台流水线最慢的成功调用"
     else:
         summary = (f"近 24 小时共调用 {metrics['calls_24h']} 次，失败 {metrics['errors_24h']} 次，"

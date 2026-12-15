@@ -324,6 +324,7 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .stat-label { font-size: 11.5px; color: var(--muted); }
 .stat-value { font-size: 17px; font-weight: 650; color: var(--text);
   font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.stat.is-compact .stat-value { font-size: 14px; font-weight: 600; line-height: 1.45; }
 
 .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 0; }
 .metrics > div { display: grid; gap: 1px; min-width: 0; }
@@ -690,6 +691,12 @@ body.detail-lock { overflow: hidden; }
   background: var(--tone-soft, var(--info-soft)); color: var(--text-2); overflow-wrap: anywhere;
 }
 .detail-action-notice strong { font-size: 13px; font-weight: 650; color: var(--tone, var(--info)); }
+
+/* ---------- whitelist self-healing panel ---------- */
+.ops-body { display: grid; gap: 12px; min-width: 0; }
+.ops-feedback:empty { display: none; }
+.ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.ops-grid .detail-action { align-content: start; }
 .detail-loading { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
 .detail-spinner {
   width: 16px; height: 16px; flex: none; border-radius: 50%;
@@ -744,6 +751,7 @@ body.detail-lock { overflow: hidden; }
   .bot-cards { grid-template-columns: minmax(0, 1fr); }
   .stat-grid.wide { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .span-6 { grid-column: span 12; }
+  .ops-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container content (max-width: 440px) {
   .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide {
@@ -774,7 +782,7 @@ body.detail-lock { overflow: hidden; }
   #sidebar-collapse { display: none; }
   .topbar { padding-inline: 16px; }
   .content { padding: 16px; }
-  .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards {
+  .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards, .ops-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
@@ -1101,6 +1109,7 @@ function stats(parent, entries, variant) {
     add(box, 'span', label, 'stat-label');
     add(box, 'strong', display(value), 'stat-value');
   }
+  return grid;
 }
 function metrics(parent, entries) {
   const grid = add(parent, 'dl', undefined, 'metrics');
@@ -1197,6 +1206,7 @@ const severities = {
 };
 const mutedState = [blank,'neutral'];
 const channelLabel = key => channels.find(channel => channel[0] === key)?.[3] ?? '未归属';
+const channelName = key => channels.find(channel => channel[0] === key)?.[1] ?? key;
 const channelColor = key => channels.find(channel => channel[0] === key)?.[2] ?? '#64748B';
 function badge(label, tone) {
   return pill(document.createDocumentFragment(), label, tone);
@@ -1438,8 +1448,32 @@ const botReconnects = r => 'consecutive_reconnects' in r || 'disconnect_count_1h
 const botErrorCount = r => 'active_errors_count' in r ? r.active_errors_count : r.errors_count;
 const botError = r => 'active_error' in r ? r.active_error : r.last_error;
 
-function botCard(parent, bot) {
+function resolveSharedProcess(bot, allBots) {
+  const runtime = bot?.runtime ?? {};
+  if (typeof runtime.shared_process === 'boolean') {
+    return {
+      shared: runtime.shared_process,
+      channels: Array.isArray(runtime.shared_process_channels)
+        ? runtime.shared_process_channels : []
+    };
+  }
+  const processKey = r => r.alive === true && r.pid != null && present(r.hostname)
+    ? JSON.stringify([String(r.hostname), r.pid]) : null;
+  const groups = new Map();
+  for (const item of Array.isArray(allBots) ? allBots : [bot]) {
+    const key = processKey(item?.runtime ?? {});
+    if (key === null) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item.channel);
+  }
+  const own = processKey(runtime);
+  const members = own === null ? [] : groups.get(own) ?? [];
+  return {shared: members.length >= 2, channels: members};
+}
+
+function botCard(parent, bot, allBots) {
   const {runtime:r, sessions:s, messages:m, traces:t} = bot;
+  const shared = resolveSharedProcess(bot, allBots);
   const card = add(parent, 'section', undefined, 'card bot-card');
   add(card, 'div', undefined, 'bot-bar').style.backgroundColor = channelColor(bot.channel);
   const body = add(card, 'div', undefined, 'bot-body');
@@ -1451,14 +1485,22 @@ function botCard(parent, bot) {
   const [label, tone] = botStatus(bot);
   pill(badges, label, tone, true);
   pill(badges, display(r.mode), 'plain');
-  stats(body, [
+  if (shared.shared) {
+    pill(badges, '共享进程', 'plain').title =
+      '与 ' + shared.channels.map(channelName).join('、') + ' 共用进程 PID ' + num(r.pid);
+  }
+  const grid = stats(body, [
     ['24h 消息', num(m.last_24h)],
     ['活跃会话', pair(s.active_24h, s.total)],
-    ['进程 RSS', size(r.rss_mb)],
+    ['进程 RSS', shared.shared ? '共享进程 · ' + size(r.rss_mb) : size(r.rss_mb)],
     ['24h 模型错误率', rate(t.error_rate_24h)],
     ['近期重连', num(botReconnects(r))],
     ['未解决错误', num(botErrorCount(r))]
   ]);
+  if (shared.shared) {
+    const memory = [...grid.children].find(box => box.firstChild?.textContent === '进程 RSS');
+    if (memory) memory.classList.add('is-compact');
+  }
   const foot = add(body, 'div', undefined, 'bot-foot');
   add(foot, 'span', '心跳 ' + duration(r.heartbeat_age_seconds));
   add(foot, 'span', '最近活跃 ' + time(latest(r.last_message_at, m.last_message_at)));
@@ -1527,7 +1569,7 @@ function monitor(parent, data) {
   const botSection = add(parent, 'div', undefined, 'stack');
   add(botSection, 'h2', '三机器人实时状态', 'section-title');
   const cards = add(botSection, 'div', undefined, 'bot-cards');
-  b.bots.forEach(bot => botCard(cards, bot));
+  b.bots.forEach(bot => botCard(cards, bot, b.bots));
 
   const row4 = add(parent, 'div', undefined, 'grid');
   const left4 = add(row4, 'div', undefined, 'span-5 stack');
@@ -1539,7 +1581,11 @@ function monitor(parent, data) {
 function comparison(parent, bots) {
   const entries = [
     ['已配置',b => yesNo(b.configured)], ['状态',b => badge(...botStatus(b))],
-    ['模式',b => b.runtime.mode], ['PID / RSS',b => num(b.runtime.pid) + ' / ' + size(b.runtime.rss_mb)],
+    ['模式',b => b.runtime.mode], ['PID / RSS',b => {
+      const r = b.runtime;
+      if (!resolveSharedProcess(b, bots).shared) return num(r.pid) + ' / ' + size(r.rss_mb);
+      return 'PID ' + num(r.pid) + ' · 共享进程 · ' + size(r.rss_mb);
+    }],
     ['距上次遥测上报',b => duration(b.runtime.heartbeat_age_seconds)],
     ['近期重连 / 未解决错误',({runtime:r}) => {
       const counts = pair(botReconnects(r), botErrorCount(r));
@@ -1612,6 +1658,8 @@ const detailFields = {
   total_count:['累计次数',num],
   last_error:['最近错误',display], rate:['错误率',rate], calls:['调用次数',num],
   latency_ms:['延迟',ms], threshold_ms:['警告阈值',ms],
+  p50_latency_ms:['中位延迟 (p50)',ms], second_max_latency_ms:['次慢调用',ms],
+  outlier_exempted:['单点离群豁免',yesNo],
   run_ids:['运行 ID',value => value.join('、') || blank],
   age_minutes:['距上次完成',value => value == null ? blank : duration(value * 60)],
   max_age_minutes:['间隔上限',value => duration(value * 60)],
@@ -1726,6 +1774,124 @@ async function runEndpointProbe(probe) {
   const button = view.querySelector('.probe-button');
   if (button) button.focus({preventScroll: true});
 }
+/* ---------- whitelist self-healing panel ---------- */
+let actionsFeedback = null;
+const actionDetailKeys = [
+  ['archive_name','归档'], ['branch','分支'], ['commit_sha','提交'], ['payload_size_mb','体积']
+];
+function actionDetailSummary(details) {
+  if (!details || typeof details !== 'object') return '';
+  const parts = [];
+  for (const [key, label] of actionDetailKeys) {
+    const value = details[key];
+    if (!present(value)) continue;
+    if (key === 'payload_size_mb') {
+      const amount = Number(value);
+      if (Number.isFinite(amount)) parts.push(label + ' ' + size(amount));
+      continue;
+    }
+    parts.push(label + ' ' + String(value));
+  }
+  return parts.join(' · ');
+}
+function renderActionsPanel(host, payload) {
+  const actions = Array.isArray(payload?.actions) ? payload.actions : [];
+  const usable = actions.filter(action => action.available).length;
+  const block = panel(host, '白名单自愈与运维操作', 'panel',
+    '共 ' + num(actions.length) + ' 项白名单动作 · ' +
+      (payload?.available ? '可执行 ' + num(usable) + ' 项' : '当前不可执行'));
+  const body = add(block, 'div', undefined, 'ops-body');
+  const feedbackHost = add(body, 'div', undefined, 'ops-feedback');
+  const showFeedback = () => {
+    feedbackHost.replaceChildren();
+    const last = actionsFeedback;
+    if (!last) return;
+    const tone = last.tone || 'info';
+    const banner = add(feedbackHost, 'div', undefined, 'detail-action-notice ' + tone);
+    banner.setAttribute('role', tone === 'bad' ? 'alert' : 'status');
+    add(banner, 'strong', last.title);
+    add(banner, 'p', last.message + (last.extra ? ' · ' + last.extra : ''));
+  };
+  showFeedback();
+  const note = (tone, title, text) => {
+    const bar = add(body, 'div', undefined, 'detail-action-notice ' + tone);
+    bar.setAttribute('role', 'status');
+    add(bar, 'strong', title);
+    add(bar, 'p', text);
+  };
+  if (!payload?.available) {
+    note('warn', '白名单动作当前不可执行', payload?.disabled_reason || '服务端未启用一键自愈与运维操作。');
+  }
+  if (!token) {
+    note('info', '需要 Dashboard token', '请先在顶部输入 Dashboard token 并点击「连接」后再执行动作。');
+  }
+  if (payload?.running_action) {
+    const running = actions.find(action => action.id === payload.running_action)?.label
+      ?? payload.running_action;
+    note('info', '正在执行', '「' + running + '」正在后台执行，请等待其完成后再触发其他动作。');
+  }
+  if (!actions.length) {
+    add(body, 'p', '当前没有可执行的白名单动作。', 'chart-empty');
+    return;
+  }
+  const grid = add(body, 'div', undefined, 'ops-grid');
+  for (const action of actions) {
+    const item = add(grid, 'div', undefined, 'detail-action');
+    add(item, 'strong', action.label, 'detail-action-label');
+    if (action.description) add(item, 'p', action.description, 'detail-action-desc');
+    const row = add(item, 'div', undefined, 'detail-action-row');
+    const run = add(row, 'button', '执行', 'btn primary');
+    run.type = 'button';
+    if (!action.available) {
+      run.disabled = true;
+      add(item, 'p', action.disabled_reason || '当前未启用该动作', 'detail-action-note');
+      continue;
+    }
+    if (!token) add(item, 'p', '请先在顶部输入 Dashboard token 并连接后再执行。', 'detail-action-note');
+    const execute = async () => {
+      const controls = [...grid.querySelectorAll('button')].filter(button => !button.disabled);
+      for (const button of grid.querySelectorAll('button')) button.disabled = true;
+      row.replaceChildren();
+      const loading = add(row, 'div', undefined, 'detail-loading');
+      loading.setAttribute('role', 'status');
+      add(loading, 'span', undefined, 'detail-spinner').setAttribute('aria-hidden', 'true');
+      add(loading, 'span', '正在执行…');
+      try {
+        const result = await apiPost('actions/' + encoded(action.id));
+        actionsFeedback = {
+          tone: result.status === 'noop' ? 'neutral' : 'good',
+          title: result.label || action.label,
+          message: result.summary || '动作已执行。',
+          extra: actionDetailSummary(result.details)
+        };
+      } catch (error) {
+        actionsFeedback = {tone:'bad', title:action.label, message:error.message, extra:''};
+      }
+      row.replaceChildren();
+      row.append(run);
+      for (const button of controls) if (button.isConnected) button.disabled = false;
+      showFeedback();
+      if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);
+    };
+    if (action.confirm) {
+      run.onclick = () => {
+        row.replaceChildren();
+        const bar = add(row, 'div', undefined, 'detail-action-confirm');
+        add(bar, 'p', action.confirm, 'detail-action-confirm-text');
+        const buttons = add(bar, 'div', undefined, 'detail-action-confirm-buttons');
+        const yes = add(buttons, 'button', '确认执行', 'btn primary');
+        yes.type = 'button';
+        yes.onclick = () => execute();
+        const no = add(buttons, 'button', '取消', 'btn');
+        no.type = 'button';
+        no.onclick = () => { row.replaceChildren(); row.append(run); };
+      };
+    } else {
+      run.onclick = () => execute();
+    }
+  }
+}
+
 function renderDiagnostics(parent, data, analytics) {
   lastDiagnostics = {data, analytics};
   const heading = panel(parent, '问题检测', 'panel',
@@ -1809,11 +1975,18 @@ function renderDiagnostics(parent, data, analytics) {
   }
   render();
   table(panel(parent,'近期异常链路','panel','最近 30 条状态非正常的链路记录'),analytics.recent_errors,errorColumns);
+  const actionsHost = add(parent,'div');
   const auditHost = add(parent,'div');
   const auditRequest = requestId;
   api('actions').then(payload => {
+    if (auditRequest !== requestId || !actionsHost.isConnected || !auditHost.isConnected) {
+      actionsHost.remove();
+      auditHost.remove();
+      return;
+    }
+    renderActionsPanel(actionsHost, payload);
     const rows = payload?.recent_audit;
-    if (auditRequest !== requestId || !auditHost.isConnected || !Array.isArray(rows) || !rows.length) {
+    if (!Array.isArray(rows) || !rows.length) {
       auditHost.remove();
       return;
     }
@@ -1825,7 +1998,7 @@ function renderDiagnostics(parent, data, analytics) {
       ['status','状态',value => badge(display(value), badgeTones[value] ?? 'neutral')],
       ['result','结果摘要']
     ]);
-  }, () => auditHost.remove());
+  }, () => { actionsHost.remove(); auditHost.remove(); });
 }
 
 /* ---------- diagnostic detail drawer ---------- */
@@ -2508,6 +2681,7 @@ function selectView(name) {
   current = name;
   retry = undefined;
   detailOpen = false;
+  actionsFeedback = null;
   if (name !== 'diagnostics') resetProbeState();
   hideTip();
   view.replaceChildren();

@@ -1,6 +1,9 @@
 import builtins
 import json
+import runpy
+import shutil
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -16,6 +19,53 @@ from xclaw.observability.hardware import collect_workspace_storage
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.storage.backup import OFFSITE_STATUS_FILENAME
 from xclaw.storage.db import Database
+
+
+@pytest.fixture(scope="module")
+def check_frontend():
+    root = Path(__file__).resolve().parents[1]
+    gate = root / ".github/scripts/check-dashboard-frontend.py"
+    return runpy.run_path(str(gate))["check_dashboard"]
+
+
+def test_dashboard_frontend_syntax_and_offline_safety(workspace, check_frontend):
+    page = TestClient(create_dashboard_app(*workspace)).get("/")
+    assert page.status_code == 200
+    check_frontend(page.text, node=shutil.which("node"))
+
+
+@pytest.mark.parametrize("unsafe", [
+    "<button ONCLICK='run()'>test</button>",
+    "<img onload = run()>",
+    "<SCRIPT defer SRC='/local.js'></SCRIPT>",
+    "<link href='/style.css' REL='stylesheet'>",
+    "<img src='HTTPS://example.test/image.png'>",
+    "<a href = '&#104;ttps://example.test'>link</a>",
+    "<img src=//example.test/image.png>",
+    "<style>.demo { background: URL( 'https://example.test/image.png' ); }</style>",
+    '<style>@import "http://example.test/file.css";</style>',
+    '<div style="background: url(&#104;ttps://example.test/image.png)"></div>',
+    "<script>node.innerHTML = 'x';</script>",
+    "<script>node.outerHTML = 'x';</script>",
+    "<script>node.insertAdjacentHTML('beforeend', 'x');</script>",
+    "<script>document . write ('x');</script>",
+    "<script>eval ('x');</script>",
+    "<script>new Function('x');</script>",
+])
+def test_frontend_gate_rejects_unsafe_markup(check_frontend, unsafe):
+    with pytest.raises(ValueError):
+        check_frontend("<script>document.body.textContent = 'safe';</script>" + unsafe)
+
+
+def test_frontend_gate_requires_inline_script_and_checks_every_script(check_frontend):
+    with pytest.raises(ValueError, match="complete inline script"):
+        check_frontend("<p>safe</p>")
+    if (node := shutil.which("node")) is None:
+        pytest.skip("Node is unavailable")
+    with pytest.raises(ValueError, match="Inline script 2 failed node --check"):
+        check_frontend(
+            "<script>const safe = 1;</script><script>const syntax = ;</script>", node=node,
+        )
 
 
 @pytest.fixture

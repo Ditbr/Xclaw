@@ -1,19 +1,26 @@
+import ast
 import asyncio
 import fcntl
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from stat import S_IMODE
 from threading import Event
 from time import monotonic, sleep
-from uuid import uuid4
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from xclaw.collectors.registry import CollectorRegistry
 from xclaw.config import Settings
@@ -26,15 +33,26 @@ from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
 
 CHECK_ACTIONS = {
-    "stale_sources": "collect_stale_sources",
-    "vector_coverage": "backfill_vectors",
-    "failed_raw_items": "reset_failed_items",
-    "backup_freshness": "create_backup",
-    "sqlite_wal": "checkpoint_wal",
-    "heartbeat_freshness": "trigger_heartbeat",
-    "stuck_runs": "trigger_heartbeat",
+    "stale_sources": ["collect_stale_sources"],
+    "vector_coverage": ["backfill_vectors"],
+    "failed_raw_items": ["reset_failed_items"],
+    "backup_freshness": ["create_backup", "sync_offsite_backup"],
+    "sqlite_wal": ["checkpoint_wal"],
+    "heartbeat_freshness": ["trigger_heartbeat"],
+    "stuck_runs": ["trigger_heartbeat"],
 }
 POST_WAL = "/api/actions/checkpoint_wal"
+POST_TEST_ALERT = "/api/actions/send_test_alert"
+POST_SYNC = "/api/actions/sync_offsite_backup"
+ARCHIVE = "xclaw-backup-20260101.tar.gz"
+COMMIT = "acef0123" * 5
+OFFSITE_STATUS = {
+    "ok": True, "archive_name": ARCHIVE, "branch": "backup", "commit_sha": COMMIT,
+    "payload_size_bytes": 2 * 1024 ** 2,
+}
+OFFSITE_DETAILS = {
+    "archive_name": ARCHIVE, "branch": "backup", "commit_sha": COMMIT[:8], "payload_size_mb": 2.0,
+}
 
 
 @pytest.fixture
@@ -121,20 +139,25 @@ def test_action_capability_and_diagnostic_metadata(
             assert client.post("/api/actions/shell_exec").status_code == 404
 
         by_id = {action["id"]: action for action in payload["actions"]}
-        assert set(by_id) == set(CHECK_ACTIONS.values())
-        assert len(payload["actions"]) == 6
-        for check_id, action_id in CHECK_ACTIONS.items():
-            metadata = by_id[action_id]
+        assert set(by_id) == {"send_test_alert"} | {
+            action_id for action_ids in CHECK_ACTIONS.values() for action_id in action_ids
+        }
+        assert len(payload["actions"]) == 8
+        for action_id, metadata in by_id.items():
             assert set(metadata) == {
                 "id", "label", "description", "available", "disabled_reason", "confirm",
             }
             assert metadata["label"] and metadata["description"]
             assert metadata["available"] is payload["available"]
             assert metadata["disabled_reason"] == reason
-            assert bool(metadata["confirm"]) is (action_id == "trigger_heartbeat")
+            assert bool(metadata["confirm"]) is (
+                action_id in {"trigger_heartbeat", "sync_offsite_backup"}
+            )
+        assert by_id["send_test_alert"]["confirm"] is None
+        for check_id, action_ids in CHECK_ACTIONS.items():
             detail = client.get(f"/api/diagnostics/{check_id}")
             assert detail.status_code == 200
-            assert detail.json()["actions"] == [metadata]
+            assert detail.json()["actions"] == [by_id[action_id] for action_id in action_ids]
         assert client.get("/api/diagnostics/ram").json()["actions"] == []
     assert not audit_path(settings).exists()
 
@@ -145,6 +168,359 @@ def test_whitespace_dashboard_token_is_unconfigured(workspace):
     with dashboard(settings, db) as client:
         assert client.get("/api/actions").json()["token_configured"] is False
         assert client.post(POST_WAL).status_code == 403
+
+
+@pytest.mark.parametrize(("token", "delivered", "code"), [
+    ("  ", False, 400), ("test-pushplus-token", True, 200), ("test-pushplus-token", False, 500),
+])
+def test_send_test_alert(workspace, monkeypatch, caplog, token, delivered, code):
+    settings, db = workspace
+    settings.pushplus_token = token
+    settings.pushplus_channel = "wechat"
+    settings.pushplus_topic = "sensitive-topic"
+    settings.dashboard_alert_enabled = False
+    settings.dashboard_alert_min_severity = "critical"
+    settings.onebot_ws_url = "ws://example.test:1234"
+    send = AsyncMock(return_value=delivered)
+    monkeypatch.setattr(actions.PushPlusNotifier, "send", send)
+    monkeypatch.setattr(actions, "utc_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    with dashboard(settings, db) as client:
+        response = client.post(POST_TEST_ALERT)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+    assert response.status_code == code
+    assert entry["action_id"] == "send_test_alert"
+    assert entry["status"] == ("completed" if delivered else "failed")
+    if code == 400:
+        send.assert_not_awaited()
+        assert response.json()["detail"] == (
+            "未配置 XCLAW_PUSHPLUS_TOKEN，无法发送 PushPlus 测试通知。"
+        )
+        return
+    send.assert_awaited_once()
+    title, content = send.await_args.args
+    assert title == "Xclaw PushPlus 测试通知"
+    assert content.splitlines() == [
+        "- 测试时间（北京时间）：2026-01-01 08:00:00", "- 推送通道：wechat",
+        "- 看板告警：关闭", "- 最低告警级别：critical",
+    ]
+    for value in (token, settings.pushplus_topic, settings.onebot_ws_url):
+        assert value not in response.text + content + audit_path(settings).read_text() + caplog.text
+    if delivered:
+        assert response.json()["details"] == entry["details"] == {
+            "channel": "wechat", "topic_configured": True,
+        }
+    else:
+        assert response.json()["detail"] == entry["error"]
+        assert "测试通知发送失败" in entry["error"]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 300.01, float("inf"), float("nan")])
+def test_offsite_sync_rejects_invalid_timeout(timeout):
+    with pytest.raises(ValidationError, match="dashboard_offsite_backup_timeout_seconds"):
+        Settings(_env_file=None, dashboard_offsite_backup_timeout_seconds=timeout)
+
+
+@pytest.fixture
+def offsite_workspace(workspace):
+    settings, db = workspace
+    settings.dashboard_offsite_backup_mode = "trigger"
+    settings.backup_git_remote = "git@example.test:owner/backup.git"
+    settings.backup_passphrase = "test-secret-phrase"
+    settings.dashboard_offsite_backup_timeout_seconds = 2.0
+    backups = settings.data_dir / "backups"
+    backups.mkdir()
+    (backups / ARCHIVE).touch()
+    return settings, db, backups
+
+
+@pytest.mark.parametrize(("missing", "expected"), [
+    ("disabled", "未启用异地加密同步动作"),
+    ("backup_git_remote", "未配置 XCLAW_BACKUP_GIT_REMOTE 或 XCLAW_BACKUP_PASSPHRASE"),
+    ("backup_passphrase", "未配置 XCLAW_BACKUP_GIT_REMOTE 或 XCLAW_BACKUP_PASSPHRASE"),
+    ("archive", "未找到本地备份归档"),
+])
+def test_offsite_sync_preconditions(offsite_workspace, missing, expected):
+    settings, db, backups = offsite_workspace
+    if missing == "disabled":
+        settings.dashboard_offsite_backup_mode = "disabled"
+    elif missing == "archive":
+        (backups / ARCHIVE).unlink()
+        (backups / ARCHIVE).symlink_to(settings.db_path)
+    else:
+        setattr(settings, missing, "  ")
+    with dashboard(settings, db) as client:
+        response = client.post(POST_SYNC)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+    assert response.status_code == 400 and expected in response.json()["detail"]
+    assert entry["status"] == "failed" and entry["error"] == response.json()["detail"]
+
+
+def write_executable(path, script):
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o700)
+    return path
+
+
+@pytest.mark.parametrize(("scenario", "code", "message"), [
+    ("success", 200, "已完成异地加密同步"),
+    ("nonzero", 500, "异地加密同步脚本执行失败"),
+    ("timeout", 500, "异地加密同步脚本执行超时"),
+    ("missing", 400, "未设置 XCLAW_DASHBOARD_OFFSITE_BACKUP_SCRIPT"),
+    ("nonexecutable", 400, "可执行常规文件"),
+    ("script_symlink", 400, "非符号链接"),
+    ("status_symlink", 500, "无法读取异地加密同步状态"),
+])
+def test_offsite_sync_script_mode(offsite_workspace, tmp_path, caplog, scenario, code, message):
+    settings, db, backups = offsite_workspace
+    settings.dashboard_offsite_backup_mode = "script"
+    if scenario == "timeout":
+        settings.dashboard_offsite_backup_timeout_seconds = 0.75
+    marker = tmp_path / "executed"
+    body = f': > "{marker}"\n'
+    if scenario == "nonzero":
+        body += f'echo "{settings.backup_passphrase} {settings.backup_git_remote}" >&2\nexit 17\n'
+    elif scenario == "timeout":
+        body += "sleep 30\n"
+    script = write_executable(tmp_path / "sync script.sh", f"#!/bin/sh\n{body}")
+    sidecar = backups / ".offsite-sync.json"
+    if scenario == "status_symlink":
+        target = tmp_path / "sidecar.json"
+        target.write_text(json.dumps(OFFSITE_STATUS))
+        sidecar.symlink_to(target)
+    else:
+        sidecar.write_text(json.dumps(OFFSITE_STATUS))
+    if scenario == "script_symlink":
+        link = tmp_path / "link.sh"
+        link.symlink_to(script)
+        script = link
+    elif scenario == "nonexecutable":
+        script.chmod(0o600)
+    settings.dashboard_offsite_backup_script = None if scenario == "missing" else script
+
+    with dashboard(settings, db) as client:
+        response = client.post(POST_SYNC)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+    assert response.status_code == code and message in response.text
+    assert marker.exists() is (code != 400)
+    assert entry["action_id"] == "sync_offsite_backup"
+    if code == 200:
+        assert entry["status"] == "completed"
+        assert response.json()["details"] == entry["details"] == OFFSITE_DETAILS
+    else:
+        assert entry["status"] == "failed" and entry["error"] == response.json()["detail"]
+    for value in (settings.backup_git_remote, settings.backup_passphrase):
+        assert value not in response.text + audit_path(settings).read_text() + caplog.text
+
+
+def wait_for_request(path):
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        if path.exists():
+            request = json.loads(path.read_text())
+            assert set(request) == {"request_id", "requested_at"}
+            assert UUID(hex=request["request_id"]).hex == request["request_id"]
+            assert datetime.fromisoformat(request["requested_at"]).utcoffset() == timedelta(0)
+            assert S_IMODE(path.stat().st_mode) == 0o600
+            return request
+        sleep(0.01)
+    pytest.fail("Dashboard did not publish its sync request")
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_offsite_sync_trigger_matches_request_and_redacts_failure(offsite_workspace, caplog, ok):
+    settings, db, _ = offsite_workspace
+    runtime = settings.data_dir / "runtime"
+    runtime.mkdir()
+    request_path = runtime / "offsite_sync_request.json"
+    result_path = runtime / "offsite_sync_result.json"
+    result_path.write_text(json.dumps({"request_id": uuid4().hex, "ok": True}))
+    with dashboard(settings, db) as client, ThreadPoolExecutor() as executor:
+        pending = executor.submit(client.post, POST_SYNC)
+        request = wait_for_request(request_path)
+        assert not pending.done()
+        result = {
+            **OFFSITE_DETAILS, "commit_sha": COMMIT, "request_id": request["request_id"], "ok": ok,
+            "error": f"push failed {settings.backup_git_remote} {settings.backup_passphrase} "
+                     "https://example.test/ token=unconfigured-secret",
+        }
+        temp_result = result_path.with_suffix(".tmp")
+        temp_result.write_text(json.dumps(result))
+        temp_result.replace(result_path)
+        response = pending.result(timeout=3)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+    assert not request_path.exists()
+    if ok:
+        assert response.status_code == 200
+        assert response.json()["details"] == entry["details"] == OFFSITE_DETAILS
+    else:
+        assert response.status_code == 500 and entry["status"] == "failed"
+        assert response.json()["detail"] == entry["error"]
+        assert entry["error"].startswith("push failed [redacted]")
+        for value in (
+            settings.backup_git_remote, settings.backup_passphrase, "https://example.test",
+            "unconfigured-secret",
+        ):
+            assert value not in response.text + audit_path(settings).read_text() + caplog.text
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_offsite_sync_trigger_timeout_cleans_only_its_request(offsite_workspace, replaced):
+    settings, db, _ = offsite_workspace
+    settings.dashboard_offsite_backup_timeout_seconds = 0.4
+    request_path = settings.data_dir / "runtime" / "offsite_sync_request.json"
+    with dashboard(settings, db) as client, ThreadPoolExecutor() as executor:
+        pending = executor.submit(client.post, POST_SYNC)
+        request = wait_for_request(request_path)
+        if replaced:
+            request["request_id"] = uuid4().hex
+            temp_request = request_path.with_suffix(".tmp")
+            temp_request.write_text(json.dumps(request))
+            temp_request.replace(request_path)
+        response = pending.result(timeout=3)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+    assert response.status_code == 500
+    assert "xclaw-backup-sync-trigger.path" in response.json()["detail"] == entry["error"]
+    assert request_path.exists() is replaced
+    if replaced:
+        assert json.loads(request_path.read_text()) == request
+
+
+@pytest.mark.parametrize(("target", "hardlink"), [
+    ("runtime", False), ("offsite_sync_request.json", False), ("offsite_sync_result.json", False),
+    ("offsite_sync_request.json", True), ("offsite_sync_result.json", True),
+])
+def test_offsite_sync_trigger_rejects_unsafe_paths(offsite_workspace, tmp_path, target, hardlink):
+    settings, db, _ = offsite_workspace
+    runtime = settings.data_dir / "runtime"
+    outside = tmp_path / "outside"
+    if target == "runtime":
+        outside.mkdir()
+        runtime.symlink_to(outside, target_is_directory=True)
+    else:
+        runtime.mkdir()
+        outside.write_text("outside")
+        suspect = runtime / target
+        if hardlink:
+            suspect.hardlink_to(outside)
+        else:
+            suspect.symlink_to(outside)
+    with dashboard(settings, db) as client:
+        response = client.post(POST_SYNC)
+    assert response.status_code == 400 and "安全的运行目录" in response.json()["detail"]
+    if target == "runtime":
+        assert not list(outside.iterdir())
+    else:
+        assert outside.read_text() == "outside"
+
+
+@pytest.fixture
+def host_bridge(offsite_workspace, tmp_path):
+    settings, _, _ = offsite_workspace
+    marker = tmp_path / "host-called"
+    backup = tmp_path / "mock backup-sync.sh"
+    trigger = Path(__file__).resolve().parents[1] / "deploy/scripts/offsite-sync-trigger.sh"
+    env = dict(
+        os.environ, XCLAW_TRIGGER_DATA_DIR=str(settings.data_dir),
+        XCLAW_TRIGGER_SYNC_SCRIPT=str(backup), XCLAW_TRIGGER_LOCK_FILE=str(tmp_path / "sync.lock"),
+        XCLAW_UID=str(os.getuid()), XCLAW_GID=str(os.getgid()),
+    )
+    if shutil.which("flock") is None:
+        write_executable(tmp_path / "flock", """#!/usr/bin/env python3
+import fcntl
+import sys
+
+assert sys.argv[1:] == ["-x", "9"]
+fcntl.flock(9, fcntl.LOCK_EX)
+""")
+        env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
+
+    def invoke(code=0):
+        write_executable(backup, f'''#!/bin/sh
+set -eu
+test ! -e "$BACKUP_DIR/../runtime/offsite_sync_request.json"
+touch "{marker}"
+echo "private stdout"
+echo "private stderr" >&2
+cat > "$BACKUP_DIR/.offsite-sync.json" <<'JSON'
+{json.dumps(OFFSITE_STATUS)}
+JSON
+exit {code}
+''')
+        return subprocess.run([trigger], env=env, check=True, capture_output=True, text=True)
+
+    return invoke, marker
+
+
+@pytest.mark.parametrize("code", [0, 17])
+def test_offsite_sync_trigger_script_end_to_end(offsite_workspace, host_bridge, code):
+    settings, db, _ = offsite_workspace
+    invoke, marker = host_bridge
+    runtime = settings.data_dir / "runtime"
+    request_path = runtime / "offsite_sync_request.json"
+    with dashboard(settings, db) as client, ThreadPoolExecutor() as executor:
+        pending = executor.submit(client.post, POST_SYNC)
+        request = wait_for_request(request_path)
+        process = invoke(code)
+        response = pending.result(timeout=3)
+    assert marker.exists() and not request_path.exists()
+    assert f"status {code}." in process.stdout
+    assert "private" not in process.stdout + process.stderr + response.text
+    result_path = runtime / "offsite_sync_result.json"
+    info = result_path.stat()
+    assert (info.st_uid, info.st_gid, S_IMODE(info.st_mode)) == (os.getuid(), os.getgid(), 0o644)
+    result = json.loads(result_path.read_text())
+    assert set(result) == {
+        "request_id", "ok", "finished_at", "archive_name", "branch", "commit_sha",
+        "payload_size_mb", "error",
+    }
+    assert result["request_id"] == request["request_id"]
+    assert datetime.fromisoformat(result["finished_at"]).utcoffset() == timedelta(0)
+    assert result["ok"] is (code == 0)
+    if code == 0:
+        assert response.status_code == 200 and result["error"] is None
+        assert response.json()["details"] == OFFSITE_DETAILS
+    else:
+        assert response.status_code == 500 and "退出码 17" in result["error"]
+        assert result["commit_sha"] is None
+        assert response.json()["detail"] == result["error"]
+    marker.unlink()
+    invoke()
+    assert not marker.exists(), "The same request must not trigger another sync"
+
+
+@pytest.mark.parametrize("scenario", [
+    "invalid-json", "nonstandard-json", "invalid-request-id", "oversized", "symlink", "hardlink",
+])
+def test_host_bridge_ignores_invalid_requests(offsite_workspace, host_bridge, tmp_path, scenario):
+    settings, _, _ = offsite_workspace
+    invoke, marker = host_bridge
+    runtime = settings.data_dir / "runtime"
+    runtime.mkdir()
+    request = runtime / "offsite_sync_request.json"
+    data = json.dumps({"request_id": uuid4().hex})
+    if scenario in {"symlink", "hardlink"}:
+        outside = tmp_path / "outside.json"
+        outside.write_text(data)
+        if scenario == "symlink":
+            request.symlink_to(outside)
+        else:
+            request.hardlink_to(outside)
+    else:
+        request.write_text({
+            "invalid-json": "{", "nonstandard-json": data[:-1] + ',"x":NaN}',
+            "invalid-request-id": '{"request_id": "invalid"}', "oversized": data + " " * 4096,
+        }[scenario])
+    invoke()
+    assert not marker.exists()
+    assert not (runtime / "offsite_sync_result.json").exists()
+    if scenario in {"symlink", "hardlink"}:
+        assert outside.read_text() == data
+
+
+def test_host_bridge_embedded_python_uses_python_36_syntax():
+    path = Path(__file__).resolve().parents[1] / "deploy/scripts/offsite-sync-trigger.sh"
+    script = path.read_text()
+    ast.parse(script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0], feature_version=(3, 6))
 
 
 def rss_item(source_id):

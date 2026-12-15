@@ -1,0 +1,16 @@
+[Unit]
+Description=Run a requested Xclaw off-site backup sync on the host
+
+[Service]
+Type=oneshot
+# Install the host scripts together and set ownership to match the dashboard UID/GID.
+ExecStart=/opt/xclaw-vault-sync/offsite-sync-trigger.sh
+Environment=XCLAW_TRIGGER_DATA_DIR=/opt/xclaw/data
+Environment=XCLAW_TRIGGER_SYNC_SCRIPT=/opt/xclaw-vault-sync/backup-sync.sh
+Environment=XCLAW_TRIGGER_LOCK_FILE=/opt/xclaw-vault-sync/backup-sync.lock
+Environment=XCLAW_UID=10001
+Environment=XCLAW_GID=10001
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=300

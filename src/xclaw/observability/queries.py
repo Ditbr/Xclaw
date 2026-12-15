@@ -355,6 +355,7 @@ def _empty_trace_summary() -> dict[str, Any]:
         avg_latency_ms_24h=None, p95_latency_ms_24h=None, calls_total=0, errors_total=0,
         tokens_total=0, cost_usd_total=0.0, p95_latency_ms_total=None,
         interactive_calls_24h=0, interactive_p95_latency_ms_24h=None,
+        interactive_p50_latency_ms_24h=None, interactive_second_max_latency_ms_24h=None,
         pipeline_calls_24h=0, pipeline_p95_latency_ms_24h=None,
         batch_calls_24h=0, batch_p95_latency_ms_24h=None,
     )
@@ -560,6 +561,12 @@ def _llm_latency_breakdown(
                MAX(latency_ms) FILTER (
                    WHERE category = 'interactive' AND rank = (95 * n + 99) / 100
                ) AS interactive_p95_latency_ms_24h,
+               MAX(latency_ms) FILTER (
+                   WHERE category = 'interactive' AND rank = (50 * n + 99) / 100
+               ) AS interactive_p50_latency_ms_24h,
+               MAX(latency_ms) FILTER (
+                   WHERE category = 'interactive' AND n >= 2 AND rank = n - 1
+               ) AS interactive_second_max_latency_ms_24h,
                COUNT(*) FILTER (WHERE category = 'pipeline') AS pipeline_calls_24h,
                MAX(latency_ms) FILTER (
                    WHERE category = 'pipeline' AND rank = (95 * n + 99) / 100

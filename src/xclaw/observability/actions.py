@@ -5,9 +5,12 @@ import fcntl
 import json
 import logging
 import os
+import re
+import signal
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, BinaryIO, Literal
@@ -17,10 +20,11 @@ from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import SourceConfig
+from xclaw.observability.alerts import BEIJING_TIME, PushPlusNotifier
 from xclaw.observability.queries import pipeline_health
 from xclaw.observability.runtime import sanitize_error, utc_now
 from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
-from xclaw.storage.backup import create_workspace_backup
+from xclaw.storage.backup import OFFSITE_STATUS_FILENAME, create_workspace_backup
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import index_document_chunks
 from xclaw.storage.vault import MarkdownVault
@@ -32,6 +36,10 @@ _TOKEN_REQUIRED = "启用一键修复必须同时配置非空的 XCLAW_DASHBOARD
 _AUDIT_ROTATE_AT = 250
 _AUDIT_KEEP = 200
 _AUDIT_MAX_BYTES = 512 * 1024
+_SYNC_JSON_MAX_BYTES = 4096
+_SYNC_REQUEST = "offsite_sync_request.json"
+_SYNC_RESULT = "offsite_sync_result.json"
+_SYNC_SCRIPT_FAILED = "异地加密同步脚本执行失败，请检查宿主机备份同步日志。"
 
 
 @dataclass(frozen=True)
@@ -62,6 +70,17 @@ _ACTIONS = {
         "立即创建备份",
         "清理过期遥测并在线生成最新 SQLite 与 Vault 热备归档",
         ("backup_freshness",),
+    ),
+    "sync_offsite_backup": ActionSpec(
+        "一键异地加密同步",
+        "将最新本地热备归档使用 AES-256-CBC 加密并推送至远端备份分支",
+        ("backup_freshness",),
+        "确认将最新本地热备归档加密并同步至远端备份分支？",
+    ),
+    "send_test_alert": ActionSpec(
+        "发送 PushPlus 测试通知",
+        "向已配置的 PushPlus 通道发送一条脱敏测试通知，验证告警链路可达性",
+        (),
     ),
     "checkpoint_wal": ActionSpec(
         "执行 WAL Checkpoint",
@@ -121,7 +140,88 @@ class ActionExecutionError(RuntimeError):
 class ActionOutcome:
     status: Literal["started", "completed", "noop", "failed"]
     summary: str
-    details: dict[str, str | int | float | None]
+    details: dict[str, str | int | float | bool | None]
+
+
+@contextmanager
+def _open_sync_directory(data_dir: Path, name: str, *, create: bool = False) -> Iterator[int]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    workspace = os.open(data_dir, flags)
+    try:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=workspace)
+        directory = os.open(name, flags, dir_fd=workspace)
+    finally:
+        os.close(workspace)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _read_sync_json(directory: int, name: str) -> dict[str, Any]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Off-site sync JSON must be a regular file with one link")
+        data = file.read(_SYNC_JSON_MAX_BYTES + 1)
+    if len(data) > _SYNC_JSON_MAX_BYTES:
+        return {}
+    try:
+        result = json.loads(data)
+    except (ValueError, RecursionError):
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+def _publish_sync_request(directory: int, request_id: str) -> None:
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    try:
+        if _read_sync_json(directory, _SYNC_REQUEST).get("request_id"):
+            raise ActionPreconditionError("已有宿主机异地同步请求待处理，请稍候再试。")
+        _read_sync_json(directory, _SYNC_RESULT)
+        temporary = f".offsite-sync-{request_id}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                os.fchmod(fd, 0o600)
+                json.dump({"request_id": request_id, "requested_at": utc_now().isoformat()}, file)
+            os.replace(temporary, _SYNC_REQUEST, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory)
+    finally:
+        fcntl.flock(directory, fcntl.LOCK_UN)
+
+
+def _clean_sync_request(directory: int, request_id: str) -> None:
+    with suppress(OSError):
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            if _read_sync_json(directory, _SYNC_REQUEST).get("request_id") == request_id:
+                os.unlink(_SYNC_REQUEST, dir_fd=directory)
+        finally:
+            fcntl.flock(directory, fcntl.LOCK_UN)
+
+
+def _has_backup_archive(directory: Path) -> bool:
+    try:
+        with (
+            _open_sync_directory(directory.parent, directory.name) as fd,
+            os.scandir(fd) as entries,
+        ):
+            return any(
+                fnmatchcase(entry.name, "xclaw-backup-*.tar.gz")
+                and entry.is_file(follow_symlinks=False)
+                for entry in entries
+            )
+    except OSError:
+        return False
 
 
 class ActionAuditLog:
@@ -282,19 +382,18 @@ class DashboardActionRunner:
             self._running_action = action_id
             try:
                 outcome = await self._execute(action_id)
-                if not self._record(action_id, invocation_id, outcome):
-                    raise ActionExecutionError("无法写入修复动作审计日志。")
-            except ActionPreconditionError as error:
+            except (ActionPreconditionError, ActionExecutionError) as error:
                 self._record_failure(action_id, invocation_id, str(error))
                 raise
             except asyncio.CancelledError:
                 self._record_failure(action_id, invocation_id, "修复动作已取消。")
                 raise
-            except ActionExecutionError:
-                raise
             except Exception as error:
                 self._record_failure(action_id, invocation_id, type(error).__name__)
                 raise ActionExecutionError("执行修复动作失败。") from None
+            else:
+                if not self._record(action_id, invocation_id, outcome):
+                    raise ActionExecutionError("无法写入修复动作审计日志。")
             finally:
                 self._running_action = None
 
@@ -327,6 +426,10 @@ class DashboardActionRunner:
 
     async def _execute(self, action_id: str) -> ActionOutcome:
         settings = self._settings
+        if action_id == "send_test_alert":
+            return await self._send_test_alert()
+        if action_id == "sync_offsite_backup":
+            return await self._sync_offsite_backup()
         if action_id == "backfill_vectors" and not has_api_key(settings.embed_api_key):
             raise ActionPreconditionError("未配置 XCLAW_EMBED_API_KEY，无法补齐向量。")
         db = Database(settings.db_path)
@@ -342,6 +445,155 @@ class DashboardActionRunner:
         if action_id == "reset_failed_items":
             return await asyncio.to_thread(self._reset_failed_items, db)
         raise UnknownActionError("未知修复动作。")
+
+    async def _send_test_alert(self) -> ActionOutcome:
+        settings = self._settings
+        token, topic = settings.pushplus_token.strip(), settings.pushplus_topic.strip()
+        if not token:
+            raise ActionPreconditionError(
+                "未配置 XCLAW_PUSHPLUS_TOKEN，无法发送 PushPlus 测试通知。"
+            )
+        channel = settings.pushplus_channel
+        display_channel = (
+            channel if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", channel)
+            and channel not in {token, topic} else "已配置"
+        )
+        enabled = "开启" if settings.dashboard_alert_enabled else "关闭"
+        content = (
+            f"- 测试时间（北京时间）：{utc_now().astimezone(BEIJING_TIME):%Y-%m-%d %H:%M:%S}\n"
+            f"- 推送通道：{display_channel}\n"
+            f"- 看板告警：{enabled}\n"
+            f"- 最低告警级别：{settings.dashboard_alert_min_severity}"
+        )
+        notifier = PushPlusNotifier(token, channel=channel, topic=settings.pushplus_topic)
+        if not await notifier.send("Xclaw PushPlus 测试通知", content):
+            raise ActionExecutionError(
+                "PushPlus 测试通知发送失败，请检查 Token、通道配置或网络连通性。"
+            )
+        return ActionOutcome(
+            "completed", f"已通过 PushPlus（{channel}）发送测试通知。",
+            {"channel": channel, "topic_configured": bool(topic)},
+        )
+
+    def _sanitize_sync_text(self, value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        settings = self._settings
+        for secret in (
+            settings.backup_git_remote, settings.backup_passphrase, settings.pushplus_token,
+        ):
+            if secret := secret.strip():
+                value = value.replace(secret, "[redacted]")
+        return sanitize_error(value)
+
+    async def _sync_offsite_backup(self) -> ActionOutcome:
+        settings = self._settings
+        mode = settings.dashboard_offsite_backup_mode
+        if mode == "disabled":
+            raise ActionPreconditionError(
+                "未启用异地加密同步动作"
+                "（需设置 XCLAW_DASHBOARD_OFFSITE_BACKUP_MODE=trigger 或 script）。"
+            )
+        if not (settings.backup_git_remote.strip() and settings.backup_passphrase.strip()):
+            raise ActionPreconditionError(
+                "未配置 XCLAW_BACKUP_GIT_REMOTE 或 XCLAW_BACKUP_PASSPHRASE，无法执行异地加密同步。"
+            )
+        if not _has_backup_archive(settings.data_dir / "backups"):
+            raise ActionPreconditionError("未找到本地备份归档，请先执行「立即创建备份」。")
+
+        status = await (self._run_sync_script() if mode == "script" else self._run_sync_trigger())
+        commit = status.get("commit_sha")
+        payload_mb = status.get("payload_size_mb")
+        if mode == "script":
+            size = status.get("payload_size_bytes")
+            if type(size) is int and 0 <= size < 2 ** 63:
+                payload_mb = round(size / 1024 ** 2, 2)
+        details = {
+            "archive_name": self._sanitize_sync_text(status.get("archive_name")),
+            "branch": self._sanitize_sync_text(status.get("branch")),
+            "commit_sha": commit[:8] if isinstance(commit, str)
+            and re.fullmatch(r"[0-9a-fA-F]{8,64}", commit) else None,
+            "payload_size_mb": payload_mb if type(payload_mb) in (int, float)
+            and 0 <= payload_mb < 2 ** 43 else None,
+        }
+        return ActionOutcome("completed", "已完成异地加密同步。", details)
+
+    async def _run_sync_script(self) -> dict[str, Any]:
+        settings = self._settings
+        script = settings.dashboard_offsite_backup_script
+        error_message = "异地加密同步脚本必须是非符号链接的可执行常规文件。"
+        if script is None:
+            raise ActionPreconditionError("未设置 XCLAW_DASHBOARD_OFFSITE_BACKUP_SCRIPT。")
+        try:
+            executable = S_ISREG(script.lstat().st_mode) and os.access(script, os.X_OK)
+        except OSError:
+            executable = False
+        if not executable:
+            raise ActionPreconditionError(error_message)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                str(script.absolute()),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError:
+            raise ActionExecutionError(_SYNC_SCRIPT_FAILED) from None
+        try:
+            async with asyncio.timeout(settings.dashboard_offsite_backup_timeout_seconds):
+                await process.communicate()
+        except (TimeoutError, asyncio.CancelledError) as error:
+            # Terminate descendants as well so a child cannot keep either pipe open.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            await process.communicate()
+            await process.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise ActionExecutionError(
+                "异地加密同步脚本执行超时，请检查宿主机备份同步日志。"
+            ) from None
+        if process.returncode != 0:
+            raise ActionExecutionError(_SYNC_SCRIPT_FAILED)
+        try:
+            with _open_sync_directory(settings.data_dir, "backups") as directory:
+                status = _read_sync_json(directory, OFFSITE_STATUS_FILENAME)
+        except OSError:
+            status = {}
+        if not status or status.get("ok") is False:
+            raise ActionExecutionError("无法读取异地加密同步状态，请检查宿主机备份同步日志。")
+        return status
+
+    async def _run_sync_trigger(self) -> dict[str, Any]:
+        settings = self._settings
+        request_id = uuid4().hex
+        try:
+            with _open_sync_directory(settings.data_dir, "runtime", create=True) as directory:
+                _publish_sync_request(directory, request_id)
+                try:
+                    async with asyncio.timeout(settings.dashboard_offsite_backup_timeout_seconds):
+                        while True:
+                            result = _read_sync_json(directory, _SYNC_RESULT)
+                            if (
+                                result.get("request_id") == request_id
+                                and type(result.get("ok")) is bool
+                            ):
+                                break
+                            await asyncio.sleep(0.25)
+                finally:
+                    _clean_sync_request(directory, request_id)
+        except TimeoutError:
+            raise ActionExecutionError(
+                "宿主机异地同步服务未在超时时间内响应，"
+                "请确认 xclaw-backup-sync-trigger.path 已启动。"
+            ) from None
+        except OSError:
+            raise ActionPreconditionError(
+                "异地同步需要安全的运行目录和常规请求/结果文件。"
+            ) from None
+        if not result["ok"]:
+            error = self._sanitize_sync_text(result.get("error"))
+            raise ActionExecutionError(error or "异地加密同步失败。")
+        return result
 
     def _sources_to_collect(self, db: Database) -> list[SourceConfig]:
         settings = self._settings

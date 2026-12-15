@@ -671,6 +671,22 @@ async def test_diagnostic_notification_sanitizes_payload_and_state(tmp_path, clo
     assert title_secret not in recovery["title"] + recovery["content"]
 
 
+async def test_diagnostic_notification_formats_interactive_latency_metrics(
+    tmp_path, clock, diagnostic_notifier,
+):
+    tracker = DiagnosticAlertTracker(
+        diagnostic_notifier, data_dir=tmp_path, grace_seconds=0, now_fn=clock,
+    )
+    issue = check("llm_chat_latency", "实时对话 p95 延迟", details={
+        "latency_ms": 175_000, "p50_latency_ms": 12_345.25, "second_max_latency_ms": 165_000,
+        "threshold_ms": 45_000, "calls": 9,
+    })
+    assert await tracker.process(diagnostic_snapshot(issue)) == {"alerted": 1, "recovered": 0}
+    _, content = diagnostic_notifier.send.await_args.args
+    assert "中位延迟 12345.2 ms" in content
+    assert "次慢调用 165000.0 ms" in content
+
+
 async def test_diagnostic_loop_survives_errors_and_propagates_cancellation(caplog):
     sensitive = uuid4().hex
     snapshot = diagnostic_snapshot()

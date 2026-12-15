@@ -37,6 +37,9 @@ jobs:
       - name: Lint with Ruff
         run: uv run --no-sync ruff check src tests
 
+      - name: Verify dashboard frontend syntax and offline safety
+        run: python3 .github/scripts/check-dashboard-frontend.py src/xclaw/observability/index.html
+
       - name: Run offline test suite
         run: uv run --no-sync pytest -q
 

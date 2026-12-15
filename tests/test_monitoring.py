@@ -282,6 +282,30 @@ def test_read_bot_runtimes(settings):
     assert runtime.read_bot_runtimes(settings.data_dir)["onebot"]["configured"] is None
 
 
+@pytest.mark.parametrize(("reports", "shared"), [
+    ([("same", 1, "online", 0)] * 3, ["feishu", "qq", "onebot"]),
+    ([(name, 1, "online", 0) for name in runtime.CHANNELS], []),
+    ([("same", 1, "online", 0), ("same", 1, "online", 0), ("same", 1, "offline", 0)],
+     ["feishu", "qq"]),
+    ([("same", 1, "online", 0), ("same", 1, "online", 121), ("same", 1, "offline", 0)], []),
+    ([("same", 1, "online", 0), ("same", 2, "online", 0), ("", 1, "online", 0)], []),
+    ([("same", "1", "online", 0)] * 3, []),
+])
+def test_read_bot_runtimes_groups_alive_channels_by_hostname_and_pid(settings, reports, shared):
+    directory = settings.data_dir / "runtime"
+    directory.mkdir(parents=True)
+    for channel, (hostname, pid, status, age) in zip(runtime.CHANNELS, reports, strict=True):
+        (directory / f"bot_{channel}.json").write_text(json.dumps({
+            "hostname": hostname, "pid": pid, "status": status,
+            "updated_at": (NOW - timedelta(seconds=age)).isoformat(),
+            "shared_process": True, "shared_process_channels": ["spoofed"],
+        }))
+    data = runtime.read_bot_runtimes(settings.data_dir, now=NOW)
+    for channel in runtime.CHANNELS:
+        assert data[channel]["shared_process"] is (channel in shared)
+        assert data[channel]["shared_process_channels"] == (shared if channel in shared else [])
+
+
 def test_parse_meminfo_with_available_and_swap():
     result = hardware.parse_proc_meminfo(
         "MemTotal: 4096 kB\nMemAvailable: 1024 kB\nMemFree: 512 kB\n"
@@ -795,9 +819,9 @@ def test_diagnostic_llm_latency_threshold_override(db, settings, diagnostic_inpu
 @pytest.mark.parametrize(
     ("chat_p95", "pipeline_p95", "chat_status", "pipeline_status"),
     [
-        (45_001, 90_000, "warning", "passed"),
-        (45_000, 90_001, "passed", "warning"),
-        (100_000, None, "warning", "skipped"),
+        (45_001, 90_000, "skipped", "passed"),
+        (45_000, 90_001, "skipped", "warning"),
+        (100_000, None, "skipped", "skipped"),
         (None, 100_000, "skipped", "warning"),
         (None, None, "skipped", "skipped"),
     ],
@@ -821,12 +845,11 @@ def test_diagnostic_llm_latency_checks_use_split_metrics(
     assert (chat["severity"], pipeline["severity"]) == (chat_status, pipeline_status)
     assert chat["details"] == {
         "latency_ms": chat_p95, "threshold_ms": 45_000, "calls": int(chat_p95 is not None),
+        **({"p50_latency_ms": chat_p95} if chat_p95 is not None else {}),
     }
     assert pipeline["details"] == {
         "latency_ms": pipeline_p95, "threshold_ms": 90_000, "calls": int(pipeline_p95 is not None),
     }
-    if chat_status == "warning":
-        assert chat["suggestion"] == "排查对话模型响应时间、工具调用耗时与上游代理链路"
 
 
 def test_diagnostic_llm_chat_latency_threshold_override(
@@ -847,6 +870,21 @@ def test_diagnostic_llm_chat_latency_threshold_override(
     [issue] = result["issues"]
     assert issue["id"] == "llm_chat_latency" and issue["severity"] == "warning"
     assert issue["details"] == {"latency_ms": 35_000, "threshold_ms": 30_000.5, "calls": 3}
+
+
+def test_diagnostic_chat_latency_falls_back_to_p95_without_sample_count(
+    db, settings, diagnostic_inputs,
+):
+    diagnostic_inputs["llm"]["summary"].update(
+        interactive_p95_latency_ms_24h=175_000, interactive_second_max_latency_ms_24h=1_000,
+    )
+    result = diagnostic_result(db, settings, diagnostic_inputs)
+    [issue] = result["issues"]
+    assert issue["id"] == "llm_chat_latency"
+    assert issue["details"] == {
+        "latency_ms": 175_000, "threshold_ms": 45_000, "calls": None,
+        "second_max_latency_ms": 1_000,
+    }
 
 
 def test_diagnostic_pipeline_latency_fallback_requires_legacy_summary(
@@ -1059,6 +1097,8 @@ def test_monitoring_queries_on_older_database(db, settings):
     assert llm["summary"]["interactive_calls_24h"] == llm["summary"]["pipeline_calls_24h"] == 0
     assert llm["summary"]["batch_calls_24h"] == 0
     assert llm["summary"]["interactive_p95_latency_ms_24h"] is None
+    assert llm["summary"]["interactive_p50_latency_ms_24h"] is None
+    assert llm["summary"]["interactive_second_max_latency_ms_24h"] is None
     assert llm["summary"]["pipeline_p95_latency_ms_24h"] is None
     assert llm["summary"]["batch_p95_latency_ms_24h"] is None
     assert len(llm["daily_7d"]) == 7
@@ -1735,6 +1775,7 @@ def test_diagnostic_detail_bot_checks(detail_client, settings, db):
             assert secret not in encoded
         fields = kv_fields(data)
         assert fields["状态"] == "degraded" and fields["模式"] == "full"
+        assert fields["进程模式"] == "暂无数据"
         assert fields["当前错误时间"] == updated
         assert runtime.mask_chat_id(chat_id) in fields["当前错误"]
         assert float(fields["距上次心跳 (秒)"]) == 12
@@ -1745,6 +1786,63 @@ def test_diagnostic_detail_bot_checks(detail_client, settings, db):
         rows = data["sections"][-1]["rows"]
         assert [r["run_id"] for r in rows] == ["vision-onebot-bad", "chat-onebot-old"]
         assert rows[0]["error_summary"] == "Bearer [redacted]"
+
+
+def test_diagnostic_detail_reports_shared_and_independent_processes(detail_client, settings):
+    settings.onebot_ws_url = "ws://localhost"
+    settings.feishu_app_id = settings.feishu_app_secret = "fixture"
+    settings.qq_app_id = settings.qq_app_secret = "fixture"
+    directory = settings.data_dir / "runtime"
+    directory.mkdir()
+    for channel in runtime.CHANNELS:
+        (directory / f"bot_{channel}.json").write_text(json.dumps({
+            "pid": 1, "hostname": "other" if channel == "onebot" else "shared",
+            "status": "online", "updated_at": NOW.isoformat(),
+        }))
+
+    for channel in runtime.CHANNELS:
+        fields = kv_fields(detail(detail_client, f"{channel}_runtime", "bots"))
+        expected = "独立进程（PID 1）" if channel == "onebot" else "共享进程（PID 1，共 2 通道）"
+        assert fields["进程模式"] == expected
+
+
+@pytest.mark.parametrize(("calls", "slow", "severity", "exempt"), [
+    (1, 1, "skipped", False),
+    (9, 1, "passed", True),
+    (9, 2, "warning", False),
+    (20, 1, "passed", False),
+    (20, 2, "warning", False),
+])
+def test_diagnostic_chat_latency_small_samples(detail_client, db, calls, slow, severity, exempt):
+    fast = [1_000 + i for i in range(calls - slow)]
+    latencies = fast + [175_000 - 10_000 * i for i in range(slow)]
+    for index, latency in enumerate(latencies):
+        trace(db, f"chat-test-{index}", NOW, latency)
+
+    data = detail(detail_client, "llm_chat_latency", "analytics")
+    check = data["check"]
+    assert check["severity"] == severity
+    ranked = sorted(latencies)
+    p95 = ranked[-2] if calls == 20 else 175_000
+    p50 = ranked[(calls - 1) // 2]
+    second_max = ranked[-2] if calls >= 2 else None
+    assert check["details"] == {
+        "calls": calls, "latency_ms": p95, "p50_latency_ms": p50, "threshold_ms": 45_000,
+        **({"second_max_latency_ms": second_max} if second_max is not None else {}),
+        **({"outlier_exempted": True} if exempt else {}),
+    }
+    fields = kv_fields(data)
+    assert float(fields["实时对话中位延迟 p50 (ms)"]) == p50
+    if second_max is None:
+        assert "实时对话次慢调用 (ms)" not in fields
+        assert "样本不足 2 次，跳过 p95 延迟告警" in data["summary"]
+    else:
+        assert float(fields["实时对话次慢调用 (ms)"]) == second_max
+        if exempt:
+            assert "原始 p95" in data["summary"] and "单次离群长调用" in data["summary"]
+            assert "次慢调用与中位延迟均未超过警告阈值" in data["summary"]
+        else:
+            assert "超过 45000.0 ms 时告警" in data["summary"]
 
 
 def test_diagnostic_detail_llm_windows_and_rankings(detail_client, db, settings):

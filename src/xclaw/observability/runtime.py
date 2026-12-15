@@ -326,6 +326,7 @@ def read_bot_runtimes(
     current = utc_now(now)
     configured = channel_configured(settings) if settings is not None else {}
     runtimes = {}
+    processes: dict[tuple[str, int], list[str]] = {}
     for channel in CHANNELS:
         fields = _runtime_fields(channel, "not_reported")
         try:
@@ -369,5 +370,15 @@ def read_bot_runtimes(
         fields.update(active_errors_count=count, active_error=message)
         if not (count or message):
             fields["active_error_at"] = None
+        hostname, pid = fields["hostname"], fields["pid"]
+        fields.update(shared_process=False, shared_process_channels=[])
+        if fields["alive"] is True and type(pid) is int and isinstance(hostname, str) and hostname:
+            processes.setdefault((hostname, pid), []).append(channel)
         runtimes[channel] = fields
+    for channels in processes.values():
+        if len(channels) >= 2:
+            for channel in channels:
+                runtimes[channel].update(
+                    shared_process=True, shared_process_channels=channels.copy(),
+                )
     return runtimes

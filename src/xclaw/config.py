@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     mcp_config: Path | None = None
     dashboard_token: str = ""
     dashboard_enable_actions: bool = False
+    dashboard_offsite_backup_mode: Literal["disabled", "trigger", "script"] = "disabled"
+    dashboard_offsite_backup_script: Path | None = None
+    dashboard_offsite_backup_timeout_seconds: float = Field(
+        default=60.0, gt=0, le=300.0, allow_inf_nan=False,
+    )
     dashboard_chat_p95_warning_ms: float = Field(default=45_000.0, gt=0, allow_inf_nan=False)
     dashboard_llm_p95_warning_ms: float = Field(default=90_000.0, gt=0, allow_inf_nan=False)
     dashboard_alert_enabled: bool = True

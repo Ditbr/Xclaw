@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for Xclaw off-site backup sync requests
+
+[Path]
+# Match the host path for the dashboard's data volume.
+PathChanged=/opt/xclaw/data/runtime/offsite_sync_request.json
+Unit=xclaw-backup-sync-trigger.service
+
+[Install]
+WantedBy=multi-user.target
