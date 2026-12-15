@@ -2,105 +2,108 @@
 
 [![CI](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-1033%20passed-2ea44f)
+![Tests](https://img.shields.io/badge/tests-1185%20passed-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-Xclaw is a local-first Python AI agent that turns recurring technical feeds into a searchable knowledge base, serves multi-channel assistants (Feishu, QQ Official Bot v2, Personal QQ via OneBot v11), and ships with zero-dependency production observability and reproducible 3-track evaluations.
+Xclaw 是一个**本地优先（Local-First）**的 Python AI Agent 系统：将定时采集的技术情报自动沉淀为可检索知识库，提供多通道机器人助手（飞书、QQ 官方机器人 v2、个人 QQ / OneBot v11 与交互式 CLI），并内置零外部依赖的生产级可观测看板、白名单自愈闭环与可复现的三轨评测体系。
 
-- **Proactive intelligence & cost-controlled triage.** Heartbeat deduplicates, scores, and synthesizes RSS, arXiv, and GitHub Releases through an L0/L1/L2 funnel with checkpoint auto-resume (`FIX-039`) and transient retry backoffs (`FIX-040`). SQLite-backed custom feeds, topic watches, monthly/daily/weekly reminders, and weekly cross-note reports run continuously.
-- **Local knowledge base & Agentic RAG.** An Obsidian-compatible Markdown Vault and SQLite WAL share document IDs. FTS5 BM25 + `sqlite-vec` hybrid retrieval (RRF + calibrated time decay) feeds bounded multi-hop RAG with automated citation verification and repair.
-- **Multi-channel async runtime.** A hand-written `asyncio` `AgentLoop` (no external agent framework) powers Feishu WebSocket, QQ Official Bot v2, Personal QQ (OneBot v11 `casual`/`full` modes), and interactive CLI chat. Supports streaming tool-call aggregation, tool-result folding/pagination, cross-session memory (`user_memories`), MCP stdio tool discovery, and `open_id`/user allowlist admin isolation.
-- **Multimodal intake, generation & live research.** Archive public URLs, arXiv papers, and GitHub repos with hop-by-hop DNS SSRF guardrails, or ingest PDFs (with Vision OCR fallback), Office files (`.docx`/`.pptx`/`.xlsx` via pure-Python zip-bomb-safe OOXML), and text files with SHA-256 dedup. Stream Qwen3-VL image QA, generate/edit images (`generate_image`/`edit_image`), export native `.pdf`/`.docx`/`.xlsx`/`.pptx`/`.md`/`.csv`/`.json` files (`generate_file`), and run live research (`web_search` with multi-key Tavily rotation, Bocha fallback, and zero-key arXiv/GitHub/HN fallback).
-- **Production observability, diagnostics & alerting.** A 100%-offline single-file light dashboard monitors all bots via lock-free atomic JSON runtime snapshots, zero-dependency `/proc` + cgroup hardware telemetry, **27 automated health checks** (0–100 score, interactive vs. background pipeline p95 latency split, diagnostic drill-down drawer), and PushPlus outage/warning/recovery notifications.
+## 核心能力
 
-## Observability dashboard preview
+- **主动情报漏斗与成本可控精读**：心跳引擎按 **L0 语义去重 → L1 兴趣画像评分 → L2 流式结构化精读** 持续处理 RSS/Atom（5 MiB 有界流式读取与防解压炸弹）、arXiv 与 GitHub Releases，支持断点自动续跑（`FIX-039`）、瞬时退避重试（`FIX-040`）、L1/L2 可配并发、高分 arXiv 论文按需正文增强（`arxiv.org/html` → `ar5iv` → 有界 PDF）以及带输入预算控制的跨笔记趋势周报（`weekly`）。
+- **本地知识库与 Agentic 多跳 RAG**：Obsidian 兼容 Markdown Vault 与 SQLite WAL（FTS5 BM25 + `sqlite-vec` 向量索引）共享文档 ID，采用 RRF 融合 + 时间衰减 + 反馈加权检索，驱动有界多跳 RAG 与自动引用校验修复。
+- **单进程多通道异步运行时与并发加固**：无外部 Agent 框架，手写 `asyncio` `AgentLoop` 统一支撑飞书 WebSocket、QQ 官方 WebSocket v2、OneBot v11（`casual` / `full` 模式）与 CLI 对话；支持 `xclaw serve-all` 单进程三通道共享事件循环、共享 `EmbeddingProvider` 与 `ModelRouter` 连接池、全局对话并发信号量（`XCLAW_CHAT_CONCURRENCY`）、可配 I/O 线程池（`XCLAW_BOT_THREAD_POOL_WORKERS`）、全通道入站任务上限背压（`128`）、流式工具聚合、长结果折叠分页、跨会话用户记忆（`user_memories`）、MCP stdio 动态工具发现与管理员白名单权限隔离（含入库操作门禁）。
+- **多模态入库、内容生成与实时研究**：支持公网 URL / arXiv / GitHub 逐跳 DNS 固定防 SSRF 抓取入库、PDF（含视觉 OCR 兜底）、Office（`.docx`/`.pptx`/`.xlsx` 纯 Python 防压缩炸弹解析）与文本文件去重入库；内置流式视觉问答、AI 生图/改图（`generate_image` / `edit_image`）、原生多格式文件导出（`.pdf`/`.docx`/`.xlsx`/`.pptx`/`.md`/`.csv`/`.json`）、OneBot 实时群成员查询（`get_group_members`，60s 缓存与当前群隔离）及多源联网检索（Tavily 多 Key 轮询 → Bocha → 零 Key arXiv/GitHub/HN 兜底）。
+- **零依赖离线看板、自愈闭环与异地加密灾备**：100% 离线单文件浅色控制台（[index.html](src/xclaw/observability/index.html)，零外链、零 `innerHTML`、严格离线 CSP 响应头），集成无锁原子 JSON 运行态快照、`/proc` + cgroup 硬件遥测、**28 项自动健康检查**（0–100 评分、实时对话 / 后台流水线 / 周报批处理延迟三维度拆分、详情下钻抽屉）、**6 项白名单自愈动作与脱敏审计日志**、交互式 SVG 图表动效、PushPlus 故障/告警/恢复通知，以及在线 WAL 热备 + **AES-256-CBC（PBKDF2-SHA256）孤儿分支异地加密同步**。
 
-> Sanitized demo captures of the zero-CDN, single-file offline dashboard (`src/xclaw/observability/index.html`) — zero external `<script>`/`<link>` tags, zero `innerHTML`, pure inline SVG charts.
+## 可观测看板预览
+
+> 以下为脱敏演示截图，对应 100% 离线单文件控制台（`src/xclaw/observability/index.html`）—— 零 `<script src=>` / `<link rel=>` 外部资源、零 `innerHTML`、纯内联 SVG 图表与悬浮提示交互。
 
 <table>
   <tr>
-    <td><img src="docs/assets/dashboard-monitor.png" alt="Xclaw Monitoring Center Dashboard" /></td>
-    <td><img src="docs/assets/dashboard-analytics.png" alt="Xclaw Model Latency and Token Analytics" /></td>
+    <td><img src="docs/assets/dashboard-monitor.png" alt="Xclaw 监控中心看板" /></td>
+    <td><img src="docs/assets/dashboard-analytics.png" alt="Xclaw 模型延迟与成本分析看板" /></td>
   </tr>
   <tr>
-    <td align="center"><b>Monitoring Center</b> · Health score ring, 3-channel live bot status, hardware &amp; diagnostic alerts</td>
-    <td align="center"><b>Model &amp; Cost Analytics</b> · Interactive vs. pipeline p95 latency split, 7-day call/token trends</td>
+    <td align="center"><b>监控中心</b> · 健康分圆环、三通道在线状态、宿主机资源与异常告警</td>
+    <td align="center"><b>模型与成本分析</b> · 实时对话 / 流水线 / 批处理延迟拆分、7 天调用与 Token 趋势</td>
   </tr>
 </table>
 
-## System architecture
+## 系统架构
 
 ```mermaid
 flowchart LR
-    Sources["arXiv · GitHub Releases · RSS/Atom"] --> Collect["Heartbeat Collector (retry + checkpoint)"]
-    Collect --> L0["L0 · Semantic Dedup"]
-    L0 --> L1["L1 · Profile Scoring"]
-    L1 --> L2["L2 · Synthesis & Digest"]
+    Sources["arXiv · GitHub Releases · RSS/Atom"] --> Collect["心跳采集器（重试 + 断点 + 5 MiB 有界读取）"]
+    Collect --> L0["L0 · 语义去重"]
+    L0 --> L1["L1 · 画像评分"]
+    L1 --> L2["L2 · 流式精读 + arXiv 正文增强"]
     L2 --> Vault["Obsidian Markdown Vault"]
     L2 --> DB["SQLite · WAL, FTS5, sqlite-vec"]
 
-    subgraph Channels["Multi-Channel Surfaces"]
-        Feishu["Feishu WebSocket"]
-        QQ["QQ Official Bot v2"]
-        OneBot["Personal QQ (OneBot v11)"]
-        CLI["Interactive CLI"]
+    subgraph Channels["多通道单进程运行时（serve-all）"]
+        Feishu["飞书 WebSocket"]
+        QQ["QQ 官方机器人 v2"]
+        OneBot["QQ 小号（OneBot v11）"]
+        CLI["交互式 CLI"]
     end
 
-    Channels --> Ingest["Multimodal Ingest · URL (SSRF-safe), PDF/OCR, Office"]
+    Channels --> Ingest["多模态入库 · URL（SSRF 防护）、PDF/OCR、Office"]
     Ingest --> L2
-    DB -->|Historical Evidence| L2
+    DB -->|历史证据| L2
 
-    DB --> Search["Hybrid Retrieval · RRF + Time Decay"]
-    Search --> RAG["Agentic Multi-hop RAG · Citation Check"]
-    Chat["Async AgentLoop · Tool Folding"] --> Search
-    Chat <--> MCP["MCP Stdio Tools"]
-    Chat --> Media["Vision QA · Image Gen/Edit · File Export"]
-    Chat --> Web["Live Search · URL & Repo Readers"]
+    DB --> Search["混合检索 · RRF + 时间衰减"]
+    Search --> RAG["Agentic 多跳 RAG · 引用校验"]
+    Chat["异步 AgentLoop · 共享 Router + 并发信号量"] --> Search
+    Chat <--> MCP["MCP Stdio 工具"]
+    Chat --> Media["视觉问答 · 生图/改图 · 多格式导出"]
+    Chat --> Web["实时检索 · 网页/仓库阅读 · 群成员查询"]
 
     Channels <--> Chat
     Feishu -->|/ask| RAG
-    DB <-->|History, Memory & Jobs| Scheduler["WatchScheduler (daily/weekly/monthly)"]
+    DB <-->|历史、记忆与定时任务| Scheduler["WatchScheduler（每日/每周/每月）"]
     Scheduler --> Channels
     L2 --> Feishu
 
-    Channels -->|Atomic Runtime JSON| Obs["Offline Dashboard & 27-Check Diagnostics"]
-    DB -->|Read-Only Traces & Metrics| Obs
-    Obs -->|Outage / Warning / Recovery| Alerts["PushPlus Alerts"]
+    Channels -->|原子运行态 JSON| Obs["离线看板 · 28 项诊断 + 6 项自愈动作"]
+    DB -->|只读链路与指标| Obs
+    Obs -->|离线 / 告警 / 恢复| Alerts["PushPlus 通知"]
+    DB -->|WAL 热备 + AES-256 加密| Backup["本地轮转 + 异地 Git 孤儿分支"]
 ```
 
-## Core design trade-offs
+## 核心架构权衡（ADR）
 
-| ADR | Decision | Trade-off |
+| ADR | 关键决策 | 工程权衡 |
 | --- | --- | --- |
-| ADR-01 | Hand-written `asyncio` runtime and OpenAI-compatible SDK | Direct control over streaming, tool execution, cancellation, and context budgets. Application owns retry boundaries and provider quirks. |
-| ADR-02 | SQLite WAL, FTS5, `sqlite-vec` and Markdown Vault | Single local database plus portable Obsidian Vault with online WAL backups. Application reconciles writes and SQLite serializes writers. |
-| ADR-03 | Profile-aware L1 screening before L2 synthesis | Caps L2 spend and makes triage inspectable. Thresholds and prompts require calibration against recall targets. |
-| ADR-04 | Outbound long connections (Feishu WS / QQ WS v2 / OneBot WS) | Zero public webhook ports required. Bot services manage reconnect state, redelivery dedup, and async offloading. |
-| ADR-05 | MCP SDK for external tools | Reuses standard tool schemas and dynamic discovery. Each stdio server adds a subprocess and tool trust boundary. |
-| ADR-06 | Zero-dependency offline observability & atomic file telemetry | Decouples bot processes from dashboard uptime with negligible RAM overhead on small hosts (`1.8 GiB`). |
+| ADR-01 | 手写 `asyncio` 运行时 + OpenAI 兼容 SDK | 精确掌控流式输出、工具并发、取消边界、全局并发信号量与上下文预算；应用层自行承担重试与厂商兼容逻辑。 |
+| ADR-02 | SQLite WAL + FTS5 + `sqlite-vec` + Markdown Vault | 单机免运维 + 便携 Obsidian 知识库 + 在线 WAL 热备；应用层保证双写一致性，SQLite 串行化写入。 |
+| ADR-03 | 画像感知 L1 粗筛前置 L2 精读 | 显著压降 L2 成本并让漏斗过程可观测；筛选阈值与提示词需结合召回率目标定期校准。 |
+| ADR-04 | 全通道出向 WebSocket 长连接（飞书 / QQ v2 / OneBot） | 无需暴露任何公网 Webhook 端口；机器人侧自行管理断线重连、消息去重与入站背压。 |
+| ADR-05 | 接入标准 MCP Stdio 工具协议 | 复用标准 Schema 与动态工具发现；每个子进程需独立控制超时与信任边界。 |
+| ADR-06 | 零依赖离线看板 + 无锁原子文件遥测 | 将看板与机器人生命周期彻底解耦，在 `1.8 GiB` 小内存宿主机上仅占极低额外内存。 |
 
-## Benchmark results
+## 评测基准（Benchmark）
 
-All three tracks run deterministically against reproducible offline fixtures and local or mocked providers. [Full report and metric definitions](docs/benchmark.md)
+全部三轨离线基准均基于确定性本地固件与模拟 Provider 可复现运行。详见 [评测报告与指标定义](docs/benchmark.md)。
 
-| Track | Sample | Verified results |
+| 评测轨道 | 样本规模 | 实测结果 |
 | --- | --- | --- |
-| A · Triage funnel (offline) | 120 reports | **41.93%** projected token reduction (120 → 35 reports sent to L2), **94.3%** high-value event recall, **96.7%** noise interception |
-| B · Knowledge-base RAG (offline) | 45 questions | Hybrid Recall@5 **98.9%** (MRR **0.876**). Agentic Multi-hop Recall@5 **99.3%**, full-evidence recall **100.0%** (`96.7%` at fixed top-5), citation validity **100.0%** |
-| B · **Live real-corpus RAG** (`BAAI/bge-m3` + `deepseek-flash` + LLM-as-a-Judge) | 18 bilingual questions over 125 real notes (2,201 chunks) | Agentic Multi-hop: **97.1%** Judge correctness (**99.2%** temporal), **98.1%** Faithfulness, **100.0%** full-evidence recall & citation validity, MRR **0.972** — vs. BM25 **64.8%** / Hybrid **71.1%** / Vector **91.2%** Judge correctness |
-| C · Agent tool use and guardrails (offline) | 34 cases across 5 categories | **34/34 (100.0%)** — SSRF guardrails 7/7, URL & Feishu post parsing 5/5, admin `open_id` isolation 10/10, schedule engine 7/7, AgentLoop multi-tool trajectories 5/5 |
+| Track A · 情报筛选漏斗（离线） | 120 篇报告 | 预计节省 **41.93%** Token（120 → 35 篇进入 L2），高价值事件召回率 **94.3%**，噪声拦截率 **96.7%** |
+| Track B · 知识库 RAG（离线） | 45 题 | Hybrid Recall@5 **98.9%**（MRR **0.876**）；Agentic 多跳 Recall@5 **99.3%**、全证据召回 **100.0%**（固定 top-5 为 `96.7%`）、引用有效率 **100.0%** |
+| Track B · **真实语料在线 RAG**（`BAAI/bge-m3` + `deepseek-flash` + LLM-as-a-Judge） | 125 篇真实笔记 / 2,201 分块 / 18 道中英双语题 | Agentic 多跳：Judge 正确率 **97.1%**（时序题 **99.2%**）、忠实度 **98.1%**、全证据召回与引用有效率 **100.0%**、MRR **0.972** —— 对比 BM25 **64.8%** / Hybrid **71.1%** / Vector **91.2%** |
+| Track C · Agent 工具调用与安全护栏（离线） | 5 类共 34 个用例 | **34/34（100.0%）** —— SSRF 防护 7/7、URL 与飞书富文本解析 5/5、管理员隔离 10/10、调度引擎 7/7、AgentLoop 多工具轨迹 5/5 |
 
-## Production snapshot
+## 生产运行实测快照
 
-Verified on **December 13, 2026** after continuous multi-week operation on a single Aliyun Shanghai ECS host (`2 vCPU / 1.8 GiB RAM / 2.0 GiB Swap`, zero public ports exposed via private Tailscale HTTPS):
+于 **2026 年 12 月 15 日** 采自单台连续稳定运行数周的阿里云 ECS 实例（`2 vCPU / 1.8 GiB RAM / 2.0 GiB Swap`，零公网暴露 Xclaw 端口，通过 Tailscale 私网 HTTPS 访问）：
 
-- **Multi-container footprint**: **5 containers** (`dashboard`, Feishu + Heartbeat, QQ Official v2, Personal QQ OneBot + lightweight NapCat) running stably at **100/100 dashboard health score** (`0` critical / `0` warning) with **`529 MiB` available RAM** and `0.07` CPU load.
-- **Knowledge base & throughput**: **125 synthesized notes**, **26 digests** (including automated 7-day trend weeklies), **2,201 / 2,201 searchable chunks embedded (100.0% vector coverage)**, **0 failed raw items** across **14 configured sources**.
-- **Reliability & latency**: **1,221 recorded LLM traces** (**3.07M tokens** processed), **0% 24h error rate**, **7.66 s** interactive chat 24h p95 latency, **37.54 s** background pipeline 24h p95 latency, backed by daily WAL hot backups (`xclaw backup --keep 7`) and 15-minute Vault Git sync. [Deployment and verification](docs/deploy.md)
+- **轻量三容器拓扑**：通过 `xclaw serve-all --with-heartbeat` 将原 5 容器收敛为 **3 容器**（`dashboard`、单进程三通道 `bot-all`、轻量纯 Node `NapCat`），实测节省 `~120 MiB` 内存；宿主机可用内存 **`~645 MiB`**，CPU 1 分钟负载 **`0.22`**，28 项自动诊断持续巡检。
+- **知识库规模与索引完整度**：累计沉淀 **149 篇精读笔记**、**31 份每日简报与趋势周报**、**2,677 / 2,677 可检索分块全部向量化（100.0% 覆盖率）**，14 个信源 **0 条失败原始条目**。
+- **可靠性、成本与灾备**：累计处理 **1,450 条 LLM Trace**（**3.56M Tokens**，累计核算成本 **\$0.90 USD**）；配套每日 SQLite WAL 热备（保留 7 份）、`AES-256-CBC` 异地 Git 孤儿分支加密同步与 15 分钟 Obsidian Vault Git 自动同步。详见 [部署与运维指南](docs/deploy.md) 与 [deploy/](deploy/README.md)。
 
-## Quick start
+## 快速开始
 
-### Local with uv
+### 本地开发（uv）
 
 ```bash
 uv sync --frozen --group dev --extra llm --extra vec --extra feishu --extra qq --extra web
@@ -111,87 +114,93 @@ uv run --no-sync xclaw status
 uv run --no-sync xclaw dashboard
 ```
 
-Open the [dashboard](http://127.0.0.1:8000) to inspect bot health, hardware telemetry, diagnostics, runs, notes, and traces. Set `XCLAW_DASHBOARD_TOKEN` to enable Bearer token authentication. For model-backed features, set the L1/L2 API keys in `.env`; set the embedding key, base URL, and model for semantic deduplication and vector retrieval.
+访问 [http://127.0.0.1:8000](http://127.0.0.1:8000) 打开看板，查看机器人运行态、硬件遥测、28 项诊断检查、流水线、知识库与链路追踪：
 
-For live web search, `XCLAW_TAVILY_API_KEY` accepts a single key or a comma-separated list (`key1,key2`) with round-robin failover to remaining keys, then Bocha, then zero-key providers.
-
-Source collection uses a 30-day publication-date window by default (`XCLAW_COLLECT_MAX_AGE_DAYS`, overridable via `collect --max-age-days N` or `params.max_age_days` in `sources.yaml`; `0` disables the filter).
+- 配置 `XCLAW_DASHBOARD_TOKEN` 开启 Bearer Token 鉴权；再配置 `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` 可解锁看板 6 项白名单一键自愈动作（仅接受 `Authorization: Bearer` 头并记录脱敏 JSONL 审计）。
+- 配置 L1/L2 模型 API Key 启用精读与对话；配置嵌入模型 Key / Base URL / 模型名启用语义去重与向量检索。
+- 联网搜索支持 `XCLAW_TAVILY_API_KEY` 填入单个或逗号分隔多个 Key 自动轮询容灾，依次回退至 Bocha 与零 Key 源（arXiv / GitHub / HN）。
+- 信源采集默认启用 30 天发布时间窗口（`XCLAW_COLLECT_MAX_AGE_DAYS`，可通过 `collect --max-age-days N` 或 `sources.yaml` 中 `params.max_age_days` 覆盖；设为 `0` 关闭过滤）。
 
 ```bash
 uv run --no-sync xclaw digest --dry-run --limit 35
 uv run --no-sync xclaw digest --limit 35
 uv run --no-sync xclaw index-vectors
-uv run --no-sync xclaw ask "How does cursor recovery compare with snapshots?" --max-hops 2
+uv run --no-sync xclaw ask "游标恢复和快照方案相比有哪些权衡？" --max-hops 2
 uv run --no-sync xclaw chat
 ```
 
-`index-vectors` backfills missing chunk embeddings. Hybrid search degrades cleanly to BM25 when vector retrieval is unavailable. Chat accepts `--mcp-config config/mcp.yaml` for stdio MCP tools. [Runtime and MCP configuration](docs/learn.md#24-mcp-工具发现和配置重载)
+`index-vectors` 用于补齐缺失分块的向量；向量不可用时混合检索自动降级为 BM25。`xclaw chat --mcp-config config/mcp.yaml` 支持加载外部 stdio MCP 工具（详见 [运行时与 MCP 配置](docs/learn.md#24-mcp-工具发现和配置重载)）。
 
-### Docker Compose
+### Docker Compose 部署
 
-Prepare writable `data/` and `vault/` directories once. The [deployment guide](docs/deploy.md#local-docker-compose) covers bind-mount permissions, backups, and proxy configuration.
+先准备好可写的 `data/` 与 `vault/` 目录（挂载权限、代理、定时任务与加密异地同步参见 [部署指南](docs/deploy.md#local-docker-compose)）：
 
 ```bash
+# 仅启动看板（监听 127.0.0.1:8000）
 docker compose up -d
+
+# 推荐（省内存）：单进程同时托管所有已配置通道 + 心跳
+docker compose --profile all up -d
 ```
 
-The dashboard listens on `127.0.0.1:8000`. Enable bot profiles as needed:
+也可按需单独启用单个通道 Profile：
 
-- Feishu + Heartbeat: `docker compose --profile feishu up -d` (`xclaw serve --with-heartbeat`)
-- QQ Official Bot v2 (`q.qq.com` WebSocket v2): `docker compose --profile qq up -d` (`xclaw serve-qq`)
-- Personal QQ (OneBot v11 forward WebSocket): `docker compose --profile onebot up -d` (`xclaw serve-onebot`)
+- **飞书 + 心跳**：`docker compose --profile feishu up -d`（`xclaw serve --with-heartbeat`）
+- **QQ 官方机器人 v2**：`docker compose --profile qq up -d`（`xclaw serve-qq`）
+- **QQ 小号（OneBot v11）**：`docker compose --profile onebot up -d`（`xclaw serve-onebot`）
 
-For OneBot v11 (NapCatQQ, LLOneBot, or Lagrange), configure `XCLAW_ONEBOT_WS_URL`, optional `XCLAW_ONEBOT_ACCESS_TOKEN`, and `XCLAW_ONEBOT_MODE=casual|full`:
+OneBot v11（兼容 NapCatQQ / LLOneBot / Lagrange）需配置 `XCLAW_ONEBOT_WS_URL`、可选 `XCLAW_ONEBOT_ACCESS_TOKEN` 及 `XCLAW_ONEBOT_MODE=casual|full`：
 
-- `casual` (default): brief conversational chat, image generation/editing (`/edit <要求>`), and multi-format file export (including PDF).
-- `full`: unlocks knowledge-base RAG, web research, persistent user memory, watch jobs, link/document ingestion, and admin allowlist (`XCLAW_ONEBOT_ADMIN_USER_IDS`).
+- `casual`（默认）：简短自然的日常群聊/私聊、生图与改图（`/edit <要求>`）、多格式文件导出（含 PDF）与本群实时群成员查询（`get_group_members`）。
+- `full`：额外解锁知识库 RAG、实时联网研究、跨会话记忆、定时监控、链接/文档入库与管理员白名单（`XCLAW_ONEBOT_ADMIN_USER_IDS`）。
 
-Group chats support `叫我 <昵称>` nickname registration, `群成员名单`, `@` mentions, and configurable progress notices (`XCLAW_QQ_PROGRESS_NOTICE_SECONDS`, default `12s`). Generated attachments under `data/generated` are automatically pruned every 6 hours (`14 days / 50 files / 100 MiB`, while preserving each chat's latest image for follow-up edits).
+群聊支持「叫我 `<昵称>`」登记别名、「群成员名单」实时查询、`@` 提及解析与可配进度提示（`XCLAW_QQ_PROGRESS_NOTICE_SECONDS`，默认 `12s`）。`data/generated` 下的生成文件每 6 小时自动按配额清理（14 天 / 50 个 / 100 MiB，并保留每个会话最近一张图片供连续改图）。
 
-### Feishu
+### 飞书机器人与常用命令
 
-Enable bot capability on a Feishu custom app with long-connection event delivery (`im.message.receive_v1` and `card.action.trigger`), set `XCLAW_FEISHU_APP_ID` and `XCLAW_FEISHU_APP_SECRET` in `.env`, and optionally restrict admin commands with `XCLAW_FEISHU_ADMIN_OPEN_IDS`.
+在飞书自建应用启用机器人并开启**长连接模式**（订阅 `im.message.receive_v1` 与 `card.action.trigger`），填入 `XCLAW_FEISHU_APP_ID` 与 `XCLAW_FEISHU_APP_SECRET`，建议同时配置 `XCLAW_FEISHU_ADMIN_OPEN_IDS` 限制管理与入库操作。
 
 ```bash
 uv run --no-sync xclaw serve --with-heartbeat
 ```
 
-| Task | Feishu | CLI |
+| 场景 | 机器人命令（飞书 / full 模式） | CLI 命令 |
 | --- | --- | --- |
-| Collect and synthesize | `/collect`, `/digest`, `/weekly [days]` (default 7) | `xclaw run-heartbeat --loop`, `xclaw weekly --push-feishu` |
-| Ask and search | Natural chat, `/ask <question>` (multi-hop RAG), `/search`, `/recent`, `/status`, `/web <query>` | `xclaw chat`, `xclaw ask`, `xclaw search`, `xclaw status` |
-| Ingest and analyze | `/ingest <url>`, bare URL, PDF (with Vision OCR fallback), Office (`.docx`/`.pptx`/`.xlsx`), `.txt`/`.md`/`.csv`, or image QA | `xclaw ingest <url_or_file>` |
-| Generate & edit media | Natural prompt for `generate_image` / `generate_file`; attach image or `/edit <要求>` (`/改图`) | |
-| Chat & memory | `/clear`, `/memory`, `/memory add <text>`, `/memory del <id>` | |
-| Settings & sources | `/bind`, `/unbind`, `/profile`, `/prefix [text\|clear]`, `/sources [add\|remove]` | |
-| Schedule | `/watch`, `/remind`, `/jobs`, `/runjob <id>`, `/unjob <id>` | |
-| Operate & evaluate | | `xclaw resume --latest`, `xclaw backup --keep 7`, `xclaw sync-vault`, `xclaw eval all --mode offline` |
+| 采集与合成 | `/collect`、`/digest`、`/weekly [days]`（默认 7 天） | `xclaw run-heartbeat --loop`、`xclaw weekly --push-feishu` |
+| 检索与问答 | 自然语言对话、`/ask <问题>`（多跳 RAG）、`/search`、`/recent`、`/status`、`/web <词>` | `xclaw chat`、`xclaw ask`、`xclaw search`、`xclaw status` |
+| 入库与多模态 | `/ingest <url>`、发送链接、PDF（含 OCR 兜底）、Office（`.docx`/`.pptx`/`.xlsx`）、纯文本、发图识图 | `xclaw ingest <url_or_file>` |
+| 媒体与文件生成 | 自然语言触发 `generate_image` / `generate_file`；带图或 `/edit <要求>`（`/改图`） | — |
+| 会话与记忆 | `/clear`、`/memory`、`/memory add <内容>`、`/memory del <id>` | — |
+| 配置与信源 | `/bind`、`/unbind`、`/profile`、`/prefix [文本\|clear]`、`/sources [add\|remove]` | — |
+| 定时监控与提醒 | `/watch`、`/remind`、`/jobs`、`/runjob <id>`、`/unjob <id>` | — |
+| 运维、灾备与评测 | — | `xclaw resume --latest`、`xclaw backup --keep 7 --sync-offsite`、`xclaw decrypt-backup`、`xclaw sync-vault`、`xclaw eval all --mode offline` |
 
-## Reproduce the evaluation
+## 复现评测
 
 ```bash
-# Deterministic offline 3-track benchmark
+# 确定性三轨离线基准评测
 uv run --no-sync xclaw eval all --mode offline --output /tmp/xclaw-benchmark.md
 
-# Live workspace-corpus RAG benchmark with LLM-as-a-Judge (read-only SQLite snapshot)
+# 真实知识库在线 RAG + LLM-as-a-Judge 评测（只读快照，不污染业务库）
 uv run --no-sync xclaw eval rag --mode live --db data/xclaw.db --questions questions.jsonl --judge
 ```
 
-Isolate a track with `eval triage`, `eval rag`, or `eval trajectory` (`--sample N` supported). `eval rag` supports `--db`, `--questions`, `--as-of`, and `--judge` (scoring faithfulness and semantic correctness under separate token accounting).
+可通过 `eval triage`、`eval rag`、`eval trajectory` 单独运行任一轨道（支持 `--sample N`）；`eval rag` 支持 `--db`、`--questions`、`--as-of` 与 `--judge`（独立核算 Judge Token 成本）。
 
-## Project docs
+## 项目文档
 
-| Document | Contents |
+| 文档 | 内容说明 |
 | --- | --- |
-| [Plan](docs/plan.md) | Architecture, ADRs, milestones, and acceptance evidence |
-| [Fix log](docs/fix.md) | 41 production & eval incident analyses (`FIX-001`–`FIX-041`) |
-| [Learning guide](docs/learn.md) | Source walkthrough, résumé STAR bullets, Top 5 troubleshooting stories & demo script |
-| [Benchmark](docs/benchmark.md) | Offline 3-track evaluation, ablations, metric definitions, and bad cases |
-| [Deployment](docs/deploy.md) | Docker Compose, Aliyun ECS, authentication, backups, and operations |
+| [架构与演进计划](docs/plan.md) | 架构设计、ADR 决策、阶段里程碑与验收证据 |
+| [故障与修复记录](docs/fix.md) | 41 份生产与评测事故复盘（`FIX-001`–`FIX-041`） |
+| [源码导读与学习指南](docs/learn.md) | 核心源码导览、工程亮点与高频排障案例 |
+| [评测基准报告](docs/benchmark.md) | 三轨评测方法、消融实验、指标定义与坏例分析 |
+| [部署与运维手册](docs/deploy.md) | Docker Compose、单机 ECS、鉴权、加密异地灾备与日常巡检 |
+| [部署脚本说明](deploy/README.md) | 脱敏 Compose 覆盖、3 层零网络热构、systemd 与同步脚本 |
 
-## Development
+## 开发与校验
 
-CI runs Ruff linting, the full offline test suite (**1,033 passed**), and deterministic 3-track offline evaluation on every push to `main`.
+每次推送至 `main` 时，GitHub Actions CI 自动执行 Ruff 静态检查、全量离线单测（**1,185 passed**）与确定性三轨离线评测：
 
 ```bash
 uv run ruff check src tests
@@ -200,6 +209,6 @@ uv run xclaw eval all --mode offline --output /tmp/xclaw-benchmark.md
 git diff --check
 ```
 
-## License
+## 开源协议
 
-Released under the [MIT License](LICENSE).
+基于 [MIT License](LICENSE) 发布。
