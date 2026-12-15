@@ -562,10 +562,8 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   transform: scale(1.08, 1.05);
   filter: brightness(1.08) drop-shadow(0 4px 8px rgba(15, 23, 42, .2));
 }
-.chart-bar:focus-visible { outline: none; stroke: var(--text); stroke-width: 1.5; paint-order: stroke; }
-.chart-bar.is-segment:hover, .chart-bar.is-segment:focus-visible {
-  stroke: rgba(15, 23, 42, .55); stroke-width: 1.5; paint-order: stroke;
-}
+.chart:focus, .chart:focus-visible, .chart *:focus, .chart *:focus-visible,
+.storage-bar > span:focus, .storage-bar > span:focus-visible { outline: none; }
 
 /* ---------- floating chart tooltip ---------- */
 .chart-tooltip {
