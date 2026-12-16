@@ -12,6 +12,9 @@ internal data class MobileConfig(
     val hostname: String = "xclaw-mobile",
     val biometricLockEnabled: Boolean = false,
     val fallbackDnsServers: String = "",
+    val napcatUrl: String = "",
+    val napcatToken: String = "",
+    val updateSource: String = "",
 )
 
 @Suppress("DEPRECATION")
@@ -37,6 +40,9 @@ internal class SecureConfigStore(private val context: Context) {
             hostname = preferences.getString("hostname", null) ?: "xclaw-mobile",
             biometricLockEnabled = preferences.getBoolean("biometricLockEnabled", false),
             fallbackDnsServers = preferences.getString("fallbackDnsServers", "").orEmpty(),
+            napcatUrl = preferences.getString("napcatUrl", "").orEmpty(),
+            napcatToken = preferences.getString("napcatToken", "").orEmpty(),
+            updateSource = preferences.getString("updateSource", "").orEmpty(),
         )
     }
 
@@ -48,6 +54,9 @@ internal class SecureConfigStore(private val context: Context) {
                 .putString("hostname", config.hostname)
                 .putBoolean("biometricLockEnabled", config.biometricLockEnabled)
                 .putString("fallbackDnsServers", config.fallbackDnsServers)
+                .putString("napcatUrl", config.napcatUrl)
+                .putString("napcatToken", config.napcatToken)
+                .putString("updateSource", config.updateSource)
                 .commit()
         ) throw IOException("无法保存加密配置")
     }

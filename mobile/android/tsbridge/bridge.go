@@ -9,9 +9,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/client/local"
@@ -27,7 +29,7 @@ type StatusListener interface {
 	OnPeerInfo(tailscaleIP string, peerSummary string)
 }
 
-// Bridge owns a tsnet instance and its loopback dashboard session.
+// Bridge owns a tsnet instance and its authenticated loopback proxies.
 type Bridge struct {
 	lifecycle sync.Mutex
 	mu        sync.RWMutex
@@ -46,6 +48,7 @@ type bridgeSession struct {
 	transport *http.Transport
 	proxy     *proxySession
 	http      *http.Server
+	napcat    atomic.Pointer[napcatProxy]
 }
 
 // NewBridge creates a stopped bridge.
@@ -73,7 +76,7 @@ func (b *Bridge) Start(stateDir, hostname, targetURL, authKey, dashboardToken, d
 	if err != nil {
 		return errors.New("无法启动本地代理")
 	}
-	proxy, err := newProxySession(socket.Addr().String(), &proxyConfig{target, dashboardToken})
+	proxy, err := newProxySession(socket.Addr().String(), sessionCookie, &proxyConfig{target, dashboardToken})
 	if err != nil {
 		_ = socket.Close()
 		return err
@@ -105,19 +108,66 @@ func (b *Bridge) Start(stateDir, hostname, targetURL, authKey, dashboardToken, d
 	ctx, cancel := context.WithCancel(context.Background())
 	session := &bridgeSession{
 		ctx: ctx, cancel: cancel, server: server, local: lc, client: client, transport: transport, proxy: proxy,
-		http: &http.Server{
-			Handler:           newProxyHandler(proxy, transport),
-			ReadHeaderTimeout: 5 * time.Second,
-			IdleTimeout:       time.Minute,
-			BaseContext:       func(net.Listener) context.Context { return ctx },
-			ErrorLog:          log.New(io.Discard, "", 0),
-		},
+		http: newLoopbackServer(ctx, newProxyHandler(proxy, transport)),
 	}
 	b.mu.Lock()
 	b.active, b.state, b.ip, b.peer = session, "connecting", "", ""
 	b.mu.Unlock()
 	go func() { _ = session.http.Serve(socket) }()
 	go b.watchStatus(session, listener)
+	return nil
+}
+
+// SetNapCatTarget enables, updates, or disables the NapCat WebUI proxy.
+func (b *Bridge) SetNapCatTarget(napcatURL string) error {
+	b.lifecycle.Lock()
+	defer b.lifecycle.Unlock()
+	session := b.current()
+	if strings.TrimSpace(napcatURL) == "" {
+		if session != nil {
+			if proxy := session.napcat.Swap(nil); proxy != nil {
+				proxy.close()
+			}
+		}
+		return nil
+	}
+	target, err := parseTargetURL(napcatURL)
+	if err != nil {
+		return errors.New("请输入有效的 HTTP 或 HTTPS NapCat 地址")
+	}
+	if session == nil {
+		return errors.New("连接尚未启动")
+	}
+	if proxy := session.napcat.Load(); proxy != nil {
+		return proxy.updateTarget(target)
+	}
+	proxy, err := startNapCatProxy(session.ctx, target, session.transport)
+	if err == nil {
+		session.napcat.Store(proxy)
+	}
+	return err
+}
+
+// GetNapCatBootstrapURL creates a single-use ticket for the NapCat proxy.
+func (b *Bridge) GetNapCatBootstrapURL() (string, error) {
+	if proxy := b.currentNapCat(); proxy != nil {
+		return proxy.route.Load().session.bootstrapURL()
+	}
+	return "", errors.New("NapCat 本地代理尚未启动")
+}
+
+// GetNapCatProxyOrigin returns the NapCat loopback origin if enabled.
+func (b *Bridge) GetNapCatProxyOrigin() string {
+	if proxy := b.currentNapCat(); proxy != nil {
+		return "http://" + proxy.host
+	}
+	return ""
+}
+
+func (b *Bridge) currentNapCat() *napcatProxy {
+	if session := b.current(); session != nil {
+		return session.napcat.Load()
+	}
 	return nil
 }
 
@@ -187,18 +237,34 @@ func (b *Bridge) TestTargetConnection() (string, error) {
 	if session == nil || b.GetState() != "running" {
 		return "", errors.New("请先连接 Tailscale")
 	}
-	ctx, cancel := context.WithTimeout(session.ctx, 10*time.Second)
+	return testConnection(session.ctx, session.client, session.proxy.config.Load().target.JoinPath("/"), "看板")
+}
+
+// TestNapCatConnection checks the NapCat WebUI through the userspace node.
+func (b *Bridge) TestNapCatConnection() (string, error) {
+	session := b.current()
+	if session == nil || b.GetState() != "running" {
+		return "", errors.New("请先连接 Tailscale")
+	}
+	proxy := session.napcat.Load()
+	if proxy == nil {
+		return "", errors.New("请先配置 NapCat WebUI 地址")
+	}
+	return testConnection(proxy.ctx, session.client, proxy.route.Load().session.config.Load().target.JoinPath("webui/"), "NapCat")
+}
+
+func testConnection(parent context.Context, client *http.Client, target *url.URL, name string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	target := session.proxy.config.Load().target.JoinPath("/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return "", errors.New("无法创建看板请求")
+		return "", fmt.Errorf("无法创建%s请求", name)
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
 	started := time.Now()
-	res, err := session.client.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
-		return "", errors.New("无法访问看板，请检查地址、网络和 Tailnet 访问权限")
+		return "", fmt.Errorf("无法访问%s，请检查地址、网络和 Tailnet 访问权限", name)
 	}
 	defer res.Body.Close()
 	return fmt.Sprintf("HTTP %d · %dms", res.StatusCode, time.Since(started).Milliseconds()), nil
@@ -232,13 +298,30 @@ func (b *Bridge) Stop() {
 		return
 	}
 	session.cancel()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := session.http.Shutdown(ctx); err != nil {
-		_ = session.http.Close()
+	if proxy := session.napcat.Swap(nil); proxy != nil {
+		proxy.close()
 	}
+	shutdownLoopback(session.http)
 	session.transport.CloseIdleConnections()
 	_ = session.server.Close()
+}
+
+func newLoopbackServer(ctx context.Context, handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ErrorLog:          log.New(io.Discard, "", 0),
+	}
+}
+
+func shutdownLoopback(server *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
 }
 
 func (b *Bridge) current() *bridgeSession {

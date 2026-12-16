@@ -47,6 +47,9 @@ class MainActivity : AppCompatActivity() {
         applyLightSystemBars(binding.root)
         downloads = DashboardDownloads(this, savedInstanceState)
         binding.settingsButton.setOnClickListener { openSettings() }
+        binding.openUpdate.setOnClickListener { openSettings(showUpdate = true) }
+        binding.dismissUpdate.setOnClickListener { app.dismissStartupUpdate() }
+        binding.napcatButton.setOnClickListener { startActivity(Intent(this, NapCatActivity::class.java)) }
         binding.refreshButton.setOnClickListener {
             val view = webView
             if (view != null && !binding.stateCard.isVisible) {
@@ -73,7 +76,8 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                manager.state.collect { if (app.unlocked && !startupFailed) render(it) }
+                launch { manager.state.collect { if (app.unlocked && !startupFailed) render(it) } }
+                launch { app.startupUpdate.collect(::renderUpdateNotice) }
             }
         }
         loadConfig()
@@ -87,6 +91,7 @@ class MainActivity : AppCompatActivity() {
                 startupFailed = true
                 hideDashboard()
                 binding.topBar.isVisible = false
+                renderUpdateNotice(null)
                 showCard("无法读取配置", "加密存储暂时不可用。", "重试", ::loadConfig)
                 return@launch
             }
@@ -123,7 +128,14 @@ class MainActivity : AppCompatActivity() {
         app.unlocked = true
         binding.topBar.isVisible = true
         render(manager.state.value)
+        renderUpdateNotice(app.startupUpdate.value)
+        app.checkStartupUpdate(config.updateSource)
         lifecycleScope.launch { manager.applyConfig(config) }
+    }
+
+    private fun renderUpdateNotice(update: StartupUpdate?) {
+        binding.updateNotice.isVisible = app.unlocked && !startupFailed && update != null
+        if (update != null) binding.openUpdate.text = "发现新版本 v${update.manifest.versionName}"
     }
 
     private fun render(state: BridgeUiState) {
@@ -137,6 +149,7 @@ class MainActivity : AppCompatActivity() {
             else -> "未连接" to R.color.xclaw_muted
         }
         binding.statusLabel.text = label
+        binding.napcatButton.isVisible = state.napcatConfigured
         binding.statusDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(ContextCompat.getColor(this@MainActivity, color))
@@ -148,7 +161,7 @@ class MainActivity : AppCompatActivity() {
 
         hideDashboard()
         when (state.state) {
-            "unconfigured" -> showCard("连接你的 Xclaw 看板", "填写看板地址后，通过 Tailscale 访问私网。", "前往配置", ::openSettings)
+            "unconfigured" -> showCard("连接你的 Xclaw 看板", "填写看板地址后，通过 Tailscale 访问私网。", "前往配置", { openSettings() })
             "needs_login" -> {
                 val action = if (state.authUrl.isNotBlank()) "打开 Tailscale 授权登录" else null
                 showCard("等待授权登录", state.message, action, { openAuthUrl(state.authUrl) }, showSettings = true)
@@ -256,8 +269,10 @@ class MainActivity : AppCompatActivity() {
         view.destroy()
     }
 
-    private fun openSettings() {
-        if (app.unlocked) startActivity(Intent(this, SettingsActivity::class.java))
+    private fun openSettings(showUpdate: Boolean = false) {
+        if (app.unlocked) {
+            startActivity(Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_UPDATE, showUpdate))
+        }
     }
 
     private fun openAuthUrl(url: String) {
@@ -292,13 +307,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        webView?.resumeTimers()
         webView?.onResume()
     }
 
     override fun onStop() {
         webView?.onPause()
-        webView?.pauseTimers()
         super.onStop()
     }
 

@@ -1,9 +1,12 @@
 package xclawts
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +23,7 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 )
 
@@ -36,7 +40,7 @@ func testTarget(t *testing.T, raw string) *url.URL {
 
 func testSession(t *testing.T, target *url.URL, token string) *proxySession {
 	t.Helper()
-	session, err := newProxySession(testProxyHost, &proxyConfig{target, token})
+	session, err := newProxySession(testProxyHost, sessionCookie, &proxyConfig{target, token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +209,357 @@ func TestProxyUpdateConfig(t *testing.T) {
 	if authorization != "Bearer manual-token" || manualRes.Header().Get(proxyAuth) != "" {
 		t.Errorf("manual /api authorization not preserved: auth=%q marker=%q", authorization, manualRes.Header().Get(proxyAuth))
 	}
+}
+
+func TestNapCatProxy(t *testing.T) {
+	dashboard := testSession(t, testTarget(t, "http://dashboard.invalid"), "dashboard-fixture")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			http.Redirect(w, r, "/webui", http.StatusMovedPermanently)
+		case "/absolute":
+			http.Redirect(w, r, "http://"+r.Host+"/webui", http.StatusMovedPermanently)
+		case "/webui/":
+			if r.Header.Get("Accept-Encoding") != "gzip" || r.Header.Get("Authorization") != "" {
+				t.Error("NapCat diagnostic sent unexpected headers")
+			}
+		case "/api/login", "/webui/session":
+			if r.Header.Get("Authorization") != "Bearer napcat-jwt" ||
+				r.Header.Get("Cookie") != "theme=light" || r.Header.Get(proxyAuth) != "" {
+				t.Error("NapCat upstream authentication headers were modified or proxy credentials leaked")
+			}
+			w.Header().Add("Set-Cookie", napcatSessionCookie+"=blocked; Path=/")
+			w.Header().Add("Set-Cookie", sessionCookie+"=blocked; Path=/")
+			w.Header().Add("Set-Cookie", "theme=light; Path=/")
+			w.Header().Set(proxyAuth, "untrusted")
+		default:
+			t.Error("unexpected NapCat upstream path")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	b := newNapCatTestBridge(t, upstream.Client())
+	b.active.proxy = dashboard
+	if err := b.SetNapCatTarget(upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	origin := b.GetNapCatProxyOrigin()
+	if !strings.HasPrefix(origin, "http://127.0.0.1:") {
+		t.Fatal("NapCat proxy did not bind to loopback")
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	request := func(rawURL string, cookies []*http.Cookie, originHeader, fetchSite string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		req.Header.Set("Authorization", "Bearer napcat-jwt")
+		req.Header.Set(proxyAuth, "untrusted")
+		if originHeader != "" {
+			req.Header.Set("Origin", originHeader)
+		}
+		if fetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", fetchSite)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res
+	}
+	dashboardCookie := &http.Cookie{Name: sessionCookie, Value: dashboard.secret}
+	for _, cookies := range [][]*http.Cookie{nil, {dashboardCookie}} {
+		if res := request(origin+"/", cookies, "", ""); res.StatusCode != http.StatusForbidden {
+			t.Errorf("NapCat accepted a request without its cookie: %d", res.StatusCode)
+		}
+	}
+	dashboardTicket, err := b.GetBootstrapURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path := strings.TrimPrefix(dashboardTicket, "http://"+dashboard.host); request(origin+path, nil, "", "").StatusCode != http.StatusForbidden {
+		t.Error("NapCat accepted a dashboard bootstrap ticket")
+	}
+	ticket, err := b.GetNapCatBootstrapURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed, err := url.Parse(ticket); err != nil || len(parsed.Query().Get("ticket")) != 64 {
+		t.Fatal("NapCat bootstrap ticket was not 32 bytes")
+	}
+	res := request(ticket, nil, "", "")
+	cookies := res.Cookies()
+	if res.StatusCode != http.StatusFound || res.Header.Get("Location") != "/" ||
+		res.Header.Get("Cache-Control") != "no-store" || len(cookies) != 1 ||
+		cookies[0].Name != napcatSessionCookie || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode ||
+		cookies[0].Path != "/" || cookies[0].Value == dashboard.secret {
+		t.Fatal("incorrect NapCat bootstrap response")
+	}
+	if res := request(ticket, nil, "", ""); res.StatusCode != http.StatusForbidden {
+		t.Error("NapCat accepted a used bootstrap ticket")
+	}
+	cookies = append(cookies, dashboardCookie, &http.Cookie{Name: "theme", Value: "light"})
+	if res := request(origin+"/", cookies, "http://"+dashboard.host, ""); res.StatusCode != http.StatusForbidden {
+		t.Error("NapCat accepted a Dashboard-origin request with both cookies")
+	}
+	if res := request(origin+"/", cookies, "", "same-site"); res.StatusCode != http.StatusForbidden {
+		t.Error("NapCat accepted a same-site request from another origin")
+	}
+	for _, path := range []string{"/", "/absolute"} {
+		res := request(origin+path, cookies, "", "")
+		location, err := res.Location()
+		if res.StatusCode != http.StatusMovedPermanently || err != nil || location.String() != origin+"/webui" {
+			t.Fatalf("unexpected NapCat redirect: status %d, location %v", res.StatusCode, location)
+		}
+	}
+	for _, path := range []string{"/api/login", "/webui/session"} {
+		res := request(origin+path, cookies, origin, "same-origin")
+		if res.StatusCode != http.StatusOK || res.Header.Get(proxyAuth) != "" ||
+			!reflect.DeepEqual(res.Header.Values("Set-Cookie"), []string{"theme=light; Path=/"}) {
+			t.Error("NapCat response contained reserved authentication headers or cookies")
+		}
+	}
+	diagnostic, err := b.TestNapCatConnection()
+	if err != nil || !strings.HasPrefix(diagnostic, "HTTP 200 · ") || !strings.HasSuffix(diagnostic, "ms") {
+		t.Fatalf("unexpected NapCat diagnostic: %q %v", diagnostic, err)
+	}
+}
+
+func TestNapCatTargetLifecycle(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
+	}))
+	t.Cleanup(upstream.Close)
+	b := NewBridge()
+	if err := b.SetNapCatTarget(" "); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetNapCatTarget(upstream.URL); err == nil {
+		t.Fatal("accepted a NapCat target before starting the bridge")
+	}
+	b = newNapCatTestBridge(t, upstream.Client())
+	if err := b.SetNapCatTarget(upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	first := b.currentNapCat()
+	origin := b.GetNapCatProxyOrigin()
+	ticket, err := b.GetNapCatBootstrapURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	res, err := client.Get(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	oldCookie := res.Cookies()[0]
+
+	if err := b.SetNapCatTarget(upstream.URL + "/next"); err != nil {
+		t.Fatal(err)
+	}
+	if b.GetNapCatProxyOrigin() != origin || b.currentNapCat() != first {
+		t.Fatal("updating the target replaced the listening socket")
+	}
+	req, err := http.NewRequest(http.MethodGet, origin+"/webui", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(oldCookie)
+	res, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatal("old session survived a target change")
+	}
+	newSession := first.route.Load().session
+	req.Header.Del("Cookie")
+	req.AddCookie(&http.Cookie{Name: napcatSessionCookie, Value: newSession.secret})
+	res, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(res.Body)
+	res.Body.Close()
+	if readErr != nil || res.StatusCode != http.StatusOK || string(body) != "/next/webui" {
+		t.Fatalf("updated target was not used: status %d, path %q, error %v", res.StatusCode, body, readErr)
+	}
+	if err := b.SetNapCatTarget(""); err != nil {
+		t.Fatal(err)
+	}
+	if b.GetNapCatProxyOrigin() != "" || first.ctx.Err() == nil {
+		t.Fatal("NapCat proxy was not cleared and canceled")
+	}
+	if _, err := b.GetNapCatBootstrapURL(); err == nil {
+		t.Fatal("disabled NapCat proxy issued a ticket")
+	}
+	if res, err := client.Get(origin); err == nil {
+		res.Body.Close()
+		t.Fatal("disabled NapCat socket still accepts requests")
+	}
+	if err := b.SetNapCatTarget(upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	if current := b.currentNapCat(); current == nil || current == first || current.route.Load().session.secret == oldCookie.Value {
+		t.Fatal("NapCat proxy did not start a fresh session")
+	}
+}
+
+func TestNapCatHTTPSWebSocket(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString([]byte("test-websocket-1"))
+	digest := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(digest[:])
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			if r.ProtoMajor != 2 {
+				t.Error("ordinary HTTPS request did not use HTTP/2")
+			}
+			return
+		}
+		if r.ProtoMajor != 1 || r.ProtoMinor != 1 || r.Header.Get("Origin") != "https://"+r.Host ||
+			r.Header.Get("Sec-WebSocket-Key") != key || r.Header.Get("Sec-WebSocket-Version") != "13" {
+			t.Error("WebSocket did not use HTTP/1.1 with the upstream origin")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		socket, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.Close()
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_, _ = buf.Write([]byte{0x81, 2, 'o', 'k'})
+		_ = buf.Flush()
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	t.Cleanup(upstream.Close)
+	b := newNapCatTestBridge(t, upstream.Client())
+	if err := b.SetNapCatTarget(upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	proxy := b.currentNapCat()
+	session := proxy.route.Load().session
+	cookie := &http.Cookie{Name: napcatSessionCookie, Value: session.secret}
+	origin := b.GetNapCatProxyOrigin()
+	get, err := http.NewRequest(http.MethodGet, origin+"/webui/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get.AddCookie(cookie)
+	client := &http.Client{Timeout: 5 * time.Second}
+	page, err := client.Do(get)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page.Body.Close()
+	if page.StatusCode != http.StatusOK {
+		t.Fatalf("normal HTTPS proxy request returned HTTP %d", page.StatusCode)
+	}
+	conn, err := net.DialTimeout("tcp4", proxy.host, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	req, err := http.NewRequest(http.MethodGet, origin+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "WebSocket")
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Sec-WebSocket-Key", key)
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.AddCookie(cookie)
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	buf := bufio.NewReader(conn)
+	res, err := http.ReadResponse(buf, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusSwitchingProtocols || res.Header.Get("Sec-WebSocket-Accept") != accept {
+		t.Fatalf("unexpected WebSocket handshake, HTTP %d", res.StatusCode)
+	}
+	frame := make([]byte, 4)
+	if _, err := io.ReadFull(buf, frame); err != nil || !bytes.Equal(frame, []byte{0x81, 2, 'o', 'k'}) {
+		t.Fatalf("WebSocket frame did not pass through: %v %v", frame, err)
+	}
+}
+
+func TestStopClosesBothProxies(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	client := &http.Client{Transport: &http.Transport{}, Timeout: time.Second}
+	b := newNapCatTestBridge(t, client)
+	session := b.active
+	session.server = new(tsnet.Server)
+	dashboardHost := listener.Addr().String()
+	session.proxy, err = newProxySession(dashboardHost, sessionCookie, &proxyConfig{target: testTarget(t, "http://dashboard.invalid")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.http = newLoopbackServer(session.ctx, newProxyHandler(session.proxy, session.transport))
+	go func() { _ = session.http.Serve(listener) }()
+	t.Cleanup(b.Stop)
+	if err := b.SetNapCatTarget("http://napcat.invalid:6099"); err != nil {
+		t.Fatal(err)
+	}
+	dashboardOrigin, napcatOrigin := b.GetProxyOrigin(), b.GetNapCatProxyOrigin()
+	for _, origin := range []string{dashboardOrigin, napcatOrigin} {
+		res, err := client.Get(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("unauthenticated proxy returned HTTP %d", res.StatusCode)
+		}
+	}
+	b.Stop()
+	if b.GetProxyOrigin() != "" || b.GetNapCatProxyOrigin() != "" || b.GetState() != "stopped" {
+		t.Fatal("bridge retained proxy state after stopping")
+	}
+	for _, origin := range []string{dashboardOrigin, napcatOrigin} {
+		if res, err := client.Get(origin); err == nil {
+			res.Body.Close()
+			t.Fatal("proxy socket still accepts requests after stopping the bridge")
+		}
+	}
+}
+
+func newNapCatTestBridge(t *testing.T, upstreamClient *http.Client) *Bridge {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	b := NewBridge()
+	b.active = &bridgeSession{
+		ctx: ctx, cancel: cancel, client: upstreamClient, transport: upstreamClient.Transport.(*http.Transport),
+	}
+	b.state = "running"
+	t.Cleanup(func() {
+		_ = b.SetNapCatTarget("")
+		cancel()
+	})
+	return b
 }
 
 func TestValidateTargetURL(t *testing.T) {

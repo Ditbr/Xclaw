@@ -23,12 +23,17 @@ permissions:
 jobs:
   android-apk:
     runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.release-build.outputs.signed }}
     env:
       GOTOOLCHAIN: local
       ABIS: ${{ inputs.abis || 'android/arm64' }}
+      XCLAW_UPDATE_MANIFEST_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/android-latest/update-manifest.json
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
@@ -99,16 +104,131 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Test and assemble debug APK
-        working-directory: mobile/android
-        run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - name: Set Android build version
+        shell: bash
+        run: |
+          printf 'XCLAW_VERSION_CODE=%s\nXCLAW_VERSION_NAME=%s\n' \
+            "$((100 + GITHUB_RUN_NUMBER))" "0.1.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
-      - name: Name APK
-        run: cp mobile/android/app/build/outputs/apk/debug/app-debug.apk xclaw-android-arm64.apk
+      - name: Test and assemble signed release APK
+        id: release-build
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        working-directory: mobile/android
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          XCLAW_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          XCLAW_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          XCLAW_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$XCLAW_SIGNING_STORE_PASSWORD" ||
+                -z "$XCLAW_SIGNING_KEY_ALIAS" || -z "$XCLAW_SIGNING_KEY_PASSWORD" ]]; then
+            exit 0
+          fi
+
+          export XCLAW_SIGNING_KEYSTORE_PATH="$RUNNER_TEMP/xclaw-release.jks"
+          umask 077
+          trap 'rm -f -- "$XCLAW_SIGNING_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$XCLAW_SIGNING_KEYSTORE_PATH"
+          chmod 600 "$XCLAW_SIGNING_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+
+          gradle testDebugUnitTest assembleRelease --no-daemon
+          rm -f -- "$XCLAW_SIGNING_KEYSTORE_PATH"
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          cp "$apk" "$GITHUB_WORKSPACE/xclaw-android-arm64.apk"
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Test and assemble debug APK
+        if: steps.release-build.outputs.signed != 'true'
+        working-directory: mobile/android
+        shell: bash
+        run: |
+          gradle testDebugUnitTest assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/xclaw-android-arm64.apk"
+
+      - name: Generate update manifest
+        if: steps.release-build.outputs.signed == 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          apk = Path("xclaw-android-arm64.apk")
+          with apk.open("rb") as stream:
+              sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+          manifest = {
+              "version_code": int(os.environ["XCLAW_VERSION_CODE"]),
+              "version_name": os.environ["XCLAW_VERSION_NAME"],
+              "apk_name": apk.name,
+              "apk_url": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/releases/download/android-latest/{apk.name}",
+              "sha256": sha256,
+              "size_bytes": apk.stat().st_size,
+              "notes": subprocess.check_output(["git", "log", "-1", "--pretty=%s"], text=True).rstrip("\n"),
+              "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+          }
+          Path("update-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
           name: xclaw-android-apk
-          path: xclaw-android-arm64.apk
+          path: |
+            xclaw-android-arm64.apk
+            update-manifest.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
+
+  publish-android-release:
+    needs: android-apk
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.android-apk.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: android-latest-release
+      queue: max
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: xclaw-android-apk
+
+      - name: Publish android-latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=android-latest
+          version_code="$(jq -er '.version_code' update-manifest.json)"
+          XCLAW_VERSION_NAME="$(jq -er '.version_name' update-manifest.json)"
+          sha="$(jq -er '.sha256' update-manifest.json)"
+          title="Xclaw Android 最新版 (v${XCLAW_VERSION_NAME})"
+          notes_file="$RUNNER_TEMP/xclaw-android-release-notes.md"
+          {
+            printf '版本 v%s (build %s)\n\nSHA-256 `%s`\n\n' "$XCLAW_VERSION_NAME" "$version_code" "$sha"
+            jq -r '.notes' update-manifest.json
+          } > "$notes_file"
+
+          if assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"; then
+            if grep -Fxq 'update-manifest.json' <<< "$assets"; then
+              published_code="$(gh release download "$tag" --pattern update-manifest.json --output - | jq -er '.version_code')"
+              if (( published_code > version_code )); then
+                echo "A newer Android build is already published."
+                exit 0
+              fi
+            fi
+            gh release upload "$tag" xclaw-android-arm64.apk --clobber
+            gh release upload "$tag" update-manifest.json --clobber
+            gh release edit "$tag" --title "$title" --notes-file "$notes_file" --draft=false
+          else
+            gh release create "$tag" xclaw-android-arm64.apk update-manifest.json \
+              --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file"
+          fi

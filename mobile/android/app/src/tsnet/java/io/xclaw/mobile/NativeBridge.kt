@@ -25,6 +25,10 @@ internal class NativeBridge {
     fun proxyOrigin(): String = bridge.getProxyOrigin()
     fun bootstrapUrl(): String = bridge.getBootstrapURL()
     fun testConnection(): String = bridge.testTargetConnection()
+    fun setNapCatTarget(url: String): Unit = bridge.setNapCatTarget(url)
+    fun napCatProxyOrigin(): String = bridge.getNapCatProxyOrigin()
+    fun napCatBootstrapUrl(): String = bridge.getNapCatBootstrapURL()
+    fun testNapCatConnection(): String = bridge.testNapCatConnection()
     fun logout() = bridge.logout()
     fun stop() = bridge.stop()
 

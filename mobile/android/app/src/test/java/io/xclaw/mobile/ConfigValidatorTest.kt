@@ -65,4 +65,22 @@ class ConfigValidatorTest {
             "http://127.0.0.1:0", "http://127.0.0.1:65536", "https://127.0.0.1:54321")
             .forEach { assertFalse(it, ConfigValidator.isAllowedWebViewUrl(origin, it)) }
     }
+
+    @Test
+    fun napcatTargetPreservesPortAndWebUiPath() {
+        val result = ConfigValidator.normalizeTargetUrl(" HTTPS://host.invalid:6099/webui/ ")
+        assertEquals("https://host.invalid:6099/webui", result.getOrThrow())
+        assertEquals("https://host.invalid:6099", ConfigValidator.normalizeTargetUrl("https://host.invalid:6099").getOrThrow())
+        assertTrue(ConfigValidator.normalizeTargetUrl("https://host.invalid:60999:1").isFailure)
+    }
+
+    @Test
+    fun napcatAndDashboardWebViewsAllowOnlyTheirOwnProxy() {
+        val napcat = "http://127.0.0.1:54322"
+        val dashboard = "http://127.0.0.1:54321"
+        assertTrue(ConfigValidator.isAllowedWebViewUrl("$napcat/webui/", napcat))
+        assertFalse(ConfigValidator.isAllowedWebViewUrl("$dashboard/api/snapshot", napcat))
+        assertFalse(ConfigValidator.isAllowedWebViewUrl("$napcat/webui/", dashboard))
+        assertFalse(ConfigValidator.isAllowedWebViewUrl("https://host.invalid:6099/webui/", napcat))
+    }
 }

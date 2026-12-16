@@ -4,6 +4,28 @@ plugins {
 }
 
 val bridgeAar = file("libs/xclawts.aar")
+val updateManifestUrl = System.getenv("XCLAW_UPDATE_MANIFEST_URL")?.takeIf { it.isNotBlank() }
+    ?: "https://github.com/Ditbr/Xclaw/releases/download/android-latest/update-manifest.json"
+val signingKeystore = System.getenv("XCLAW_SIGNING_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { file(it) }
+val signingStorePassword = System.getenv("XCLAW_SIGNING_STORE_PASSWORD")
+val signingKeyAlias = System.getenv("XCLAW_SIGNING_KEY_ALIAS")
+val signingKeyPassword = System.getenv("XCLAW_SIGNING_KEY_PASSWORD")
+val hasReleaseSigning = signingKeystore?.isFile == true &&
+    listOf(signingStorePassword, signingKeyAlias, signingKeyPassword).all { !it.isNullOrBlank() }
+
+fun String.asJavaStringLiteral(): String = buildString {
+    append('"')
+    for (character in this@asJavaStringLiteral) {
+        append(when (character) {
+            '"' -> "\\\""
+            '\\' -> "\\\\"
+            '\n' -> "\\n"
+            '\r' -> "\\r"
+            else -> character.toString()
+        })
+    }
+    append('"')
+}
 
 android {
     namespace = "io.xclaw.mobile"
@@ -14,12 +36,28 @@ android {
         applicationId = "io.xclaw.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = System.getenv("XCLAW_VERSION_CODE")?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+        versionName = System.getenv("XCLAW_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
+        buildConfigField("String", "DEFAULT_UPDATE_MANIFEST_URL", updateManifestUrl.asJavaStringLiteral())
     }
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
+    }
+
+    signingConfigs.create("release") {
+        if (hasReleaseSigning) {
+            storeFile = signingKeystore
+            storePassword = signingStorePassword
+            keyAlias = signingKeyAlias
+            keyPassword = signingKeyPassword
+        }
+    }
+
+    buildTypes.named("release") {
+        isMinifyEnabled = false
+        if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
     }
 
     compileOptions {
@@ -50,4 +88,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

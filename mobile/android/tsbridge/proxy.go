@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -18,11 +19,12 @@ import (
 )
 
 const (
-	bootstrapPath = "/__xclaw_app/bootstrap"
-	sessionCookie = "xclaw_app_session"
-	proxyAuth     = "X-Xclaw-Proxy-Auth"
-	ticketTTL     = time.Minute
-	maxTickets    = 16
+	bootstrapPath       = "/__xclaw_app/bootstrap"
+	sessionCookie       = "xclaw_app_session"
+	napcatSessionCookie = "xclaw_napcat_session"
+	proxyAuth           = "X-Xclaw-Proxy-Auth"
+	ticketTTL           = time.Minute
+	maxTickets          = 16
 )
 
 type proxyConfig struct {
@@ -84,20 +86,21 @@ func validDNSName(host string) bool {
 }
 
 type proxySession struct {
-	host   string
-	secret string
-	config atomic.Pointer[proxyConfig]
+	host       string
+	cookieName string
+	secret     string
+	config     atomic.Pointer[proxyConfig]
 
 	mu      sync.Mutex
 	tickets map[string]time.Time
 }
 
-func newProxySession(host string, cfg *proxyConfig) (*proxySession, error) {
+func newProxySession(host, cookieName string, cfg *proxyConfig) (*proxySession, error) {
 	secret, err := randomSecret()
 	if err != nil {
 		return nil, err
 	}
-	p := &proxySession{host: host, secret: secret, tickets: make(map[string]time.Time)}
+	p := &proxySession{host: host, cookieName: cookieName, secret: secret, tickets: make(map[string]time.Time)}
 	p.config.Store(cfg)
 	return p, nil
 }
@@ -161,8 +164,93 @@ func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 	return fn(req)
 }
 
+type napcatRoute struct {
+	session *proxySession
+	handler http.Handler
+}
+
+type napcatProxy struct {
+	host      string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	listener  net.Listener
+	http      *http.Server
+	transport *http.Transport
+	websocket *http.Transport
+	route     atomic.Pointer[napcatRoute]
+}
+
+func startNapCatProxy(parent context.Context, target *url.URL, baseTransport *http.Transport) (*napcatProxy, error) {
+	socket, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, errors.New("无法启动 NapCat 本地代理")
+	}
+	websocket := baseTransport.Clone()
+	websocket.ForceAttemptHTTP2 = false
+	websocket.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	websocket.Protocols = new(http.Protocols)
+	websocket.Protocols.SetHTTP1(true)
+	if websocket.TLSClientConfig != nil {
+		websocket.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	proxy := &napcatProxy{
+		host: socket.Addr().String(), ctx: ctx, cancel: cancel, listener: socket,
+		transport: baseTransport.Clone(), websocket: websocket,
+	}
+	if err := proxy.updateTarget(target); err != nil {
+		cancel()
+		_ = socket.Close()
+		return nil, err
+	}
+	proxy.http = newLoopbackServer(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy.route.Load().handler.ServeHTTP(w, r)
+	}))
+	go func() { _ = proxy.http.Serve(socket) }()
+	return proxy, nil
+}
+
+func (p *napcatProxy) updateTarget(target *url.URL) error {
+	if route := p.route.Load(); route != nil && route.session.config.Load().target.String() == target.String() {
+		return nil
+	}
+	// Bind the cookie and outstanding tickets to this target, including when the port stays the same.
+	session, err := newProxySession(p.host, napcatSessionCookie, &proxyConfig{target: target})
+	if err != nil {
+		return err
+	}
+	handler := newProxyHandler(session, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		for _, header := range r.Header.Values("Upgrade") {
+			for protocol := range strings.SplitSeq(header, ",") {
+				if strings.EqualFold(strings.TrimSpace(protocol), "websocket") {
+					return p.websocket.RoundTrip(r)
+				}
+			}
+		}
+		return p.transport.RoundTrip(r)
+	}))
+	p.route.Store(&napcatRoute{session: session, handler: handler})
+	p.transport.CloseIdleConnections()
+	p.websocket.CloseIdleConnections()
+	return nil
+}
+
+func (p *napcatProxy) close() {
+	p.cancel()
+	shutdownLoopback(p.http)
+	_ = p.listener.Close()
+	p.transport.CloseIdleConnections()
+	p.websocket.CloseIdleConnections()
+}
+
 // newProxyHandler creates the loopback-only HTTP handler independently of tsnet.
 func newProxyHandler(session *proxySession, transport http.RoundTripper) http.Handler {
+	napcat := session.cookieName == napcatSessionCookie
+	origin := "http://" + session.host
+	upstreamName := "看板"
+	if napcat {
+		upstreamName = " NapCat"
+	}
 	proxy := &httputil.ReverseProxy{
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			res, err := transport.RoundTrip(req)
@@ -176,14 +264,21 @@ func newProxyHandler(session *proxySession, transport http.RoundTripper) http.Ha
 			upstream := pr.In.Context().Value(upstreamRequestKey{}).(upstreamRequest)
 			pr.SetURL(upstream.config.target)
 			pr.Out.Host = upstream.config.target.Host
-			if !isAPIPath(pr.In.URL.Path) {
+			switch {
+			case napcat:
+				pr.Out.Header.Del(proxyAuth)
+				if pr.Out.Header.Get("Origin") == origin {
+					target := upstream.config.target
+					pr.Out.Header.Set("Origin", target.Scheme+"://"+target.Host)
+				}
+			case !isAPIPath(pr.In.URL.Path):
 				pr.Out.Header.Del("Authorization")
-			} else if upstream.withAuth {
+			case upstream.withAuth:
 				pr.Out.Header.Set("Authorization", "Bearer "+upstream.config.token)
 			}
 			pr.Out.Header.Del("Cookie")
 			for _, cookie := range pr.In.Cookies() {
-				if cookie.Name != sessionCookie {
+				if !isReservedCookie(cookie.Name) {
 					pr.Out.AddCookie(cookie)
 				}
 			}
@@ -194,17 +289,25 @@ func newProxyHandler(session *proxySession, transport http.RoundTripper) http.Ha
 			if upstream.withAuth {
 				res.Header.Set(proxyAuth, "1")
 			}
+			if napcat {
+				res.Header.Set("Cache-Control", "no-store")
+			}
 			removeReservedCookies(res.Header)
 			rewriteLocation(res, upstream.config.target)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			http.Error(w, "无法访问看板", http.StatusBadGateway)
+			http.Error(w, "无法访问"+upstreamName, http.StatusBadGateway)
 		},
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != session.host || r.URL.IsAbs() {
+		// Browsers share cookies across ports on the same host. Reject cross-origin requests
+		// even when the browser also sends the correct session cookie for this port.
+		requestOrigin := r.Header.Get("Origin")
+		fetchSite := r.Header.Get("Sec-Fetch-Site")
+		if r.Host != session.host || r.URL.IsAbs() || (requestOrigin != "" && requestOrigin != origin) ||
+			fetchSite == "same-site" || fetchSite == "cross-site" {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
@@ -217,21 +320,25 @@ func newProxyHandler(session *proxySession, transport http.RoundTripper) http.Ha
 				return
 			}
 			http.SetCookie(w, &http.Cookie{
-				Name: sessionCookie, Value: session.secret, Path: "/",
+				Name: session.cookieName, Value: session.secret, Path: "/",
 				HttpOnly: true, SameSite: http.SameSiteStrictMode,
 			})
 			http.Redirect(w, r, "/", http.StatusFound)
 			return
 		}
-		cookie, err := r.Cookie(sessionCookie)
+		cookie, err := r.Cookie(session.cookieName)
 		if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(session.secret)) != 1 {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
 		cfg := session.config.Load()
-		upstream := upstreamRequest{cfg, isAPIPath(r.URL.Path) && cfg.token != ""}
+		upstream := upstreamRequest{cfg, !napcat && isAPIPath(r.URL.Path) && cfg.token != ""}
 		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), upstreamRequestKey{}, upstream)))
 	})
+}
+
+func isReservedCookie(name string) bool {
+	return name == sessionCookie || name == napcatSessionCookie
 }
 
 func removeReservedCookies(header http.Header) {
@@ -239,7 +346,7 @@ func removeReservedCookies(header http.Header) {
 	header.Del("Set-Cookie")
 	for _, value := range values {
 		name, _, _ := strings.Cut(value, "=")
-		if strings.TrimSpace(name) != sessionCookie {
+		if !isReservedCookie(strings.TrimSpace(name)) {
 			header.Add("Set-Cookie", value)
 		}
 	}

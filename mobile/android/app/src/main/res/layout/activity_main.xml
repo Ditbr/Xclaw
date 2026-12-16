@@ -31,6 +31,17 @@
             android:textAppearance="?attr/textAppearanceLabelLarge"
             android:textColor="@color/xclaw_ink" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/napcat_button"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:minWidth="0dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="QQ 登录"
+            android:visibility="gone" />
+
         <ImageButton
             android:id="@+id/refresh_button"
             android:layout_width="48dp"
@@ -46,6 +57,34 @@
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="设置"
             android:src="@drawable/ic_settings" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/update_notice"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@android:color/white"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp"
+        android:visibility="gone">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/open_update"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:maxLines="1"
+            android:ellipsize="end" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dismiss_update"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="关闭更新提示"
+            android:text="关闭" />
     </LinearLayout>
 
     <FrameLayout

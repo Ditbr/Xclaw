@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 internal data class BridgeUiState(
     val state: String = "unconfigured",
@@ -17,6 +18,9 @@ internal data class BridgeUiState(
     val peerSummary: String = "",
     val proxyOrigin: String = "",
     val dashboardRevision: Long = 0,
+    val napcatProxyOrigin: String = "",
+    val napcatRevision: Long = 0,
+    val napcatConfigured: Boolean = false,
 )
 
 internal interface BridgeEvents {
@@ -31,8 +35,10 @@ internal class BridgeManager(context: Context) {
     private val stateDir = File(context.noBackupFilesDir, "tsnet")
     private val mutableState = MutableStateFlow(BridgeUiState())
     val state = mutableState.asStateFlow()
+    val napcatStorageEpoch: String = UUID.randomUUID().toString()
 
     private var generation = 0L
+    private var napcatRevision = 0L
     private var bridge: NativeBridge? = null
     private var activeConfig: MobileConfig? = null
     private var network = NetworkSnapshot()
@@ -41,8 +47,9 @@ internal class BridgeManager(context: Context) {
 
     suspend fun applyConfig(config: MobileConfig): Result<Unit> = withContext(Dispatchers.IO) {
         ioLock.withLock {
+            val napcatConfigured = config.napcatUrl.isNotBlank()
             if (config.targetUrl.isBlank()) {
-                stopLocked(BridgeUiState())
+                stopLocked(BridgeUiState(napcatConfigured = napcatConfigured))
                 return@withLock Result.success(Unit)
             }
             val current = synchronized(eventLock) { bridge }
@@ -52,7 +59,7 @@ internal class BridgeManager(context: Context) {
             ) {
                 val changed = previous.targetUrl != config.targetUrl ||
                     previous.dashboardToken != config.dashboardToken
-                return@withLock runCatching {
+                val updated = runCatching {
                     if (changed) current.updateConfig(config.targetUrl, config.dashboardToken)
                     activeConfig = config
                     synchronized(eventLock) {
@@ -64,9 +71,13 @@ internal class BridgeManager(context: Context) {
                         }
                     }
                 }
+                return@withLock updated.fold(
+                    onSuccess = { applyNapCat(current, config, previous.napcatUrl) },
+                    onFailure = { Result.failure(it) },
+                )
             }
 
-            stopLocked(BridgeUiState("connecting", "正在启动 Tailscale"))
+            stopLocked(BridgeUiState("connecting", "正在启动 Tailscale", napcatConfigured = napcatConfigured))
             val result = runCatching {
                 val node = NativeBridge()
                 val id: Long
@@ -85,14 +96,36 @@ internal class BridgeManager(context: Context) {
                     mutableState.value = mutableState.value.copy(proxyOrigin = node.proxyOrigin())
                 }
                 activeConfig = config
+                node
             }
             if (result.isFailure) {
                 val message = if (NativeBridge.available) "无法启动 Tailscale，请重试"
                 else "此构建缺少 Tailscale 桥接库，请安装完整 APK"
-                stopLocked(BridgeUiState("error", message))
+                stopLocked(BridgeUiState("error", message, napcatConfigured = napcatConfigured))
             }
-            result
+            result.fold(
+                onSuccess = { node -> applyNapCat(node, config, "") },
+                onFailure = { Result.failure(it) },
+            )
         }
+    }
+
+    private fun applyNapCat(node: NativeBridge, config: MobileConfig, previousUrl: String): Result<Unit> {
+        val result = runCatching { node.setNapCatTarget(config.napcatUrl) }
+        if (result.isFailure && previousUrl != config.napcatUrl) {
+            node.setNapCatTarget("")
+        }
+        val origin = node.napCatProxyOrigin()
+        synchronized(eventLock) {
+            val ui = mutableState.value
+            if (ui.napcatProxyOrigin != origin || previousUrl != config.napcatUrl) napcatRevision++
+            mutableState.value = ui.copy(
+                napcatProxyOrigin = origin,
+                napcatRevision = napcatRevision,
+                napcatConfigured = config.napcatUrl.isNotBlank(),
+            )
+        }
+        return result
     }
 
     fun updateDns(snapshot: NetworkSnapshot) = synchronized(eventLock) {
@@ -120,24 +153,43 @@ internal class BridgeManager(context: Context) {
         runCatching { (node ?: error("请先连接 Tailscale")).testConnection() }
     }
 
+    suspend fun napcatBootstrapUrl(origin: String): Result<String> = withContext(Dispatchers.IO) {
+        ioLock.withLock {
+            runCatching {
+                val node = synchronized(eventLock) { bridge } ?: error("NapCat 本地代理未就绪")
+                check(origin.isNotEmpty() && node.napCatProxyOrigin() == origin) { "NapCat 本地代理已切换" }
+                node.napCatBootstrapUrl()
+            }
+        }
+    }
+
+    suspend fun testNapCatConnection(): Result<String> = withContext(Dispatchers.IO) {
+        val node = synchronized(eventLock) { bridge }
+        runCatching { (node ?: error("请先连接 Tailscale")).testNapCatConnection() }
+    }
+
     suspend fun logout(): Result<Unit> = withContext(Dispatchers.IO) {
         ioLock.withLock {
             runCatching {
                 val node = synchronized(eventLock) { bridge } ?: error("连接尚未启动")
                 node.logout()
-                stopLocked(BridgeUiState("stopped", "已退出 Tailscale 登录"))
+                stopLocked(
+                    BridgeUiState("stopped", "已退出 Tailscale 登录", napcatConfigured = mutableState.value.napcatConfigured),
+                )
             }
         }
     }
 
     suspend fun stop() = withContext(Dispatchers.IO) {
-        ioLock.withLock { stopLocked(BridgeUiState("stopped", "连接已停止")) }
+        ioLock.withLock {
+            stopLocked(BridgeUiState("stopped", "连接已停止", napcatConfigured = mutableState.value.napcatConfigured))
+        }
     }
 
     private fun stopLocked(next: BridgeUiState) {
         val old = synchronized(eventLock) {
             generation++
-            mutableState.value = next
+            mutableState.value = next.copy(napcatRevision = napcatRevision)
             bridge.also { bridge = null }
         }
         activeConfig = null
