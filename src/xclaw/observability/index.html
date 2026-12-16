@@ -166,6 +166,8 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .top-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .top-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.top-tools { display: contents; }
+#mobile-tools-toggle { display: none; }
 .crumbs { display: grid; min-width: 0; }
 .crumb-group { font-size: 11px; color: var(--muted); line-height: 1.2; }
 .page-title { font-size: 16px; font-weight: 650; color: var(--text); line-height: 1.3;
@@ -213,6 +215,15 @@ button:disabled { opacity: .5; cursor: default; }
 .toolbar-field select { padding-right: 6px; }
 .toolbar-field input[type=password] { width: 132px; }
 .auth { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.auth-fields { display: contents; }
+.auth-fields[hidden] { display: none; }
+.auth-managed {
+  display: flex; align-items: center; gap: 8px; padding: 3px 6px 3px 10px; border-radius: 999px;
+  background: var(--good-soft); border: 1px solid #A7F3D0; color: #047857; font-size: 12px;
+  white-space: nowrap;
+}
+.auth-managed[hidden] { display: none; }
+.auth-managed .btn.link { font-size: 12px; }
 .toolbar-check {
   display: inline-flex; align-items: center; gap: 6px; height: 32px; min-width: 0;
   font-size: 12.5px; color: var(--muted); white-space: nowrap; cursor: pointer;
@@ -739,11 +750,11 @@ button.cat-card[aria-pressed=true] {
   display: flex; flex-direction: column;
   background: var(--surface); border-left: 1px solid var(--border);
   box-shadow: -16px 0 40px rgba(15, 23, 42, 0.12);
-  transform: translateX(100%); visibility: hidden;
+  transform: translateX(100%); visibility: hidden; pointer-events: none;
   transition: transform .26s cubic-bezier(.2, 0, 0, 1), visibility 0s linear .26s;
 }
 .detail-drawer.is-open {
-  transform: none; visibility: visible;
+  transform: none; visibility: visible; pointer-events: auto;
   transition: transform .26s cubic-bezier(.2, 0, 0, 1), visibility 0s linear 0s;
 }
 body.detail-lock { overflow: hidden; }
@@ -949,12 +960,18 @@ body.detail-lock { overflow: hidden; }
   .auth .toolbar-field input[type=password] { min-width: 0; }
 }
 
-/* ---------- narrow phones: floating drawer instead of the push layout ---------- */
+/* ---------- mobile-only shells: tools panel scrim, drawer footer, bottom nav ---------- */
+.tools-scrim { display: none; position: fixed; inset: 0; z-index: 25; background: rgba(15, 23, 42, 0.28); }
+body.tools-open .tools-scrim { display: block; }
+.drawer-updated { display: none; margin-top: 10px; padding: 0 6px; font-size: 12px; color: var(--muted); }
+.bottom-nav { display: none; }
+
+/* ---------- narrow phones: native-feeling shell (single-row topbar, tools sheet, bottom tabs) ---------- */
 @media (max-width: 640px) {
   .app { grid-template-columns: minmax(0, 1fr); transition: none; }
   .sidebar {
     position: fixed; inset: 0 auto 0 0; width: 268px; z-index: 50;
-    padding: 18px 14px 16px; gap: 18px; border-right-width: 1px;
+    padding: 18px 14px calc(16px + env(safe-area-inset-bottom, 0px)); gap: 18px; border-right-width: 1px;
     transform: translateX(-100%); transition: transform .22s cubic-bezier(.2, 0, 0, 1);
     box-shadow: var(--shadow-md);
   }
@@ -962,21 +979,128 @@ body.detail-lock { overflow: hidden; }
   body.drawer-open .scrim { display: block; }
   #menu-toggle { display: grid; }
   #sidebar-collapse { display: none; }
-  .topbar { padding-inline: 16px; }
-  .content { padding: 16px; }
-  .kpis, .checks, .trend-grid, .gauge-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards,
-  .ops-grid, .ctrl-cards, .ctrl-form {
-    grid-template-columns: minmax(0, 1fr);
+  .drawer-updated { display: block; }
+  .main-col, .content { min-width: 0; overflow-x: clip; }
+
+  /* single-row topbar */
+  .topbar {
+    height: 52px; min-height: 52px; padding: 0 12px; gap: 8px;
+    flex-wrap: nowrap; align-items: center;
   }
-  .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
-  .top-right, .auth { width: 100%; }
-  .toolbar-field input[type=password] { width: 100%; }
-  .auth .toolbar-field { flex: 1 1 100%; min-width: 0; }
-  .auth .toolbar-field input[type=password] { min-width: 0; }
+  .topbar .top-left { flex: 1 1 auto; min-width: 0; gap: 8px; }
+  .topbar .crumbs { flex: 1 1 auto; min-width: 0; }
+  .topbar .crumb-group, .topbar .updated { display: none; }
+  .topbar .page-title { font-size: 15.5px; }
+  .topbar .top-right { flex: none; width: auto; gap: 6px; flex-wrap: nowrap; }
+  .topbar #health-pill {
+    max-width: 128px; padding: 3px 8px; font-size: 11.5px;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  #mobile-tools-toggle { display: grid; width: 34px; height: 34px; }
+  #mobile-tools-toggle[aria-expanded=true] {
+    background: var(--brand-soft); border-color: var(--brand); color: var(--brand);
+  }
+
+  /* collapsible tools sheet hanging under the topbar */
+  .topbar .top-tools {
+    display: none; position: absolute; top: calc(100% + 8px); left: 12px; right: 12px; z-index: 45;
+    flex-direction: column; align-items: stretch; gap: 10px; width: auto;
+    padding: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface);
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  }
+  body.tools-open .topbar .top-tools { display: flex; }
+  .top-tools > * { width: 100%; min-width: 0; }
+  .top-tools .toolbar-field {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13px; color: var(--text-2);
+  }
+  .top-tools .toolbar-field select, .top-tools .toolbar-field input {
+    flex: 1 1 auto; width: auto; min-width: 0; height: 38px;
+  }
+  .top-tools .toolbar-field input[type=password] { width: 100%; }
+  .top-tools .btn { width: 100%; min-height: 38px; justify-content: center; }
+  .top-tools .auth { display: grid; gap: 8px; width: 100%; }
+  .top-tools .auth-fields { display: grid; gap: 8px; }
+  .top-tools .auth-fields[hidden] { display: none; }
+  .top-tools .auth .toolbar-field { display: grid; gap: 4px; justify-content: stretch; }
+  .top-tools .auth .toolbar-check { min-height: 38px; }
+  body.in-app .top-tools #refresh { display: none; }
+
+  /* content + cards */
+  .content { padding: 12px 12px calc(76px + env(safe-area-inset-bottom, 0px)); }
+  .panel { padding: 14px; border-radius: 14px; }
+  .panel-head { gap: 8px 10px; align-items: flex-start; }
+  .panel-head > * { min-width: 0; }
+  .panel-head .btn { min-height: 38px; }
   .btn { min-height: 36px; padding: 0 14px; }
   .toolbar-check { min-height: 36px; }
   .toolbar-field select, .toolbar-field input { height: 36px; }
   .detail-action-row .btn, .detail-action-confirm-buttons .btn { flex: 1 1 auto; justify-content: center; }
+
+  /* two-column density */
+  .content .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kpi { padding: 12px; gap: 6px; }
+  .kpi-icon { width: 28px; height: 28px; padding: 6px; border-radius: 8px; }
+  .kpi-value { font-size: 22px; }
+  .content .gauge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .gauge-card { padding: 12px 10px; gap: 8px; }
+  .gauge { width: 108px; height: 108px; }
+  .content .stat-grid.wide, .content .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .checks, .trend-grid, .cat-cards, .bot-cards, .ops-grid, .ctrl-cards, .ctrl-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .health { grid-template-columns: 112px minmax(0, 1fr); align-items: center; gap: 12px; }
+  .health.stacked { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 10px; }
+  .ring { width: 112px; height: 112px; }
+  .cat-row { padding: 8px 10px; gap: 6px 8px; flex-wrap: wrap; }
+
+  /* filters, tables, detail drawer */
+  .filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+  .filters .field { min-width: 0; }
+  .filters .field input, .filters .field select { min-width: 0; width: 100%; height: 38px; }
+  .filters .btn { grid-column: 1 / -1; min-height: 38px; justify-content: center; }
+  .table, .table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .table table:has(thead th:nth-child(4)) {
+    width: max-content; min-width: 100%; max-width: 60rem;
+  }
+  .table th, .table td { overflow-wrap: break-word; }
+  .detail-drawer { width: 100%; border-left-width: 0; }
+  .detail-head { padding: 12px 14px; }
+  .detail-body { padding: 14px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
+  .detail-foot { padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px)); }
+
+  /* bottom tab bar */
+  .bottom-nav {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
+    background: rgba(255, 255, 255, .94);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border);
+    transition: transform .22s cubic-bezier(.2, 0, 0, 1);
+  }
+  body.drawer-open .bottom-nav { transform: translateY(110%); pointer-events: none; }
+  .bottom-nav button {
+    position: relative; display: grid; justify-items: center; align-content: center; gap: 3px;
+    min-height: 54px; padding: 4px 2px; border: 0; border-radius: 12px;
+    background: transparent; color: var(--muted); font-size: 11px; font-weight: 550;
+  }
+  .bottom-nav .icon { width: 20px; height: 20px; }
+  .bottom-nav button[aria-current=true] { color: #165DFF; background: var(--brand-soft); }
+  .bottom-nav button[aria-current=true]::before {
+    content: ''; position: absolute; top: 0; left: 50%; width: 22px; height: 2.5px;
+    transform: translateX(-50%); border-radius: 0 0 3px 3px; background: #165DFF;
+  }
+  .bottom-nav .menu-badge {
+    position: absolute; top: 3px; left: calc(50% + 6px);
+    min-width: 16px; padding: 0 4px; font-size: 10px; line-height: 16px;
+  }
+}
+@media (max-width: 340px) {
+  .content .kpis, .content .gauge-grid { grid-template-columns: minmax(0, 1fr); }
+  .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
 }
 </style>
 </head>
@@ -1049,6 +1173,7 @@ body.detail-lock { overflow: hidden; }
       <strong class="side-score" id="side-score">—</strong>
       <small class="side-note" id="side-note">等待首次健康检查</small>
     </button>
+    <p class="drawer-updated" id="drawer-updated">更新 —</p>
   </aside>
   <div class="main-col">
     <header class="topbar">
@@ -1072,18 +1197,33 @@ body.detail-lock { overflow: hidden; }
       </div>
       <div class="top-right">
         <button class="pill signal neutral" type="button" id="health-pill">健康分 —</button>
-        <label class="toolbar-field">自动刷新
-          <select id="interval"><option value="0">关闭</option><option value="10">10s</option>
-            <option value="30" selected>30s</option><option value="60">60s</option></select>
-        </label>
-        <button class="btn" type="button" id="refresh">刷新</button>
-        <button class="btn" type="button" id="export">导出诊断 JSON</button>
-        <form class="auth" id="auth">
-          <label class="toolbar-field">Dashboard token<input id="token" type="password" autocomplete="off" placeholder="可选"></label>
-          <label class="toolbar-check"><input id="remember-token" type="checkbox">记住</label>
-          <button class="btn primary" type="submit">连接</button>
-          <button class="btn ghost" type="button" id="clear-token" hidden>清除</button>
-        </form>
+        <button class="icon-btn" type="button" id="mobile-tools-toggle" aria-label="页面工具"
+                aria-controls="top-tools" aria-expanded="false" title="页面工具">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>
+          </svg>
+        </button>
+        <div class="top-tools" id="top-tools">
+          <label class="toolbar-field">自动刷新
+            <select id="interval"><option value="0">关闭</option><option value="10">10s</option>
+              <option value="30" selected>30s</option><option value="60">60s</option></select>
+          </label>
+          <button class="btn" type="button" id="refresh">刷新</button>
+          <button class="btn" type="button" id="export">导出诊断 JSON</button>
+          <form class="auth" id="auth">
+            <div class="auth-managed" id="auth-managed" hidden>
+              <span class="dot good"></span>
+              <span>Token 已由 App 加密托管</span>
+              <button class="btn link" type="button" id="auth-override">手动覆盖</button>
+            </div>
+            <div class="auth-fields" id="auth-fields">
+              <label class="toolbar-field">Dashboard token<input id="token" type="password" autocomplete="off" placeholder="可选"></label>
+              <label class="toolbar-check"><input id="remember-token" type="checkbox">记住</label>
+              <button class="btn primary" type="submit">连接</button>
+              <button class="btn ghost" type="button" id="clear-token" hidden>清除</button>
+            </div>
+          </form>
+        </div>
       </div>
     </header>
     <main class="content">
@@ -1093,6 +1233,30 @@ body.detail-lock { overflow: hidden; }
   </div>
 </div>
 <div class="scrim" id="scrim"></div>
+<div class="tools-scrim" id="tools-scrim"></div>
+<nav class="bottom-nav" id="bottom-nav" aria-label="底部导航">
+  <button type="button" data-nav="monitor" aria-current="true">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>
+    <span>监控</span>
+  </button>
+  <button type="button" data-nav="bots">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v3M7 6h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3ZM9.5 11h.01M14.5 11h.01M9.5 14.5h5"/></svg>
+    <span>机器人</span>
+  </button>
+  <button type="button" data-nav="diagnostics">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 19h18L12 4ZM12 10v4M12 17h.01"/></svg>
+    <span>诊断</span>
+    <span class="menu-badge" id="bottom-issue-badge" hidden>0</span>
+  </button>
+  <button type="button" data-nav="hardware">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 7h12v10H6zM9 4v3M15 4v3M9 17v3M15 17v3"/></svg>
+    <span>硬件</span>
+  </button>
+  <button type="button" data-nav="jobs">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7v5l3 2"/></svg>
+    <span>日程</span>
+  </button>
+</nav>
 <div class="detail-scrim" id="detail-scrim"></div>
 <aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="true"
        aria-labelledby="detail-title" aria-hidden="true">
@@ -1110,6 +1274,11 @@ const rememberBox = document.querySelector('#remember-token');
 const clearTokenButton = document.querySelector('#clear-token');
 const intervalBox = document.querySelector('#interval');
 const healthPill = document.querySelector('#health-pill');
+const toolsToggle = document.querySelector('#mobile-tools-toggle');
+const toolsScrim = document.querySelector('#tools-scrim');
+const authManaged = document.querySelector('#auth-managed');
+const authFields = document.querySelector('#auth-fields');
+const drawerUpdated = document.querySelector('#drawer-updated');
 const savedTokenKey = "xclaw-dashboard-token";
 const sessionTokenKey = "xclaw-dashboard-token-session";
 function storageRead(store, key) {
@@ -1149,14 +1318,31 @@ tokenBox.value = token;
 syncClearToken();
 
 let proxyAuth = false;
+let authOverride = false;
 const hasAuth = () => Boolean(token || proxyAuth);
 function paintProxyAuth() {
-  tokenBox.placeholder = proxyAuth && !token ? 'App 已托管' : '可选';
+  const managed = proxyAuth && !token;
+  tokenBox.placeholder = managed ? 'App 已托管' : '可选';
+  document.body.classList.toggle('in-app', proxyAuth);
+  authManaged.hidden = !managed;
+  authFields.hidden = managed && !authOverride;
 }
 function syncProxyAuth(response) {
   proxyAuth = response.headers.get('X-Xclaw-Proxy-Auth') === '1';
   paintProxyAuth();
 }
+function setToolsOpen(open) {
+  document.body.classList.toggle('tools-open', open);
+  toolsToggle.setAttribute('aria-expanded', String(open));
+}
+function closeToolsPanel() {
+  setToolsOpen(false);
+}
+function setUpdated(text) {
+  document.querySelector('#updated').textContent = text;
+  drawerUpdated.textContent = text;
+}
+paintProxyAuth();
 
 const blank = '—';
 const numberFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
@@ -1407,7 +1593,7 @@ async function load(paths, render, {automatic = false, remember = true} = {}) {
     if (automatic && isEditing()) return;
     entryMotion = !automatic;
     render(data, {automatic});
-    document.querySelector('#updated').textContent = '更新 ' + time(new Date().toISOString());
+    setUpdated('更新 ' + time(new Date().toISOString()));
     notice.hidden = true;
   } catch (error) {
     if (id !== requestId) return;
@@ -1463,6 +1649,10 @@ function updateHealth(data) {
   badgeNode.hidden = count === 0;
   badgeNode.textContent = String(count);
   badgeNode.title = count ? '待处理问题 ' + count : '';
+  const bottomBadge = document.querySelector('#bottom-issue-badge');
+  bottomBadge.hidden = count === 0;
+  bottomBadge.textContent = String(count);
+  bottomBadge.title = badgeNode.title;
 }
 function healthPanel(parent, data, {stacked = false, categories = true, summary = false} = {}) {
   const block = panel(parent, '健康总览', 'panel');
@@ -3917,6 +4107,7 @@ function closeDrawer() {
 function selectView(name) {
   enterRoute('view:' + name);
   closeDiagnosticDrawer({focus: false});
+  closeToolsPanel();
   ++requestId;
   pending = false;
   current = name;
@@ -3930,11 +4121,14 @@ function selectView(name) {
   setPageTitle(title, group);
   document.querySelectorAll('[data-view]').forEach(button =>
     button.setAttribute('aria-current',String(button.dataset.view === name)));
+  document.querySelectorAll('#bottom-nav [data-nav]').forEach(button =>
+    button.setAttribute('aria-current',String(button.dataset.nav === name)));
   closeDrawer();
   if (Object.hasOwn(monitoring,name)) refreshMonitoring(name);
   else pages[name]();
 }
 window.__xclawBack = () => {
+  if (document.body.classList.contains('tools-open')) { closeToolsPanel(); return true; }
   if (document.body.classList.contains('drawer-open')) { closeDrawer(); return true; }
   if (detailDrawerOpen) { closeDiagnosticDrawer(); return true; }
   if (detailOpen) { selectView(current); return true; }
@@ -3966,6 +4160,8 @@ function resetTimer() {
 }
 document.querySelectorAll('[data-view]').forEach(button =>
   button.onclick = () => selectView(button.dataset.view));
+document.querySelectorAll('#bottom-nav [data-nav]').forEach(button =>
+  button.onclick = () => selectView(button.dataset.nav));
 const app = document.querySelector('.app');
 const sidebarCollapse = document.querySelector('#sidebar-collapse');
 const sidebarPreference = 'xclaw-sidebar-collapsed';
@@ -3987,10 +4183,18 @@ sidebarCollapse.onclick = () => {
   } catch {}
 };
 document.querySelector('#menu-toggle').onclick = () => {
+  closeToolsPanel();
   const open = document.body.classList.toggle('drawer-open');
   document.querySelector('#menu-toggle').setAttribute('aria-expanded',String(open));
 };
 document.querySelector('#scrim').onclick = closeDrawer;
+toolsToggle.onclick = () => setToolsOpen(!document.body.classList.contains('tools-open'));
+toolsScrim.onclick = closeToolsPanel;
+document.querySelector('#auth-override').onclick = () => {
+  authOverride = true;
+  paintProxyAuth();
+  tokenBox.focus();
+};
 document.querySelector('#health-pill').onclick = () => selectView('diagnostics');
 document.querySelector('#side-health').onclick = () => selectView('diagnostics');
 document.querySelector('#auth').onsubmit = event => {
@@ -4006,6 +4210,7 @@ document.querySelector('#auth').onsubmit = event => {
     rememberBox.checked = false;
   }
   syncClearToken();
+  paintProxyAuth();
   clearMonitoringCache();
   lastDiagnostics = undefined;
   resetProbeState();
@@ -4021,9 +4226,11 @@ clearTokenButton.onclick = () => {
   token = '';
   tokenBox.value = '';
   rememberBox.checked = false;
+  authOverride = false;
   storageWrite('localStorage', savedTokenKey, '');
   storageWrite('sessionStorage', sessionTokenKey, '');
   syncClearToken();
+  paintProxyAuth();
   clearMonitoringCache();
   lastDiagnostics = undefined;
   resetProbeState();

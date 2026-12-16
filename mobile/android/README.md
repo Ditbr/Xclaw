@@ -21,7 +21,7 @@ Tailscale 新 Tailnet 默认使用 180 天的节点密钥有效期。若需要�
 
 ## 本地构建
 
-使用 Go 1.24（至少 1.24.4）、JDK 17、Gradle 8.10.2、Android SDK Platform 35、Build Tools 35.0.0 和 Android NDK。设置 `ANDROID_HOME` 与 `ANDROID_NDK_HOME` 后，从仓库根目录运行以下命令。
+使用 Go 1.27.5 或更高版本、JDK 17、Gradle 8.10.2、Android SDK Platform 35、Build Tools 35.0.0 和 Android NDK。设置 `ANDROID_HOME` 与 `ANDROID_NDK_HOME` 后，从仓库根目录运行以下命令。
 
 ```sh
 cd mobile/android/tsbridge
