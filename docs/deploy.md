@@ -1,27 +1,27 @@
-# Deploy Xclaw
+# Xclaw 部署与运维手册
 
-## Production deployment assets
+## 生产部署资产
 
-See the [deployment asset guide](../deploy/README.md) for the versioned NapCat OneBot overlay, the fixed-depth `xclaw-base:local` and hot-update scripts, and the systemd and host cron templates.
+关于版本化的 NapCat OneBot 叠加配置、固定层数 `xclaw-base:local` 基础镜像、热更新脚本，以及 systemd 与宿主机 cron 模板，请参阅 [生产部署资产与脚本说明](../deploy/README.md)。
 
-## Local Docker Compose
+## 本地 Docker Compose
 
-Use Docker with Compose 2.24 or later so the service-level `.env` can be optional. Run from the repository root. [Compose environment file reference](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)
+请使用 Docker 及 Compose 2.24 及以上版本，以支持可选的服务级 `.env` 文件；以下命令均在仓库根目录执行，详见 [Docker Compose 环境变量文档](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)。
 
-On Docker Desktop, create the bind-mount directories with `mkdir -p data vault`. On rootful Linux, provision empty directories for the image's `xclaw` user (UID/GID 10001) before the first start.
+在 Docker Desktop 上可直接执行 `mkdir -p data vault` 创建挂载目录；在 Linux（rootful Docker）上，首次启动前请先为镜像内的 `xclaw` 用户（UID/GID `10001`）创建目录并授权：
 
 ```bash
 sudo install -d -m 0750 -o 10001 -g 10001 data vault
 ```
 
-If you are using an existing workspace or Docker reports a permission error, grant that UID write access to the bind-mounted directories and their existing files, including any SQLite WAL sidecars. Adjust for the host UID mapping if using rootless Docker or user namespace remapping. The checked-in `config/` must be readable by the container. Keep the default relative workspace paths from `.env.example`.
+若复用已有工作区或 Docker 报权限不足，请确保 UID `10001` 对挂载目录及其中的文件（含 SQLite WAL 伴生文件）具备写权限；若启用 rootless Docker 或用户命名空间映射，请按宿主机实际 UID 映射调整。仓库自带的 `config/` 目录需对容器可读，并建议保留 `.env.example` 中的默认相对路径。
 
 ```bash
 docker compose up -d
 docker compose ps
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The dashboard initializes a missing SQLite database and uses read-only connections for its views. It can start without provider keys. For a fresh workspace, use the following commands to sync sources and collect data into the bind mounts. Configure L1 and L2 keys in `.env` before generating a digest.
+随后访问 [http://127.0.0.1:8000](http://127.0.0.1:8000)。看板在数据库缺失时会自动初始化，且日常视图查询使用只读连接，无需提前配置模型 Key 即可启动。对于全新工作区，可按如下命令初始化信源、采集原始条目并生成简报（执行 `digest` 前请先在 `.env` 中配置 L1/L2 模型 Key）：
 
 ```bash
 docker compose run --rm dashboard xclaw init
@@ -29,109 +29,114 @@ docker compose run --rm dashboard xclaw collect
 docker compose run --rm dashboard xclaw digest
 ```
 
-Set `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` to enable the whitelisted remediation API. It defaults to `false` and requires a non-empty `XCLAW_DASHBOARD_TOKEN` sent in the `Authorization: Bearer` header on every action request. Action outcomes are recorded in `data/runtime/dashboard_actions.jsonl`.
+将 `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` 写入 `.env` 可启用看板白名单自愈与控制接口（默认 `false`），启用时必须配置非空 `XCLAW_DASHBOARD_TOKEN`，且每次写操作请求均须通过 `Authorization: Bearer` 头鉴权。所有动作执行结果都会脱敏记录至 `data/runtime/dashboard_actions.jsonl`。
 
-### L2 synthesis
+### L2 精读合成配置
 
-| `.env` variable | Default | Behavior |
+| `.env` 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `XCLAW_L2_STREAM_STRUCTURED` | `true` | Streams structured L2 responses. Set to `false` if your provider rejects streaming options. |
-| `XCLAW_L2_CONCURRENCY` | `2` | Limits simultaneous L2 cluster syntheses per run (1–8). |
-| `XCLAW_ARXIV_FULLTEXT_ENABLED` | `true` | Fetches sections for selected arXiv papers, trying arXiv HTML, ar5iv HTML, then up to 10 PDF pages if `pypdf` is installed. Uses the abstract when none yields enough text. |
-| `XCLAW_ARXIV_FULLTEXT_MAX_CHARS` | `16000` | Caps extracted paper text per item (2,000–40,000 characters). |
+| `XCLAW_L2_STREAM_STRUCTURED` | `true` | 流式输出结构化 L2 响应；若模型服务商不支持流式选项可设为 `false`。 |
+| `XCLAW_L2_CONCURRENCY` | `2` | 每次运行并行合成的 L2 聚类数上限（1–8）。 |
+| `XCLAW_ARXIV_FULLTEXT_ENABLED` | `true` | 为入选 arXiv 论文拉取正文分节，依次尝试 arXiv HTML、ar5iv HTML 以及（安装 `pypdf` 时）最多前 10 页 PDF；均不足时回退摘要。 |
+| `XCLAW_ARXIV_FULLTEXT_MAX_CHARS` | `16000` | 单篇论文抽取正文字符上限（2,000–40,000）。 |
 
-### Feishu bot
+### 飞书机器人
 
-Create `.env` from `.env.example`, fill in the Feishu app credentials and model settings, and follow the [Feishu setup](../README.md#feishu). Run `/bind` in the target chat to set the scheduled digest destination at runtime without editing `.env`. Use `/unbind` to remove the binding. `XCLAW_FEISHU_DEFAULT_CHAT_ID` takes precedence when set.
+从 `.env.example` 复制创建 `.env`，填入飞书应用凭据与模型配置，并按照 [飞书机器人配置说明](../README.md#飞书机器人与常用命令) 开启长连接模式。在目标飞书会话中发送 `/bind` 即可在运行时绑定定时简报推送目标（无需改 `.env`），发送 `/unbind` 可解除绑定；若配置了 `XCLAW_FEISHU_DEFAULT_CHAT_ID`，环境变量优先级更高。
 
-| Optional `.env` variable | Behavior |
+| 可选 `.env` 变量 | 说明 |
 | --- | --- |
-| `XCLAW_TAVILY_API_KEY`, `XCLAW_BOCHA_API_KEY` | Enable general web search. Xclaw tries Tavily first, then Bocha, then the zero-key arXiv, GitHub, and Hacker News fallback. |
-| `XCLAW_FEISHU_REPLY_PREFIX` | Sets the default prefix for bot text and cards. Use `/prefix <text>` to set a stored override, and `/prefix clear` to restore the environment default. |
-| `XCLAW_FEISHU_ADMIN_OPEN_IDS` | Comma-separated Feishu sender IDs, for example `ou_example1,ou_example2`. A populated list restricts binding, collection, weekly synthesis, profile and prefix updates, and source mutations to those senders. An empty list leaves these actions open to bot users. |
-| `XCLAW_VISION_BASE_URL` | OpenAI-compatible Vision API base URL. Defaults to `https://api.siliconflow.cn/v1`. |
-| `XCLAW_VISION_API_KEY` | Enables Feishu image QA. The bot sends the image and optional prompt to the configured Vision API. |
-| `XCLAW_VISION_MODEL` | Vision model ID. Defaults to `Qwen/Qwen3-VL-30B-A3B-Instruct`. |
-| `XCLAW_VAULT_GIT_REMOTE` | Optional remote URL for the independent Vault repository. With a blank remote, sync creates local commits only. |
-| `XCLAW_VAULT_GIT_BRANCH` | Vault branch for `xclaw sync-vault`. Defaults to `main`. |
+| `XCLAW_TAVILY_API_KEY`、`XCLAW_BOCHA_API_KEY` | 开启通用联网搜索。依次优先调用 Tavily（支持逗号分隔多 Key 轮询容灾）、Bocha，最终回退至零 Key 的 arXiv、GitHub 与 Hacker News 搜索。 |
+| `XCLAW_FEISHU_REPLY_PREFIX` | 机器人回复文本与卡片的默认前缀；可在群内用 `/prefix <文本>` 动态覆盖，用 `/prefix clear` 恢复默认。 |
+| `XCLAW_FEISHU_ADMIN_OPEN_IDS` | 逗号分隔的飞书管理员 `open_id` 列表（例如 `ou_example1,ou_example2`）。非空时，仅列表内成员可执行绑定、采集、周报、画像/前缀修改、信源增删与入库操作；留空则对所有机器人用户开放。 |
+| `XCLAW_VISION_BASE_URL` | OpenAI 兼容视觉模型接口地址，默认 `https://api.siliconflow.cn/v1`。 |
+| `XCLAW_VISION_API_KEY` | 启用图片理解问答（机器人会将用户图片及附言发送至视觉模型接口）。 |
+| `XCLAW_VISION_MODEL` | 视觉模型名称，默认 `Qwen/Qwen3-VL-30B-A3B-Instruct`。 |
+| `XCLAW_VAULT_GIT_REMOTE` | 独立 Obsidian Vault 仓库的远端地址；留空时仅在本地提交。 |
+| `XCLAW_VAULT_GIT_BRANCH` | `xclaw sync-vault` 同步的目标分支，默认 `main`。 |
 
-For `deepseek-flash`, the DeepSeek V4.1-Flash peak reference is **$0.30 per million cache-miss input tokens** and **$1.20 per million output tokens**. For each tier that uses that model, set the corresponding `XCLAW_L1_INPUT_USD_PER_MILLION` and `XCLAW_L1_OUTPUT_USD_PER_MILLION` variables, or their `XCLAW_L2_*` counterparts. Xclaw applies flat rates to reported usage. The dashboard sums estimated costs for priced traces and counts unpriced calls separately. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+对于 `deepseek-flash`，可参考 DeepSeek V4.1-Flash 峰值基准价 **每百万未命中缓存输入 Token \$0.30**、**每百万输出 Token \$1.20**，在对应层级设置 `XCLAW_L1_INPUT_USD_PER_MILLION`、`XCLAW_L1_OUTPUT_USD_PER_MILLION`（或 `XCLAW_L2_*`）。Xclaw 按上报用量乘以单价核算估算成本，看板会分别汇总已定价调用的成本与未定价调用数，详见 [DeepSeek 定价文档](https://api-docs.deepseek.com/quick_start/pricing/)。
 
 ```bash
 docker compose --profile feishu up -d
 docker compose --profile feishu logs --tail 100 bot
 ```
 
-Both services use the same image and host workspace. The bot runs Heartbeat, so use a single bot replica for the workspace. To apply changes to `.env`, rerun `up -d --force-recreate` with the same profiles. Use `docker compose --profile feishu config --quiet` to validate both services without printing resolved credentials.
+看板与机器人共享同一镜像和宿主机工作区。因机器人内置心跳调度器，同一工作区只应运行单个机器人实例。修改 `.env` 后，使用相同 Profile 执行 `up -d --force-recreate` 使其生效；可用 `docker compose --profile feishu config --quiet` 校验配置语法而不输出明文密钥。
 
-## QQ Official Bot (WebSocket)
+## QQ 官方机器人（WebSocket）
 
-1. Create a bot in the QQ Open Platform, enable QQ direct messages and group @mentions, and confirm that the app has WebSocket Gateway access. Copy its AppID and AppSecret into `XCLAW_QQ_APP_ID` and `XCLAW_QQ_APP_SECRET` in `.env`. Add the deployment host’s public egress IP to the production bot’s IP whitelist. For sandbox testing, set `XCLAW_QQ_SANDBOX=true` and configure the test accounts and groups in the platform console. [QQ Open Platform](https://q.qq.com/) · [Tencent setup guide](https://bot.q.qq.com/wiki/)
-2. Set `XCLAW_QQ_ADMIN_OPEN_IDS` to a comma-separated list of QQ sender open IDs to restrict admin commands. An empty list allows every QQ sender. `XCLAW_QQ_SANITIZE_URLS=true` defangs outgoing links by default. Set it to `false` if your bot’s URL configuration allows the links you send. [Tencent message API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)
-3. Start both channels from the same checkout.
+1. 在 [QQ 开放平台](https://q.qq.com/) 创建机器人，开启 QQ 单聊与群聊 `@` 消息能力，确认已开通 WebSocket Gateway 权限。将 AppID 与 AppSecret 填入 `.env` 的 `XCLAW_QQ_APP_ID` 与 `XCLAW_QQ_APP_SECRET`，并把部署主机公网出口 IP 加入正式环境 IP 白名单。沙箱联调时设置 `XCLAW_QQ_SANDBOX=true` 并在平台后台配置测试账号与测试群。参考 [腾讯官方接入文档](https://bot.q.qq.com/wiki/)。
+2. 设置 `XCLAW_QQ_ADMIN_OPEN_IDS`（逗号分隔的发送者 OpenID）限制管理命令权限；留空则对所有 QQ 用户开放。`XCLAW_QQ_SANITIZE_URLS=true` 默认对出站链接做安全转义，若机器人后台已配置域名白名单允许发链接可设为 `false`，详见 [腾讯消息 API 文档](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)。
+3. 在同一代码目录下同时启动双通道：
 
    ```bash
    docker compose --profile feishu --profile qq up -d --build
    docker compose --profile feishu --profile qq logs --tail 100 bot bot-qq
    ```
 
-Both channels use the same SQLite database and Obsidian Vault. Run `/bind` in each channel to set its own digest destination. Conversation history and personal memory still follow their chat and sender IDs. The Compose setup runs the collection Heartbeat in Feishu. For QQ-only local operation, install the QQ extra with `uv sync --extra qq --extra llm` and run `xclaw serve-qq`. Add `--with-heartbeat` to run collection on the QQ service. Tencent currently restricts proactive QQ messages, so scheduled QQ reminders and digest pushes may be rejected. Use `/digest` or `/runjob <ID>` in QQ to get the results as replies. [Tencent message API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)
+各通道共享同一份 SQLite 数据库与 Obsidian Vault；在各通道发送 `/bind` 可分别绑定各自的简报推送目标，对话历史与个人记忆均按会话与发送者隔离。上述分拆 Compose 模式由飞书服务承担心跳采集；若仅本地运行 QQ 通道，可执行 `uv sync --extra qq --extra llm` 并运行 `xclaw serve-qq`（追加 `--with-heartbeat` 开启采集）。受腾讯官方对 QQ 主动消息的限制，定时提醒或定时简报主动推送可能被拒，可随时在 QQ 中发送 `/digest` 或 `/runjob <ID>` 通过被动回复获取结果。
 
-## Single-process bot deployment
+## 单进程多通道机器人部署
 
-Run `xclaw serve-all` to auto-detect Feishu, QQ Official, and OneBot from `.env`. Use
-`--channels qq,onebot` to select a subset. The channels share one process, event loop, and
-embedding provider. Add `--with-heartbeat` to run one collection scheduler, which sends digests
-through the first active channel in this order: Feishu, QQ Official, OneBot.
+运行 `xclaw serve-all` 可根据 `.env` 自动检测并托管飞书、QQ 官方与 OneBot 通道（也可用 `--channels qq,onebot` 手动指定子集）。多通道共享同一进程、事件循环、`EmbeddingProvider` 与模型连接池；追加 `--with-heartbeat` 即可启用单一心跳调度器，并按「飞书 → QQ 官方 → OneBot」顺序通过首个活跃通道推送简报。
 
 ```bash
 docker compose --profile all up -d --build
 docker compose --profile all logs --tail 100 bot-all
 ```
 
-The `all` profile starts the dashboard and `bot-all` with Heartbeat enabled. Stop any existing
-standalone bot containers before switching profiles to avoid duplicate gateway sessions. When OneBot
-uses Compose-managed NapCat, include `-f docker-compose.yml -f deploy/docker-compose.napcat.yml`
-in the Compose commands. [NapCat setup](../deploy/README.md#napcat-onebot-v11)
+`all` Profile 会同时启动看板与启用心跳的 `bot-all`。切换前请先停止原有独立通道机器人容器，避免同一通道建立重复网关会话。若 OneBot 搭配 Compose 托管的 NapCat，请在命令中附带 `-f docker-compose.yml -f deploy/docker-compose.napcat.yml`，参见 [NapCat OneBot v11](../deploy/README.md#napcat-onebot-v11)。
 
-## 阿里云上海 ECS + 宝塔面板（Baota Panel）
+## 阿里云上海 ECS + 宝塔面板
 
-### Upload and start the Compose project
+### 上传代码并启动 Compose 项目
 
-1. On the Shanghai ECS instance, install Docker and the Compose plugin through 宝塔面板 or the host package manager. Clone the repository into a directory such as `/opt/xclaw`, or upload the repository and extract it there. Keep `Dockerfile`, `docker-compose.yml`, `pyproject.toml`, `uv.lock`, `README.md`, `src/`, `config/` and `evals/` together.
-2. From the checkout, provision the Linux directories as above. Copy `.env.example` to `.env` and restrict the file to the deployment account, for example with `chmod 600 .env`. Generate a value with `openssl rand -hex 32` and set `XCLAW_DASHBOARD_TOKEN` in `.env`. Enter the token in the dashboard after opening it.
-3. In 宝塔 **Docker → 容器编排**, use a project directory that contains the checkout. If the panel creates its own project directory when you paste the Compose YAML, place the checkout files and `.env` in that directory before starting, so the build context and relative mounts resolve correctly. Alternatively run `docker compose up -d` from the checkout in the ECS terminal and inspect the containers in 宝塔 **Docker → 容器**. Use the terminal for `docker compose --profile feishu up -d` if your panel does not expose profile selection. [宝塔容器编排](https://docs.bt.cn/user-guide/docker/compose)
-4. Verify these bind mounts in the Docker Manager.
+1. 在上海 ECS 实例上通过宝塔面板或系统包管理器安装 Docker 与 Docker Compose 插件。将仓库克隆或解压至 `/opt/xclaw` 等目录，确保 `Dockerfile`、`docker-compose.yml`、`pyproject.toml`、`uv.lock`、`README.md`、`src/`、`config/` 与 `evals/` 完整位于同一目录。
+2. 在项目根目录按前文方式初始化 `data/`、`vault/` 权限；复制 `.env.example` 为 `.env` 并收紧文件权限（`chmod 600 .env`）；用 `openssl rand -hex 32` 生成强密钥填入 `XCLAW_DASHBOARD_TOKEN`，打开看板后在右上角填入该 Token 连接。
+3. 在宝塔 **Docker → 容器编排** 中指向包含仓库文件的项目目录（若面板新建独立目录存放 Compose YAML，请先将代码与 `.env` 同步放入该目录以保证构建上下文与相对挂载路径正确）；也可以直接在 ECS 终端运行 `docker compose --profile all up -d` 并在宝塔 **Docker → 容器** 中查看状态，参考 [宝塔容器编排文档](https://docs.bt.cn/user-guide/docker/compose)。
+4. 在容器管理中确认以下挂载映射：
 
-   | Host path | Container path | Access |
+   | 宿主机路径 | 容器内路径 | 权限说明 |
    | --- | --- | --- |
-   | `./data` | `/app/data` | Read/write, including SQLite WAL and checkpoints |
-   | `./vault` | `/app/vault` | Read/write, including Markdown notes and digests |
-   | `./config` | `/app/config` | Read-only |
+   | `./data` | `/app/data` | 读写（含 SQLite 数据库、WAL 与检查点） |
+   | `./vault` | `/app/vault` | 读写（含 Markdown 精读笔记与简报） |
+   | `./config` | `/app/config` | 只读 |
 
-Python and dependencies live inside the image, leaving Baota's system Python alone. SQLite and the Markdown Vault provide storage with zero MySQL or Milvus services. Use a host-local filesystem for the SQLite workspace. [SQLite WAL documentation](https://sqlite.org/wal.html)
+Python 运行时与全部依赖均封装在容器镜像内，不干扰宝塔宿主机 Python 环境；存储完全由 SQLite 与本地 Markdown Vault 承担，无需额外部署 MySQL 或向量数据库。SQLite 工作区务必置于宿主机本地文件系统，详见 [SQLite WAL 文档](https://sqlite.org/wal.html)。
 
-### Verify the deployment
+### 验证部署
 
-From the project root, run `docker compose --profile feishu ps` and `docker compose --profile feishu logs --tail 100 bot` to check dashboard health and the Feishu WebSocket connection. With a dashboard token configured, check Overview for vector coverage and priced traces and open Jobs to verify schedule metadata. `/api/jobs` requires the token and masks chat IDs, redacts matching private titles, and omits reminder bodies and watch queries.
+在项目根目录执行 `docker compose --profile all ps` 与 `docker compose --profile all logs --tail 100 bot-all` 检查看板健康状态与机器人连接日志。配置 `XCLAW_DASHBOARD_TOKEN` 后，在看板中查看总览页的向量覆盖率与已定价调用，并打开 Scheduled Jobs 页面核对日程归属与详情；`/api/jobs` 强制 Bearer Token 鉴权，列表自动脱敏会话 ID 与敏感标题，且不返回正文内容。
 
-On December 4, 2026, live ECS checks confirmed the dashboard healthy and the bot connected after a Compose rollout. Pipeline records cover more than 24 hours. The workspace had 36 synthesized notes, 8 digests including a 7-day weekly synthesis, and 646/646 embedded searchable chunks (100% coverage). A successful Qwen3-VL trace and a live Tavily query confirmed both integrations. The dashboard's priced trace subtotal was about $0.084 USD.
+### 通过 SSH 隧道私网访问
 
-### Private access by SSH
-
-Keep port 8000 closed in the ECS security group. Forward it from your workstation and keep the SSH session open.
+保持 ECS 安全组关闭 8000 端口，在本地工作站通过 SSH 端口转发访问：
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes -L 8000:127.0.0.1:8000 user@ecs-host
 ```
 
-Open the forwarded dashboard at [http://127.0.0.1:8000](http://127.0.0.1:8000) and enter the dashboard token. If the workstation already uses port 8000, change the first port in `-L` and open that local port.
+保持 SSH 会话运行，在本地浏览器打开 [http://127.0.0.1:8000](http://127.0.0.1:8000) 并填入 Dashboard Token。若本机 8000 端口已被占用，可修改 `-L` 前半段的本地端口。
 
-### HTTPS access with Baota Nginx and Basic Auth
+### 通过 Tailscale 远程与手机访问看板
 
-Complete the applicable ICP filing before exposing a website from the Shanghai instance. Use a dedicated domain and enable HTTPS in 宝塔 **网站 → 反向代理**. Point the upstream at `http://127.0.0.1:8000`. Keep port 8000 loopback-only and use the HTTPS listener for browser access. [Alibaba Cloud ICP guidance](https://www.alibabacloud.com/help/en/dns/icp-and-dns) · [宝塔反向代理](https://docs.bt.cn/user-guide/site/reverse-proxy/)
+推荐使用 `tailscale serve --bg http://127.0.0.1:8000` 为仅 Tailnet 可达的看板自动签发私网 HTTPS 证书，无需公网暴露 8000 端口、无需域名备案。
 
-Create an Nginx-readable password file outside the site root with `htpasswd -c /www/server/panel/vhost/xclaw.htpasswd operator` using your OS's `htpasswd` utility. Use `-c` only to create the file. In the panel's site configuration, edit the generated root location and add the API location in the same HTTPS server block. Keep proxy caching disabled for both locations.
+为保证**手机 4G/5G 网络下也能秒开看板**，请注意以下两项优化：
+
+1. **在阿里云 ECS 安全组放行入站 `UDP 41641`（最关键）**：
+   - 桌面端通常处于圆锥 NAT 下，可与 ECS 双向打洞直连（延迟约 30ms）；但国内手机蜂窝网络多为对称 NAT（Hard NAT），若阿里云安全组拦截外部主动发往 ECS `UDP 41641` 的数据包，手机端会无法直连而被迫回退至海外 DERP 中继（如 `lax` 洛杉矶，单次往返延迟高达 `330ms–2,300ms`）。
+   - 在阿里云控制台 → ECS 安全组 → 入方向添加规则：**协议 `UDP`、端口范围 `41641/41641`、授权对象 `0.0.0.0/0`**。Tailscale 底层基于 WireGuard 公钥认证，未授权 UDP 包会被直接静默丢弃，不会暴露任何明文服务。
+   - 放行后可在 ECS 上执行 `tailscale ping <手机主机名>` 验证已切换为 `via <IP>:<port>` 直连而非 `via DERP(...)`。
+2. **看板内置 HTTP 传输加速**：
+   - 看板服务端已默认开启全量 GZip 压缩（首页 HTML 压缩约 74%，`/api/snapshot` 等 JSON 接口压缩约 75%–82%）、静态首页 `ETag` + `304 Not Modified` 条件协商（`/api/*` 仍严格保持 `Cache-Control: no-store`），以及首屏单请求合并与前端视图内存缓存，即使在弱网或中继环境下也能显著缩短首屏与切页等待时间。
+
+### 使用宝塔 Nginx 与 Basic Auth 暴露 HTTPS
+
+若需通过公网域名从上海 ECS 对外提供访问，请先完成相应的 ICP 备案。在宝塔 **网站 → 反向代理** 中为独立域名开启 HTTPS 并将上游指向 `http://127.0.0.1:8000`，同时保持 8000 端口仅监听回环地址。参考 [阿里云备案指南](https://www.alibabacloud.com/help/en/dns/icp-and-dns) · [宝塔反向代理文档](https://docs.bt.cn/user-guide/site/reverse-proxy/)。
+
+使用系统 `htpasswd` 在网站根目录之外创建 Nginx 可读的密码文件：`htpasswd -c /www/server/panel/vhost/xclaw.htpasswd operator`（仅首次创建时带 `-c`）。在宝塔站点配置的同一 HTTPS `server` 块中配置根路径与 `/api/` 转发，并对两处均关闭代理缓存：
 
 ```nginx
 location / {
@@ -148,62 +153,62 @@ location ^~ /api/ {
 }
 ```
 
-The browser uses Basic Auth for the dashboard page. The page's API requests carry a Bearer token in the same `Authorization` header, so the API location delegates authentication to Xclaw. Keep `XCLAW_DASHBOARD_TOKEN` nonempty for this configuration. Check the Nginx configuration, reload it in Baota, then verify that the root challenges for Basic Auth and `/api/overview` returns HTTP 401 without a token. After both credentials are entered, the dashboard should populate. Use the token form or Bearer header to keep the token out of URLs. [Nginx Basic Auth](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) · [Nginx proxy headers](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header)
+浏览器访问页面时使用 Basic Auth，页面内发出的 `/api/` 请求在 `Authorization` 头携带 Bearer Token 并交由 Xclaw 自身鉴权（务必配置非空 `XCLAW_DASHBOARD_TOKEN`）。重载 Nginx 后验证根路径弹出 Basic Auth、无 Token 访问 `/api/overview` 返回 HTTP 401，两重凭据通过后看板即可正常加载；请始终通过页面表单或 Bearer 请求头传递 Token，切勿将 Token 放入 URL。参考 [Nginx Basic Auth](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) · [Nginx proxy_set_header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header)。
 
-### Outbound connectivity from Mainland China
+### 中国大陆环境出网与镜像源配置
 
-If PyPI downloads stall on your ECS host, add `PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/` to `.env` and run `docker compose up -d --build`. The mirror serves both the `pip` install of uv and the locked downloads during `uv sync`. For a one-off build, run `docker compose build --build-arg PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ dashboard` before starting the services. Other mirrors need to preserve PyPI's artifact paths under a `packages/` directory alongside their `simple/` index.
+若在 ECS 构建镜像时 PyPI 下载缓慢，可在 `.env` 中设置 `PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/` 后执行 `docker compose up -d --build`（会同时用于安装 `uv` 与 `uv sync` 依赖）；单次构建也可通过 `docker compose build --build-arg PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ dashboard` 传入。如改用其他镜像源，需确保其在 `simple/` 旁保留标准的 `packages/` 路径结构。
 
-Test the actual source endpoints from the ECS node. If selected external HTTPS sources need a proxy, supply a container-reachable proxy address in `.env` and bypass it for domestic providers.
+若部分海外 HTTPS 信息源需要代理，请在 `.env` 中配置容器可达的代理地址，并将国内服务商列入 `NO_PROXY` 直连：
 
 ```dotenv
 HTTPS_PROXY=http://proxy.internal.example:3128
 NO_PROXY=localhost,127.0.0.1,feishu.cn,.feishu.cn,larksuite.com,.larksuite.com,api.deepseek.com,dashscope.aliyuncs.com,api.siliconflow.cn
 ```
 
-Include the actual hosts in your configured L1, L2 and embedding base URLs and the Feishu SDK's assigned WebSocket hostname if it falls outside those suffixes. For an HTTP source that needs the proxy, set `HTTP_PROXY` as well. Recreate the enabled services and inspect collection and bot logs. Runtime environment variables apply inside Xclaw containers. Configure Docker's pull/build connectivity separately if the base image or Python packages are unreachable. [HTTPX proxy variables](https://www.python-httpx.org/environment_variables/)
+请将实际使用的 L1/L2/Embedding 接口域名（以及飞书 SDK 分配的 WebSocket 主机名，如有需要）纳入 `NO_PROXY`；如有 HTTP 源需走代理，可同时设置 `HTTP_PROXY`。修改后重建对应容器并查看采集与机器人日志。上述环境变量作用于容器运行期，Docker 镜像拉取/构建代理需单独配置，详见 [HTTPX 代理环境变量文档](https://www.python-httpx.org/environment_variables/)。
 
-## Back up and restore SQLite and the Vault
+## 备份与恢复 SQLite 与 Vault
 
-Run the online backup from the Compose project directory while the services are up.
+服务运行期间可在 Compose 项目目录直接执行在线热备：
 
 ```bash
 docker compose exec -T dashboard xclaw backup --keep 7
 ```
 
-On a local install, run `uv run --no-sync xclaw backup --keep 7`. The CLI takes a WAL-safe snapshot with SQLite's Backup API, runs `PRAGMA quick_check`, and archives that snapshot with the Vault. The default destination is `data/backups/`, with the latest seven archives retained. Use `--output-dir` to choose another writable location. Quiesce workspace writers first if you need SQLite and Vault contents from the same point in time.
+本地安装可执行 `uv run --no-sync xclaw backup --keep 7`。命令通过 SQLite Backup API 生成 WAL 一致性快照、执行 `PRAGMA quick_check` 校验，并与 Vault 一并打包至 `data/backups/`（默认保留最近 7 份，可通过 `--output-dir` 指定目录）。如需严格要求 SQLite 与 Vault 处于同一时刻点，可先暂停写入进程。
 
-Completed heartbeat and digest runs prune checkpoints older than `XCLAW_CHECKPOINT_RETENTION_DAYS` (14 days) and traces older than `XCLAW_TRACE_RETENTION_DAYS` (90 days). Active runs retain their telemetry, and the latest resumable run retains its checkpoints. Set either retention period to `0` to disable its pruning. `xclaw backup` also prunes before snapshotting, with `--no-prune` available for a single backup.
+每次完成心跳或简报任务后，系统会自动清理超过 `XCLAW_CHECKPOINT_RETENTION_DAYS`（默认 14 天）的检查点与超过 `XCLAW_TRACE_RETENTION_DAYS`（默认 90 天）的链路记录；活跃运行与最新可续跑任务的检查点会被保留，设为 `0` 可关闭自动清理。`xclaw backup` 默认也会在快照前执行一次清理（可加 `--no-prune` 跳过）。
 
-For off-site disaster recovery, run the CLI from a host with Git, OpenSSL with PBKDF2 support, and access to a dedicated backup branch. Set the following values in the local `.env` and supply a strong `XCLAW_BACKUP_PASSPHRASE`. Keep the passphrase in a separate recovery location.
+如需异地加密灾备，请在安装了 Git 与支持 PBKDF2 的 OpenSSL 的宿主机上配置专用备份分支，并在 `.env` 中设置强口令 `XCLAW_BACKUP_PASSPHRASE`（务必在独立位置留存恢复口令）：
 
 ```dotenv
 XCLAW_BACKUP_GIT_REMOTE=git@example.com:owner/vault.git
 XCLAW_BACKUP_GIT_BRANCH=backup
 ```
 
-`xclaw sync-backup` uploads the latest local archive. Add `--archive` to select another archive, or `--dry-run` to prepare the Git snapshot without pushing. Use `xclaw backup --sync-offsite` to upload immediately after creating an archive. Each upload force-replaces the dedicated branch with a single root commit containing the encrypted archive and its SHA-256 checksums.
+`xclaw sync-backup` 会加密推送最新本地归档（支持 `--archive` 指定文件、`--dry-run` 仅生成本地快照不推送）；`xclaw backup --sync-offsite` 则在本地备份完成后立即上传。每次推送都会以单个根提交覆盖备份分支，包含加密归档及 SHA-256 校验清单。
 
-To recover the off-site archive, clone the backup branch and run the following from the Xclaw workspace with the original passphrase configured. Compare the printed SHA-256 with `plaintext_sha256` in the cloned `manifest.json` before restoring.
+恢复异地备份时，先克隆备份分支，再在配置了原口令的 Xclaw 工作区解密，并核对解密输出的 SHA-256 与清单 `manifest.json` 中的 `plaintext_sha256` 一致（也可附加 `--manifest recovery/manifest.json` 自动校验）：
 
 ```bash
 git clone --branch backup --single-branch git@example.com:owner/vault.git recovery
 xclaw decrypt-backup recovery/xclaw-backup.tar.gz.enc -o recovered.tar.gz
 ```
 
-To restore, stop all workspace processes and move the existing `data/` and `vault/` aside as a rollback copy. Extract the archive at the project root so the snapshot lands at `data/xclaw.db` with no stale WAL sidecars. Restore directory ownership and permissions, run `sqlite3 data/xclaw.db 'PRAGMA quick_check;'`, and restart with the usual Compose profiles. Confirm notes and a known run are visible. Keep a separate protected copy of configuration and credentials. [SQLite Backup API](https://www.sqlite.org/backup.html)
+实际还原前请先停止所有工作区进程，将现有 `data/` 与 `vault/` 移走留作回滚副本；在项目根目录解压归档使数据库落位在 `data/xclaw.db`（确保无陈旧 `-wal`/`-shm` 文件残留），恢复目录属主权限，运行 `sqlite3 data/xclaw.db 'PRAGMA quick_check;'` 验证完整后按原 Profile 启动服务并核对笔记与历史记录。配置文件与凭据请单独加密留存，参考 [SQLite Backup API 文档](https://www.sqlite.org/backup.html)。
 
-## Schedule a weekly Feishu report
+## 定时推送飞书周报
 
-Configure the L2 provider and Feishu app credentials. Set the destination with `/bind` or `XCLAW_FEISHU_DEFAULT_CHAT_ID`. This crontab entry runs every Monday at 09:00 in the scheduler's local time. Use Asia/Shanghai as the scheduler timezone for 09:00 Beijing time. Run it under a host account with Docker access and adjust the project path if needed.
+配置好 L2 模型与飞书应用凭据并通过 `/bind` 或 `XCLAW_FEISHU_DEFAULT_CHAT_ID` 指定推送会话后，可在具备 Docker 权限的宿主机账号 crontab 中添加如下条目（按宿主机时区每周一 09:00 运行，北京时间请使用 `Asia/Shanghai`）：
 
 ```cron
 0 9 * * 1 cd /opt/xclaw && docker compose exec -T dashboard xclaw weekly --days 7 --push-feishu
 ```
 
-## Sync the Obsidian Vault with Git
+## 通过 Git 同步 Obsidian Vault
 
-Run on the host or a local workstation with Git, uv, and write access to the Vault. The slim Compose image intentionally omits `git`. Set `XCLAW_VAULT_DIR` if the Vault is outside the checkout's default `vault/`. Configure `XCLAW_VAULT_GIT_REMOTE` and make the remote accessible to the account running the command.
+请在安装了 Git、uv 且对 Vault 具备写权限的宿主机或工作站执行（轻量运行时镜像刻意不包含 `git`）。若 Vault 不在默认 `./vault/`，请设置 `XCLAW_VAULT_DIR`，并配置好当前账号可推送的 `XCLAW_VAULT_GIT_REMOTE`：
 
 ```bash
 uv sync --frozen
@@ -211,4 +216,4 @@ uv run --no-sync xclaw sync-vault --dry-run
 uv run --no-sync xclaw sync-vault
 ```
 
-The command initializes the Vault's own Git repository on first use, including on a dry run. Use `--dry-run` to count changes before committing or pushing. A regular sync commits Vault changes and pushes when a remote is configured. Its scope is the Vault directory.
+首次运行（包括 `--dry-run`）会自动在 Vault 目录内初始化独立 Git 仓库；`--dry-run` 仅统计变更而不提交推送，常规运行会自动提交并推送至远端分支，作用范围严格限定在 Vault 目录内。

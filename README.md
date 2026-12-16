@@ -133,7 +133,7 @@ uv run --no-sync xclaw chat
 
 ### Docker Compose 部署
 
-先准备好可写的 `data/` 与 `vault/` 目录（挂载权限、代理、定时任务与加密异地同步参见 [部署指南](docs/deploy.md#local-docker-compose)）：
+先准备好可写的 `data/` 与 `vault/` 目录（挂载权限、代理、定时任务与加密异地同步参见 [部署指南](docs/deploy.md#本地-docker-compose)）：
 
 ```bash
 # 仅启动看板（监听 127.0.0.1:8000）

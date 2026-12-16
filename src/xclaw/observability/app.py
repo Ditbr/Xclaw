@@ -1,7 +1,9 @@
 """HTTP views and opt-in remediation for an initialized Xclaw workspace."""
 
 import asyncio
+import gzip
 import logging
+import re
 from base64 import b64encode
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
@@ -13,8 +15,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, field_validator
+from starlette._utils import get_route_path
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from xclaw.config import Settings
 from xclaw.llm.embeddings import configured_embeddings
@@ -47,6 +53,43 @@ from xclaw.storage.retrieval import HybridRetriever
 Limit = Annotated[int, Query(ge=1, le=500)]
 WatchJobID = Annotated[int, PathParam(ge=1)]
 logger = logging.getLogger(__name__)
+
+
+def _accepts_gzip(headers: Headers) -> bool:
+    weights: dict[str, float] = {}
+    for entry in ",".join(headers.getlist("accept-encoding")).lower().split(","):
+        coding, separator, parameter = entry.partition(";")
+        coding = coding.strip()
+        if coding not in {"gzip", "*"}:
+            continue
+        weight = 1.0
+        if separator:
+            name, _, value = parameter.partition("=")
+            value = value.strip()
+            weight = (
+                float(value)
+                if name.strip() == "q" and re.fullmatch(r"0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?", value)
+                else 0.0
+            )
+        weights[coding] = max(weight, weights.get(coding, 0.0))
+    return weights.get("gzip", weights.get("*", 0.0)) > 0
+
+
+def _api_gzip(app: ASGIApp) -> ASGIApp:
+    compressed = GZipMiddleware(app, minimum_size=500, compresslevel=6)
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and get_route_path(scope).startswith("/api/"):
+            headers = Headers(scope=scope)
+            if _accepts_gzip(headers):
+                # Starlette checks for a literal gzip token without parsing weights.
+                negotiated = headers.mutablecopy()
+                negotiated["Accept-Encoding"] = "gzip"
+                await compressed({**scope, "headers": negotiated.raw}, receive, send)
+                return
+        await app(scope, receive, send)
+
+    return dispatch
 
 
 class _InlineScripts(HTMLParser):
@@ -123,6 +166,12 @@ def create_dashboard_app(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
     )
     page = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+    page_bytes = page.encode("utf-8")
+    page_gzip = gzip.compress(page_bytes, compresslevel=6)
+    page_etag = f'"{sha256(page_bytes).hexdigest()[:24]}"'
+    page_headers = {
+        "ETag": page_etag, "Vary": "Accept-Encoding", "Cache-Control": "private, no-cache",
+    }
     scripts = _InlineScripts()
     scripts.feed(page)
     scripts.close()
@@ -149,24 +198,54 @@ def create_dashboard_app(
             raise HTTPException(403, reason)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
+    app.add_middleware(_api_gzip)
 
-    @app.middleware("http")
-    async def private_response(request, call_next):
-        response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = (
+    security_headers = {
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": (
             f"default-src 'none'; script-src {script_sources}; style-src 'unsafe-inline'; "
             "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
             "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-        )
+        ),
+    }
+
+    def protect_response(request: Request, response: Response) -> Response:
+        path = get_route_path(request.scope)
+        if not (
+            path == "/" and request.method == "GET" and response.status_code in (200, 304)
+            and "Cache-Control" in response.headers
+        ):
+            response.headers["Cache-Control"] = "no-store"
+        if path.startswith("/api/"):
+            vary = response.headers.get("Vary", "").lower().split(",")
+            if not any(value.strip() in {"accept-encoding", "*"} for value in vary):
+                response.headers.add_vary_header("Accept-Encoding")
+        response.headers.update(security_headers)
         return response
 
+    @app.middleware("http")
+    async def private_response(request, call_next):
+        return protect_response(request, await call_next(request))
+
+    @app.exception_handler(500)
+    async def internal_error(request: Request, _error: Exception) -> Response:
+        response = PlainTextResponse("Internal Server Error", status_code=500)
+        return protect_response(request, response)
+
     @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        return page
+    async def index(request: Request) -> Response:
+        validators = ",".join(request.headers.getlist("if-none-match"))
+        tags = re.findall(r'(?:^|,)[ \t]*(\*|(?:W/)?"[^"]*")[ \t]*(?=,|$)', validators)
+        if any(tag == "*" or tag.removeprefix("W/") == page_etag for tag in tags):
+            return Response(status_code=304, headers=page_headers)
+        if _accepts_gzip(request.headers):
+            return Response(
+                page_gzip, media_type="text/html; charset=utf-8",
+                headers={**page_headers, "Content-Encoding": "gzip"},
+            )
+        return Response(page_bytes, media_type="text/html; charset=utf-8", headers=page_headers)
 
     @api.get("/actions")
     async def actions():
@@ -375,6 +454,7 @@ def create_dashboard_app(
             "generated_at": now.isoformat(),
             "overview": queries.overview(db, settings.embed_model),
             "bots": bot_data,
+            "bot_controls": bot_controls(),
             "hardware": hardware_data,
             "analytics": llm_data,
             "diagnostics": diagnostics_data,

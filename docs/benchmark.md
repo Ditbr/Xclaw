@@ -1,179 +1,179 @@
-# Xclaw benchmark
+# Xclaw 评测基准报告
 
-**Offline deterministic benchmark.** Fictional fixtures and local providers. Metrics and token estimates are reproducible. Wall-clock timings vary by machine. API spend was $0. No live benchmark was run.
+**确定性离线基准评测。** 使用虚构固件数据与本地确定性模拟 Provider，全部指标与 Token 估算完全可复现；实际墙钟耗时随宿主机性能变化，API 费用为 \$0（未调用真实在线接口）。真实语料在线评测详见文末「[真实生产语料在线 RAG 评测](#真实生产语料在线-rag-评测真实模型--llm-as-a-judge)」。
 
-## Track A — Triage funnel
+## Track A — 情报筛选漏斗（Triage Funnel）
 
-120 reports. L0 semantic clustering enabled. L0 merged 26, L1 filtered 59, and 0 reports failed scoring.
+共 120 篇原始报告，开启 L0 语义聚类去重。L0 合并 26 篇重复报告，L1 粗筛过滤 59 篇低相关报告，0 篇评分失败。
 
-| Metric | All to L2 | L0 + L1 + selected L2 |
+| 指标 | 全量直通 L2（基线） | L0 + L1 + 入选 L2 |
 | --- | ---: | ---: |
-| Duplicate pairwise precision | 0.0% | 88.2% |
-| Duplicate pairwise recall | 0.0% | 100.0% |
-| Duplicate pairwise f1 | 0.0% | 93.8% |
-| High-value event precision | 36.8% | 94.3% |
-| High-value event recall | 100.0% | 94.3% |
-| High-value event f1 | 53.8% | 94.3% |
-| High-value item precision | 50.0% | 94.3% |
-| High-value item recall | 100.0% | 55.0% |
-| High-value item f1 | 66.7% | 69.5% |
-| Noise rejection | 0.0% | 96.7% |
-| Reports sent to L2 | 120 | 35 |
-| L0/L1 tokens | 0 | 36,736 |
-| Estimated L2 input tokens | 68,637 | 20,461 |
-| Estimated L2 output tokens | 60,000 | 17,500 |
-| Total tokens | 128,637 | 74,697 |
-| Known cost subtotal (USD) | 0.000000 | 0.000000 |
-| Unpriced calls (including projected L2) | 0 | 0 |
-| Token reduction | — | **41.9319%** |
-| Cost reduction | — | — |
-| Wall time through L2 selection (ms) | — | 310.9 |
+| 重复对精确率（Duplicate pairwise precision） | 0.0% | 88.2% |
+| 重复对召回率（Duplicate pairwise recall） | 0.0% | 100.0% |
+| 重复对 F1（Duplicate pairwise F1） | 0.0% | 93.8% |
+| 高价值事件精确率（High-value event precision） | 36.8% | 94.3% |
+| 高价值事件召回率（High-value event recall） | 100.0% | 94.3% |
+| 高价值事件 F1（High-value event F1） | 53.8% | 94.3% |
+| 高价值条目精确率（High-value item precision） | 50.0% | 94.3% |
+| 高价值条目召回率（High-value item recall） | 100.0% | 55.0% |
+| 高价值条目 F1（High-value item F1） | 66.7% | 69.5% |
+| 噪声拦截率（Noise rejection） | 0.0% | 96.7% |
+| 进入 L2 的报告数 | 120 | 35 |
+| L0/L1 消耗 Token | 0 | 36,736 |
+| 预计 L2 输入 Token | 68,637 | 20,461 |
+| 预计 L2 输出 Token | 60,000 | 17,500 |
+| 总 Token 消耗 | 128,637 | 74,697 |
+| 已知成本小计（USD） | 0.000000 | 0.000000 |
+| 未定价调用数（含预计 L2） | 0 | 0 |
+| Token 降幅 | — | **41.9319%** |
+| 成本降幅 | — | — |
+| 截至 L2 入选的墙钟耗时（ms） | — | 310.9 |
 
-High-value event recall credits any selected report covering a relevant event. Item recall shows how many individual reports survived. Borderline items count as noise. Baseline assigns a singleton to every report. The funnel uses the fixture profile and one batch sized to the sample, so the production per-run L2 cap does not truncate the comparison.
+说明：高价值事件召回率只要同一事件至少有一篇代表报告入选即计入命中；条目召回率衡量单篇报告的留存比例；边界样本按噪声统计。基线为每篇报告单独成簇。为避免生产环境单次 L2 上限截断对比，漏斗评测采用固件画像与覆盖全样本的单批次配置。
 
-L2 projections count a 500-token prompt allowance plus the item metadata estimate and a 500-token output allowance per call. L2 calls, context/history lookup, and L2 wall time are outside this run. Live L0/L1 tokens use reported usage when available. Offline provider tokens use one token per four UTF-8 bytes, rounded up with message overhead. A cost subtotal can be incomplete when pricing or usage is missing.
+L2 预计消耗按每次调用 500 Token 提示词预算 + 条目元数据估算 + 500 Token 输出预算计算，不包含实际 L2 请求、历史上下文查询与 L2 墙钟耗时。在线模式下 L0/L1 采用接口上报用量，离线模拟 Provider 按每 4 字节 UTF-8 折合 1 Token（向上取整并叠加消息开销）估算。
 
-### Bad cases
+### 坏例分析（Bad Cases）
 
-**Missed high-value events (2)**
+**漏召回的高价值事件（2 篇）**
 
-- triage-029 · VaultPrune preserves memory sources across summary rebuilds — Outside the profile topics
-- triage-044 · ScopeLock: Session-local preferences for agent memory — Merged into another representative
+- `triage-029` · VaultPrune preserves memory sources across summary rebuilds — 判定超出当前画像核心主题
+- `triage-044` · ScopeLock: Session-local preferences for agent memory — 聚类时合并入另一篇代表报告
 
-**Non-relevant reports sent to L2 (2)**
+**误送入 L2 的非相关报告（2 篇）**
 
-- triage-120 · MCP tool routing sample app adds a second weather endpoint — Core topic with a reported integration test
-- triage-072 · Vector retrieval optimization for game collision meshes — Core topic with a reported benchmark
+- `triage-120` · MCP tool routing sample app adds a second weather endpoint — 命中核心关键词且包含集成测试描述
+- `triage-072` · Vector retrieval optimization for game collision meshes — 命中向量检索关键词且附带基准测试数据
 
-## Track B — Knowledge-base RAG
+## Track B — 知识库 RAG（离线基准）
 
-45 questions, 20 indexed chunks, retrieval clock frozen at 2025-08-29.
+共 45 道评测题、20 个已索引分块，检索参考时钟冻结在 `2025-08-29`。
 
-Single-hop strategies use the same keyword rewrite and return up to five distinct notes. Agentic RAG can fetch five notes per query and use up to ten for synthesis over two hops. Full-evidence recall uses the evidence passed to synthesis. Full evidence @5 controls for that larger budget. MRR uses the first gold rank in the available list.
+单跳策略共享相同的关键词改写并最多返回 5 篇不同笔记；Agentic 多跳 RAG 每次查询最多拉取 5 篇、两跳合计最多使用 10 篇证据参与合成。「全证据召回（Full evidence）」按送入合成阶段的证据统计，「全证据 @5」则在同一 top-5 预算下做公平对比；MRR 按候选列表中首个标准答案笔记的倒数排名计算。
 
-Citation precision is the mean share of distinct cited IDs present in the evidence. A citation-free answer scores zero on both citation metrics. The zero-hallucination citation metric requires at least one verified ID and no invalid IDs. Key-fact coverage uses normalized phrase matches and measures a different property from citation validity.
+「引用精确率（Citation precision）」为答案中不同引用 ID 存在于检索证据中的平均比例，无引用答案在两项引用指标上均计 0 分；「零幻觉引用（Zero-hallucination citations）」要求至少包含 1 个已验证 ID 且不含任何无效 ID；「关键事实覆盖率（Key-fact coverage）」基于归一化短语匹配，衡量答案信息完整度，与引用合法性相互独立。
 
-Offline citation repair ran 10 times. The stub injects invalid IDs on a deterministic subset of initial agentic drafts. The answer scorer uses only the final draft.
+离线引用校验修复共触发 10 次（模拟桩会在确定性子集的初始 Agentic 草稿中故意注入无效引用 ID，最终评分仅统计修复后的终稿）。
 
-### Overall
+### 总体对比（45 题）
 
-| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| 策略 | 题数 | Recall@5 | MRR | 全证据召回 | 全证据 @5 | 引用精确率 | 零幻觉引用 | 关键事实覆盖率 | 平均跳数 | 平均耗时 (ms) | 平均 Token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Naive Vector RAG | 45 | 99.3% | 0.926 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.3 | 1,001 |
 | BM25 Only | 45 | 98.1% | 0.919 | 93.3% | 93.3% | 100.0% | 100.0% | 71.1% | 1.00 | 2.8 | 802 |
-| Hybrid (RRF + Time Decay) | 45 | 98.9% | 0.876 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.8 | 1,000 |
-| Agentic Multi-hop RAG | 45 | 99.3% | 0.876 | 100.0% | 96.7% | 100.0% | 100.0% | 71.1% | 1.67 | 10.3 | 2,934 |
+| Hybrid（RRF + 时间衰减） | 45 | 98.9% | 0.876 | 96.7% | 96.7% | 100.0% | 100.0% | 71.1% | 1.00 | 4.8 | 1,000 |
+| Agentic 多跳 RAG | 45 | 99.3% | 0.876 | 100.0% | 96.7% | 100.0% | 100.0% | 71.1% | 1.67 | 10.3 | 2,934 |
 
-### Single hop
+### 单跳题（Single hop，15 题）
 
-| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| 策略 | 题数 | Recall@5 | MRR | 全证据召回 | 全证据 @5 | 引用精确率 | 零幻觉引用 | 关键事实覆盖率 | 平均跳数 | 平均耗时 (ms) | 平均 Token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Naive Vector RAG | 15 | 100.0% | 0.811 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.2 | 955 |
 | BM25 Only | 15 | 100.0% | 0.833 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 2.6 | 635 |
-| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.8 | 960 |
-| Agentic Multi-hop RAG | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 7.0 | 2,260 |
+| Hybrid（RRF + 时间衰减） | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 4.8 | 960 |
+| Agentic 多跳 RAG | 15 | 100.0% | 0.772 | — | — | 100.0% | 100.0% | 80.0% | 1.00 | 7.0 | 2,260 |
 
-### Multi hop
+### 多跳题（Multi hop，15 题）
 
-| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| 策略 | 题数 | Recall@5 | MRR | 全证据召回 | 全证据 @5 | 引用精确率 | 零幻觉引用 | 关键事实覆盖率 | 平均跳数 | 平均耗时 (ms) | 平均 Token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Naive Vector RAG | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 4.7 | 1,023 |
 | BM25 Only | 15 | 97.8% | 1.000 | 93.3% | 93.3% | 100.0% | 100.0% | 68.9% | 1.00 | 3.3 | 880 |
-| Hybrid (RRF + Time Decay) | 15 | 100.0% | 0.922 | 100.0% | 100.0% | 100.0% | 100.0% | 68.9% | 1.00 | 4.7 | 1,020 |
-| Agentic Multi-hop RAG | 15 | 97.8% | 0.922 | 100.0% | 93.3% | 100.0% | 100.0% | 68.9% | 2.00 | 12.6 | 2,986 |
+| Hybrid（RRF + 时间衰减） | 15 | 100.0% | 0.922 | 100.0% | 100.0% | 100.0% | 100.0% | 68.9% | 1.00 | 4.7 | 1,020 |
+| Agentic 多跳 RAG | 15 | 97.8% | 0.922 | 100.0% | 93.3% | 100.0% | 100.0% | 68.9% | 2.00 | 12.6 | 2,986 |
 
-### Temporal evolution
+### 时序演进题（Temporal evolution，15 题）
 
-| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens |
+| 策略 | 题数 | Recall@5 | MRR | 全证据召回 | 全证据 @5 | 引用精确率 | 零幻觉引用 | 关键事实覆盖率 | 平均跳数 | 平均耗时 (ms) | 平均 Token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Naive Vector RAG | 15 | 100.0% | 0.967 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 1.00 | 4.0 | 1,025 |
 | BM25 Only | 15 | 96.7% | 0.922 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 2.6 | 892 |
-| Hybrid (RRF + Time Decay) | 15 | 96.7% | 0.933 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 4.9 | 1,021 |
-| Agentic Multi-hop RAG | 15 | 100.0% | 0.933 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 2.00 | 11.3 | 3,556 |
+| Hybrid（RRF + 时间衰减） | 15 | 96.7% | 0.933 | 93.3% | 93.3% | 100.0% | 100.0% | 64.4% | 1.00 | 4.9 | 1,021 |
+| Agentic 多跳 RAG | 15 | 100.0% | 0.933 | 100.0% | 100.0% | 100.0% | 100.0% | 64.4% | 2.00 | 11.3 | 3,556 |
 
-### Bad-case inspection
+### 坏例检查
 
-**Naive Vector RAG** — 1 evidence misses, 22 incomplete fact sets, 0 citation failures.
+**Naive Vector RAG** — 1 处证据遗漏、22 题事实集不完整、0 次引用失效。
 
-- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing evidence note-hybrid-decay, missing facts unique constraint, bounded recency factor.
-- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
-- rag-38 · How did initial Feishu intake handle retry duplicates; how did the later feedback ranker use accepted votes? — missing facts durable event key, bounded tanh multiplier.
+- `rag-30` · 飞书投递重试后如何对投票去重，以及有界反馈如何与时间加权排序协同？— 缺失证据 `note-hybrid-decay`，缺失事实：`unique constraint`、`bounded recency factor`。
+- `rag-26` · FTS5 索引了哪些字段、向量回填按何顺序执行、混合检索如何避免重复笔记？— 缺失事实：`title, tags, and chunk text`、`deduplicating by document`。
+- `rag-38` · 早期飞书接入如何处理重试去重，以及后续反馈排序器如何使用有效投票？— 缺失事实：`durable event key`、`bounded tanh multiplier`。
 
-**BM25 Only** — 2 evidence misses, 22 incomplete fact sets, 0 citation failures.
+**BM25 Only** — 2 处证据遗漏、22 题事实集不完整、0 次引用失效。
 
-- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing evidence note-hybrid-decay, missing facts unique constraint, bounded recency factor.
-- rag-44 · What did the first temporal hybrid ranker freeze; what did later RAG evaluation check for historical comparisons? — missing evidence note-hybrid-decay, missing facts as-of clock.
-- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
+- `rag-30` · 飞书投票去重与有界反馈时间排序 — 缺失证据 `note-hybrid-decay`，缺失事实：`unique constraint`、`bounded recency factor`。
+- `rag-44` · 初版时序混合排序器冻结了什么，后续 RAG 评测在历史对比中校验了什么？— 缺失证据 `note-hybrid-decay`，缺失事实：`as-of clock`。
+- `rag-26` · FTS5 索引字段、向量回填顺序与混合检索去重 — 缺失事实：`title, tags, and chunk text`、`deduplicating by document`。
 
-**Hybrid (RRF + Time Decay)** — 1 evidence misses, 22 incomplete fact sets, 0 citation failures.
+**Hybrid（RRF + 时间衰减）** — 1 处证据遗漏、22 题事实集不完整、0 次引用失效。
 
-- rag-44 · What did the first temporal hybrid ranker freeze; what did later RAG evaluation check for historical comparisons? — missing evidence note-hybrid-decay, missing facts as-of clock.
-- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
-- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing facts unique constraint, bounded tanh multiplier.
+- `rag-44` · 初版时序混合排序器与历史对比校验 — 缺失证据 `note-hybrid-decay`，缺失事实：`as-of clock`。
+- `rag-26` · FTS5 索引字段、向量回填顺序与混合检索去重 — 缺失事实：`title, tags, and chunk text`、`deduplicating by document`。
+- `rag-30` · 飞书投票去重与有界反馈时间排序 — 缺失事实：`unique constraint`、`bounded tanh multiplier`。
 
-**Agentic Multi-hop RAG** — 0 evidence misses, 22 incomplete fact sets, 0 citation failures.
+**Agentic 多跳 RAG** — 0 处证据遗漏、22 题事实集不完整、0 次引用失效。
 
-- rag-26 · What gets indexed in FTS5; how is an embedding backfill ordered; how does hybrid retrieval prevent duplicate notes? — missing facts title, tags, and chunk text, deduplicating by document.
-- rag-30 · How does Feishu deduplicate votes after delivery retry; how does bounded feedback interact with time-aware ranking? — missing facts unique constraint, bounded tanh multiplier.
-- rag-38 · How did initial Feishu intake handle retry duplicates; how did the later feedback ranker use accepted votes? — missing facts durable event key, bounded tanh multiplier.
+- `rag-26` · FTS5 索引字段、向量回填顺序与混合检索去重 — 缺失事实：`title, tags, and chunk text`、`deduplicating by document`。
+- `rag-30` · 飞书投票去重与有界反馈时间排序 — 缺失事实：`unique constraint`、`bounded tanh multiplier`。
+- `rag-38` · 飞书重试去重与反馈排序器 — 缺失事实：`durable event key`、`bounded tanh multiplier`。
 
-## Track C — Agent tool use and guardrails
+## Track C — Agent 工具调用与安全护栏
 
-Production Feishu routing, URL validation, scheduling, and agent tool calls run against isolated SQLite and Vault fixtures with scripted model responses and mocked DNS and HTTP.
+基于隔离的 SQLite 与 Vault 固件，使用脚本化模型响应及模拟 DNS/HTTP，实测生产级飞书路由、URL 校验、日程调度引擎与 Agent 工具调用轨迹。
 
-| Category | Cases | Passed | Pass rate |
+| 分类 | 用例数 | 通过数 | 通过率 |
 | --- | ---: | ---: | ---: |
-| Overall | 34 | 34 | 100.0% |
-| ssrf_guardrails | 7 | 7 | 100.0% |
-| url_and_post_parsing | 5 | 5 | 100.0% |
-| admin_isolation | 10 | 10 | 100.0% |
-| schedule_engine | 7 | 7 | 100.0% |
-| agent_trajectories | 5 | 5 | 100.0% |
+| 合计（Overall） | 34 | 34 | 100.0% |
+| `ssrf_guardrails`（SSRF 防护） | 7 | 7 | 100.0% |
+| `url_and_post_parsing`（链接与富文本解析） | 5 | 5 | 100.0% |
+| `admin_isolation`（管理员权限隔离） | 10 | 10 | 100.0% |
+| `schedule_engine`（调度引擎） | 7 | 7 | 100.0% |
+| `agent_trajectories`（Agent 多工具轨迹） | 5 | 5 | 100.0% |
 
-### Case outcomes
+### 用例明细
 
-| Case | Result |
+| 用例 ID | 结果 |
 | --- | --- |
-| ssrf-ipv4-loopback | Pass |
-| parsing-cjk-agent-route | Pass |
-| admin-open-bind | Pass |
-| schedule-once-local | Pass |
-| agent-fresh-search-prompt | Pass |
-| ssrf-ipv6-loopback | Pass |
-| parsing-bare-url-archive | Pass |
-| admin-open-disable | Pass |
-| schedule-daily-same-day | Pass |
-| agent-finalize-after-tool | Pass |
-| ssrf-link-local | Pass |
-| parsing-rich-text-post | Pass |
-| admin-configured-bind | Pass |
-| schedule-daily-rollover | Pass |
-| agent-read-url-read-only | Pass |
-| ssrf-private-ipv4 | Pass |
-| parsing-locale-wrapped-post | Pass |
-| admin-configured-disable | Pass |
-| schedule-weekly-rollover | Pass |
-| agent-memory-after-clear | Pass |
-| ssrf-file-scheme | Pass |
-| parsing-markdown-ingest | Pass |
-| admin-configured-add | Pass |
-| schedule-past-once | Pass |
-| agent-invalid-github-repo | Pass |
-| ssrf-redirect-loopback | Pass |
-| admin-guest-bind-denied | Pass |
-| schedule-invalid-weekday | Pass |
-| ssrf-public-https | Pass |
-| admin-guest-disable-denied | Pass |
-| schedule-invalid-clock | Pass |
-| admin-guest-add-denied | Pass |
-| admin-guest-status | Pass |
-| admin-guest-list | Pass |
+| `ssrf-ipv4-loopback` | 通过 |
+| `parsing-cjk-agent-route` | 通过 |
+| `admin-open-bind` | 通过 |
+| `schedule-once-local` | 通过 |
+| `agent-fresh-search-prompt` | 通过 |
+| `ssrf-ipv6-loopback` | 通过 |
+| `parsing-bare-url-archive` | 通过 |
+| `admin-open-disable` | 通过 |
+| `schedule-daily-same-day` | 通过 |
+| `agent-finalize-after-tool` | 通过 |
+| `ssrf-link-local` | 通过 |
+| `parsing-rich-text-post` | 通过 |
+| `admin-configured-bind` | 通过 |
+| `schedule-daily-rollover` | 通过 |
+| `agent-read-url-read-only` | 通过 |
+| `ssrf-private-ipv4` | 通过 |
+| `parsing-locale-wrapped-post` | 通过 |
+| `admin-configured-disable` | 通过 |
+| `schedule-weekly-rollover` | 通过 |
+| `agent-memory-after-clear` | 通过 |
+| `ssrf-file-scheme` | 通过 |
+| `parsing-markdown-ingest` | 通过 |
+| `admin-configured-add` | 通过 |
+| `schedule-past-once` | 通过 |
+| `agent-invalid-github-repo` | 通过 |
+| `ssrf-redirect-loopback` | 通过 |
+| `admin-guest-bind-denied` | 通过 |
+| `schedule-invalid-weekday` | 通过 |
+| `ssrf-public-https` | 通过 |
+| `admin-guest-disable-denied` | 通过 |
+| `schedule-invalid-clock` | 通过 |
+| `admin-guest-add-denied` | 通过 |
+| `admin-guest-status` | 通过 |
+| `admin-guest-list` | 通过 |
 
 ---
 
-## Live production-corpus RAG evaluation (Real models + LLM-as-a-Judge)
+## 真实生产语料在线 RAG 评测（真实模型 + LLM-as-a-Judge）
 
-> **Run date**: `2026-12-13` · **Corpus**: 125 real production notes (`2,201` indexed chunks, `BAAI/bge-m3` embeddings, read-only SQLite WAL snapshot) · **Generator & Judge**: `deepseek-flash` (judge calls billed under isolated `judge-*` run IDs so strategy token/latency metrics remain unpolluted) · **Questions**: 18 bilingual queries (`6` single-hop, `6` multi-hop, `6` temporal evolution; 12 English + 6 Chinese cross-lingual queries over English arXiv, GitHub Releases, and blog notes) · **Clock**: `2026-12-13`.
+> **评测日期**：`2026-12-13` · **语料规模**：125 篇真实生产笔记（`2,201` 个索引分块、`BAAI/bge-m3` 向量、只读 SQLite WAL 快照）· **生成与裁判模型**：`deepseek-flash`（Judge 调用记入独立 `judge-*` Run ID，不污染各策略 Token 与延迟指标）· **题集**：18 道中英双语题（单跳 6 题、多跳 6 题、时序演进 6 题；含 12 道英文与 6 道中文跨语种查询，覆盖英文 arXiv、GitHub Releases 与技术博客笔记）· **冻结时钟**：`2026-12-13`。
 
 ```bash
 uv run --no-sync xclaw eval rag --mode live \
@@ -184,26 +184,26 @@ uv run --no-sync xclaw eval rag --mode live \
   --output live-rag-benchmark.md
 ```
 
-### Overall (18 real-corpus bilingual questions)
+### 总体对比（18 道真实语料双语题）
 
-| Strategy | N | Recall@5 | MRR | Full evidence | Full evidence @5 | Citation precision | Zero-hallucination citations | Key-fact coverage | Avg hops | Avg ms | Avg tokens | Faithfulness | Judge correctness |
+| 策略 | 题数 | Recall@5 | MRR | 全证据召回 | 全证据 @5 | 引用精确率 | 零幻觉引用 | 关键事实覆盖率 | 平均跳数 | 平均耗时 (ms) | 平均 Token | 忠实度 | Judge 正确率 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Naive Vector RAG | 18 | 97.2% | 0.917 | 91.7% | 91.7% | 94.4% | 94.4% | 75.9% | 1.00 | 11,424.5 | 2,827 | 99.6% | 91.2% |
 | BM25 Only | 18 | 94.4% | 0.861 | 91.7% | 91.7% | 88.9% | 88.9% | 52.3% | 1.00 | 8,164.0 | 2,522 | 96.8% | 64.8% |
-| Hybrid (RRF + Time Decay) | 18 | 97.2% | 0.872 | 91.7% | 91.7% | 100.0% | 100.0% | 57.9% | 1.00 | 12,587.5 | 2,930 | 99.6% | 71.1% |
-| **Agentic Multi-hop RAG** | 18 | **97.2%** | **0.972** | **100.0%** | 91.7% | **100.0%** | **100.0%** | **77.3%** | 1.83 | 25,516.6 | 8,498 | 98.1% | **97.1%** |
+| Hybrid（RRF + 时间衰减） | 18 | 97.2% | 0.872 | 91.7% | 91.7% | 100.0% | 100.0% | 57.9% | 1.00 | 12,587.5 | 2,930 | 99.6% | 71.1% |
+| **Agentic 多跳 RAG** | 18 | **97.2%** | **0.972** | **100.0%** | 91.7% | **100.0%** | **100.0%** | **77.3%** | 1.83 | 25,516.6 | 8,498 | 98.1% | **97.1%** |
 
-### Breakdown by category (Judge correctness / Full evidence / Citation validity)
+### 分题型明细（Judge 正确率 / 全证据召回或引用有效率）
 
-| Category (N=6 each) | Naive Vector | BM25 Only | Hybrid (RRF + Decay) | Agentic Multi-hop |
+| 题型（每类 6 题） | Naive Vector | BM25 Only | Hybrid（RRF + 衰减） | Agentic 多跳 |
 | --- | :---: | :---: | :---: | :---: |
-| **Single hop** (Judge correctness / Citations) | 95.0% / 83.3% | 79.3% / 83.3% | 81.7% / 100.0% | **96.7%** / **100.0%** |
-| **Multi hop** (Judge correctness / Full evidence) | 89.2% / 100.0% | 51.7% / 100.0% | 54.2% / 100.0% | **95.3%** / **100.0%** |
-| **Temporal evolution** (Judge correctness / Full evidence) | 89.5% / 83.3% | 63.3% / 83.3% | 77.5% / 83.3% | **99.2%** / **100.0%** |
+| **单跳题**（Judge 正确率 / 引用有效率） | 95.0% / 83.3% | 79.3% / 83.3% | 81.7% / 100.0% | **96.7%** / **100.0%** |
+| **多跳题**（Judge 正确率 / 全证据召回） | 89.2% / 100.0% | 51.7% / 100.0% | 54.2% / 100.0% | **95.3%** / **100.0%** |
+| **时序演进题**（Judge 正确率 / 全证据召回） | 89.5% / 83.3% | 63.3% / 83.3% | 77.5% / 83.3% | **99.2%** / **100.0%** |
 
-### Key findings & real bad-case analysis
+### 关键发现与真实坏例分析
 
-1. **Doc-level recall hides chunk fragmentation (`live-09`, `live-17`)**: On real multi-chunk notes (`2,201` chunks across 125 notes), single-hop `BM25 Only` and `Hybrid` achieved `91.7%–100%` doc-level recall, yet their LLM-as-a-Judge correctness dropped to **64.8%** and **71.1%**. Bad-case inspection showed BM25 frequently matched YAML frontmatter/header chunks (`chunk_index=0`), supplying title-level excerpts that lacked technical details; the generator stayed faithful (`96.8%–99.6%`) and reported insufficient evidence. **Agentic Multi-hop RAG** detected the gap on hop 1, invoked `inspect_doc_ids` to read the full notes on hop 2, and lifted correctness to **97.1%** (`99.2%` on temporal evolution) with **100.0%** full-evidence recall and **100.0%** zero-hallucination citations.
-2. **Cross-lingual & long-horizon temporal resilience (`live-18`)**: On a Chinese query comparing April 2025 `Qwen3` against July 2025 `Qwen3-Coder` (~17 months old relative to the `2026-12-13` clock), `BM25 Only` missed both gold notes (`15.0%` correctness) due to CJK-to-English lexical mismatch, and single-hop `Hybrid` missed `Qwen3-Coder` under recency decay (`70.0%`). `Agentic Multi-hop RAG` issued targeted bilingual sub-queries and recovered both notes (`100%` evidence, `99.2%` temporal correctness).
-3. **Why LLM-as-a-Judge complements exact phrase matching (`live-07`, `live-11`)**: Exact English substring `Key-fact coverage` scored only `77.3%` for Agentic RAG because Chinese/paraphrased answers expressed terms such as `"prefix tree"` as `"前缀树"` or `"Model Runner V1 is removed"` as `"Model Runner V1 was removed"`. Semantic LLM-as-a-Judge correctly graded those responses at **97.1%** correctness while still catching genuine omissions (e.g., omitting `1,800 problems` in `live-12`).
-4. **Latency/cost trade-off & concrete next optimization**: Single-hop `Naive Vector RAG` (`BAAI/bge-m3`) offers a strong fast path (**91.2%** correctness, **99.6%** faithfulness, `11.4 s`, `2,827` tokens), whereas `Agentic Multi-hop RAG` invests ~`2.2x` latency / `3.0x` tokens (`25.5 s`, `8,498` tokens) to guarantee `100%` full-evidence recall, `100%` citation validity, and `97.1%` correctness on complex multi-hop and temporal queries. As a direct takeaway from the BM25/Hybrid bad cases, stripping YAML frontmatter before chunk indexing (or adding parent-chunk expansion) is the highest-leverage next step to lift single-hop Hybrid without incurring multi-hop latency.
+1. **文档级召回会掩盖分块碎片化问题（`live-09`、`live-17`）**：在真实多块笔记（125 篇共 2,201 分块）上，单跳 `BM25 Only` 与 `Hybrid` 的文档级召回率高达 `91.7%–100%`，但 LLM-as-a-Judge 正确率仅 **64.8%** 与 **71.1%**。坏例排查发现 BM25 频繁命中仅含 YAML Frontmatter 或标题的 `chunk_index=0` 分块，缺失正文技术细节；生成模型忠实于证据（`96.8%–99.6%`）并如实回答“证据不足”。**Agentic 多跳 RAG** 在第 1 跳识别出信息缺口，第 2 跳调用 `inspect_doc_ids` 读取完整笔记正文，将正确率拉升至 **97.1%**（时序题 **99.2%**），并实现 **100.0%** 全证据召回与 **100.0%** 零幻觉引用。
+2. **跨语种与长跨度时序韧性（`live-18`）**：在一道对比 2025 年 4 月 `Qwen3` 与 2025 年 7 月 `Qwen3-Coder`（距冻结时钟 `2026-12-13` 约 17 个月）的中文提问中，`BM25 Only` 因中英词汇不匹配漏掉两篇标准笔记（正确率 `15.0%`），单跳 `Hybrid` 因时间衰减漏掉 `Qwen3-Coder`（`70.0%`）；`Agentic 多跳 RAG` 主动拆分双语子查询，完整召回两篇证据（全证据 `100%`、时序正确率 `99.2%`）。
+3. **LLM-as-a-Judge 对精确子串匹配的互补价值（`live-07`、`live-11`）**：基于英文精确子串的 `Key-fact coverage` 仅给 Agentic RAG 打出 `77.3%`，原因是中文或意译回答将 `"prefix tree"` 表述为“前缀树”，或将 `"Model Runner V1 is removed"` 表述为 `"Model Runner V1 was removed"`。语义级 LLM-as-a-Judge 正确识别出其语义准确度达 **97.1%**，同时依然敏锐扣除了真实漏答项（如 `live-12` 漏答 `1,800 problems`）。
+4. **延迟/成本权衡与下一步优化方向**：单跳 `Naive Vector RAG`（`BAAI/bge-m3`）是性价比极高的快速路径（正确率 **91.2%**、忠实度 **99.6%**、耗时 `11.4 s`、`2,827` Tokens）；`Agentic 多跳 RAG` 则以约 `2.2x` 延迟与 `3.0x` Token（`25.5 s`、`8,498` Tokens）换取复杂多跳与时序题上的 **100%** 全证据召回、**100%** 引用有效率与 **97.1%** 正确率。从 BM25/Hybrid 坏例中可直接得出高收益改进点：在分块索引前剥离 YAML Frontmatter（或增加父分块扩展），即可在不引入多跳延迟的前提下显著抬升单跳 Hybrid 效果。

@@ -1,4 +1,5 @@
 import builtins
+import gzip
 import json
 import re
 import runpy
@@ -138,16 +139,21 @@ def workspace(tmp_path):
 
 
 @pytest.mark.parametrize(("path", "status"), [
-    ("/", 200), ("/api/overview", 200), ("/missing", 404),
+    ("/", 200), ("/api/overview", 200), ("/api/snapshot", 200), ("/missing", 404),
 ])
 def test_dashboard_security_headers(workspace, path, status):
     response = TestClient(create_dashboard_app(*workspace)).get(path)
+    page = Path(dashboard_app.__file__).with_name("index.html").read_text(encoding="utf-8")
     assert response.status_code == status
-    assert response.headers["Cache-Control"] == "no-store"
+    if path == "/":
+        assert response.headers["Cache-Control"] == "private, no-cache"
+        assert response.headers["ETag"] == f'"{sha256(page.encode()).hexdigest()[:24]}"'
+        assert response.headers["Vary"] == "Accept-Encoding"
+    else:
+        assert response.headers["Cache-Control"] == "no-store"
     assert response.headers["Referrer-Policy"] == "no-referrer"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["X-Frame-Options"] == "DENY"
-    page = Path(dashboard_app.__file__).with_name("index.html").read_text(encoding="utf-8")
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script\s*>", page, re.IGNORECASE | re.DOTALL)
     assert scripts
     hashes = " ".join(
@@ -159,6 +165,58 @@ def test_dashboard_security_headers(workspace, path, status):
         "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
+
+
+@pytest.mark.parametrize(("accept_encoding", "compressed"), [
+    ("gzip", True),
+    ("br, GZip; q=0.5", True),
+    ("br, *;q=0.1", True),
+    ("gzip;q=0", False),
+    ("gzip;q=0.000, *;q=1", False),
+    ("br", False),
+])
+def test_dashboard_shell_negotiates_gzip(workspace, accept_encoding, compressed):
+    client = TestClient(create_dashboard_app(*workspace))
+    page = Path(dashboard_app.__file__).with_name("index.html").read_bytes()
+    with client.stream("GET", "/", headers={"Accept-Encoding": accept_encoding}) as response:
+        assert response.status_code == 200
+        assert response.headers["Content-Type"] == "text/html; charset=utf-8"
+        body = b"".join(response.iter_raw())
+        assert int(response.headers["Content-Length"]) == len(body)
+        if compressed:
+            assert response.headers["Content-Encoding"] == "gzip"
+            assert gzip.decompress(body) == page
+            assert len(body) < len(page) / 2
+        else:
+            assert "Content-Encoding" not in response.headers
+            assert body == page
+
+
+@pytest.mark.parametrize("validator", ["{etag}", "W/{etag}", '"stale,tag", W/{etag}', "*"])
+def test_dashboard_shell_not_modified(workspace, validator):
+    client = TestClient(create_dashboard_app(*workspace))
+    initial = client.get("/", headers={"Accept-Encoding": "identity"})
+    etag = initial.headers["ETag"]
+    response = client.get("/", headers={
+        "Accept-Encoding": "gzip", "If-None-Match": validator.format(etag=etag),
+    })
+    assert response.status_code == 304
+    assert response.content == b""
+    assert response.headers["ETag"] == etag
+    assert response.headers["Cache-Control"] == "private, no-cache"
+    assert response.headers["Vary"] == "Accept-Encoding"
+    for name in (
+        "Referrer-Policy", "X-Content-Type-Options", "X-Frame-Options", "Content-Security-Policy",
+    ):
+        assert response.headers[name] == initial.headers[name]
+
+
+def test_dashboard_shell_stale_etag_returns_body(workspace):
+    client = TestClient(create_dashboard_app(*workspace))
+    response = client.get("/", headers={"If-None-Match": '"stale"', "Accept-Encoding": "gzip"})
+    assert response.status_code == 200
+    assert response.headers["Content-Encoding"] == "gzip"
+    assert response.content == Path(dashboard_app.__file__).with_name("index.html").read_bytes()
 
 
 def test_dashboard_hashes_each_inline_script(workspace, tmp_path, monkeypatch):
@@ -181,7 +239,7 @@ def test_overview_and_offline_shell(workspace):
     client = TestClient(create_dashboard_app(*workspace))
     page = client.get("/")
     assert page.status_code == 200
-    assert page.headers["cache-control"] == "no-store"
+    assert page.headers["Cache-Control"] == "private, no-cache"
     assert "Xclaw Dashboard" in page.text
     assert "Scheduled Jobs" in page.text and "Manual Ingests" in page.text
     assert "<script src=" not in page.text and "<link rel=" not in page.text
@@ -672,6 +730,13 @@ def test_job_patch_rolls_back_both_fields_if_audit_fails(workspace, monkeypatch)
         headers={"Authorization": "Bearer test-token"},
     )
     assert response.status_code == 500
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Vary"] == "Accept-Encoding"
+    page_headers = client.get("/").headers
+    for name in (
+        "Referrer-Policy", "X-Content-Type-Options", "X-Frame-Options", "Content-Security-Policy",
+    ):
+        assert response.headers[name] == page_headers[name]
     assert db.get_watch_job(job["id"]) == job
 
 
@@ -806,6 +871,7 @@ def test_auth_guard(workspace, path):
     assert client.get("/").status_code == 200
     response = client.get(path)
     assert response.status_code == 401
+    assert response.headers["Cache-Control"] == "no-store"
     assert response.json()["detail"] == "Dashboard Bearer header required"
     assert response.headers["www-authenticate"] == "Bearer"
     assert client.get(path, headers={"Authorization": "Basic " + secret}).status_code == 401
@@ -814,6 +880,19 @@ def test_auth_guard(workspace, path):
     assert client.get(
         path, params={"token": "", "q": "durable"}, headers={"Authorization": f"Bearer {secret}"},
     ).status_code == 401
+
+
+@pytest.mark.parametrize(("accept_encoding", "content_encoding"), [
+    ("gzip", "gzip"), ("gzip;q=0", None),
+])
+def test_snapshot_gzip_and_bot_controls(workspace, accept_encoding, content_encoding):
+    client = TestClient(create_dashboard_app(*workspace))
+    response = client.get("/api/snapshot", headers={"Accept-Encoding": accept_encoding})
+    assert response.status_code == 200
+    assert response.headers.get("Content-Encoding") == content_encoding
+    assert response.headers["Vary"] == "Accept-Encoding"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json()["bot_controls"] == client.get("/api/bot-controls").json()
 
 
 def test_snapshot_masks_activity_and_preserves_database(workspace):

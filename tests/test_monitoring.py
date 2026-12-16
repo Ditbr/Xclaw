@@ -1359,7 +1359,9 @@ MONITORING_SCHEMAS = {
         "checks",
         "probes",
     },
-    "snapshot": {"generated_at", "overview", "bots", "hardware", "analytics", "diagnostics"},
+    "snapshot": {
+        "generated_at", "overview", "bots", "bot_controls", "hardware", "analytics", "diagnostics",
+    },
 }
 
 

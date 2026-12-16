@@ -1328,12 +1328,18 @@ function resource(parent, label, percent, detail) {
   return card;
 }
 
+let lastApiLatencyMs = 0;
 async function api(path) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
-  const response = await fetch('/api/' + path, {headers, cache:'no-store'});
-  if (!response.ok) throw new Error(response.status === 401 ?
-    '请输入 Dashboard token 后连接。' : '请求失败 (' + response.status + ')。');
-  return response.json();
+  const started = performance.now();
+  try {
+    const response = await fetch('/api/' + path, {headers, cache:'no-store'});
+    if (!response.ok) throw new Error(response.status === 401 ?
+      '请输入 Dashboard token 后连接。' : '请求失败 (' + response.status + ')。');
+    return await response.json();
+  } finally {
+    lastApiLatencyMs = performance.now() - started;
+  }
 }
 async function apiPost(path) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
@@ -1721,6 +1727,7 @@ async function controlChannel(channel, body, title) {
   try {
     const result = await apiRequest('POST', 'bot-controls/channels/' + encoded(channel), body);
     controlsState = result;
+    clearMonitoringCache();
     controlsFeedback = {tone:'good', title, message: result.summary || '已生效。'};
   } catch (error) {
     controlsFeedback = {tone:'bad', title, message: error.message};
@@ -1985,6 +1992,7 @@ function buildControlsForm(controls, reason) {
       const result = await apiRequest('PUT', 'bot-controls', body);
       controlsState = result;
       controlsDirty = false;
+      clearMonitoringCache();
       controlsFeedback = {tone:'good', title, message: result.summary || '配置已立即生效。'};
     } catch (error) {
       controlsFeedback = {tone:'bad', title: title + '失败', message: error.message};
@@ -2460,6 +2468,7 @@ function renderActionsPanel(host, payload) {
       add(loading, 'span', '正在执行…');
       try {
         const result = await apiPost('actions/' + encoded(action.id));
+        clearMonitoringCache();
         actionsFeedback = {
           tone: result.status === 'noop' ? 'neutral' : 'good',
           title: result.label || action.label,
@@ -2791,6 +2800,7 @@ function detailActions(parent, check, actions) {
       add(busy, 'span', '正在执行…');
       try {
         const result = await apiPost('actions/' + encoded(action.id));
+        clearMonitoringCache();
         const summary = result.summary || '动作已执行。';
         const extra = actionDetailSummary(result.details, summary);
         lastActionNotice = {
@@ -3369,17 +3379,53 @@ function draw(name, render, {automatic = false} = {}) {
   settleRoute(automatic);
 }
 const monitoring = {
-  monitor:[['snapshot', fetchControls], monitor],
+  monitor:['snapshot',(parent, snap) => monitor(parent, [snap, snap.bot_controls ?? null])],
   bots:[['bots', fetchControls], renderBots],
   diagnostics:[['diagnostics','analytics'],(parent,[data,llm]) => renderDiagnostics(parent,data,llm)],
   hardware:['hardware',renderHardware],
   analytics:['analytics',renderAnalytics],
   overview:['overview',renderOverview]
 };
-function refreshMonitoring(name, automatic = false) {
-  const [paths,render] = monitoring[name];
-  return load(paths,(data,options) => draw(name,parent => render(parent,data),options),
-    {automatic,remember:false});
+/* page-memory only: monitoring payloads never reach localStorage / sessionStorage */
+const monitoringCache = new Map();
+const monitoringCacheTtlMs = 60000;
+const monitoringFreshMs = 5000;
+function clearMonitoringCache() {
+  monitoringCache.clear();
+}
+function seedFromSnapshot(snap) {
+  const now = Date.now();
+  for (const [name, data] of [
+    ['monitor', snap],
+    ['bots', [snap.bots, snap.bot_controls ?? null]],
+    ['diagnostics', [snap.diagnostics, snap.analytics]],
+    ['hardware', snap.hardware],
+    ['analytics', snap.analytics],
+    ['overview', snap.overview]
+  ]) monitoringCache.set(name, {data, ts: now});
+}
+function rememberMonitoring(name, data) {
+  if (name === 'monitor') seedFromSnapshot(data);
+  else monitoringCache.set(name, {data, ts: Date.now()});
+}
+function refreshMonitoring(name, automatic = false, {force = false} = {}) {
+  const [paths, render] = monitoring[name];
+  const paint = (data, options) => {
+    rememberMonitoring(name, data);
+    draw(name, parent => render(parent, data), options);
+  };
+  if (!automatic && !force) {
+    const cached = monitoringCache.get(name);
+    if (cached) {
+      const age = Date.now() - cached.ts;
+      if (age < monitoringCacheTtlMs) {
+        draw(name, parent => render(parent, cached.data), {automatic: false});
+        if (age < monitoringFreshMs) return;
+        return load(paths, paint, {automatic: true, remember: false});
+      }
+    }
+  }
+  return load(paths, paint, {automatic, remember: false});
 }
 
 function renderOverview(parent, data) {
@@ -3613,6 +3659,7 @@ function renderJobDetail(data, feedback) {
     setBusy(true);
     try {
       const result = await apiRequest('PATCH','jobs/' + encoded(job.id), payload);
+      clearMonitoringCache();
       rerender(result, {tone:'good', text: result.summary || '已更新定时任务。'});
     } catch (error) {
       setBusy(false);
@@ -3881,11 +3928,19 @@ function isEditing() {
   return view.contains(active) || document.querySelector('#auth').contains(active) ||
     active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA';
 }
+let lastAutoRefreshAt = 0;
+function effectiveIntervalSeconds(seconds) {
+  const narrow = window.matchMedia('(max-width: 760px)').matches;
+  const slow = lastApiLatencyMs >= 800;
+  return narrow || slow ? Math.max(seconds, 60) : seconds;
+}
 function resetTimer() {
   clearInterval(timer);
   const seconds = Number(intervalBox.value);
   if (seconds > 0) timer = setInterval(() => {
     if (pending || document.hidden || isEditing()) return;
+    if (Date.now() - lastAutoRefreshAt < effectiveIntervalSeconds(seconds) * 1000) return;
+    lastAutoRefreshAt = Date.now();
     if (Object.hasOwn(monitoring,current)) refreshMonitoring(current,true);
   },seconds * 1000);
 }
@@ -3931,6 +3986,7 @@ document.querySelector('#auth').onsubmit = event => {
     rememberBox.checked = false;
   }
   syncClearToken();
+  clearMonitoringCache();
   lastDiagnostics = undefined;
   resetProbeState();
   updateHealth();
@@ -3948,6 +4004,7 @@ clearTokenButton.onclick = () => {
   storageWrite('localStorage', savedTokenKey, '');
   storageWrite('sessionStorage', sessionTokenKey, '');
   syncClearToken();
+  clearMonitoringCache();
   lastDiagnostics = undefined;
   resetProbeState();
   updateHealth();
@@ -3955,7 +4012,8 @@ clearTokenButton.onclick = () => {
 };
 document.querySelector('#refresh').onclick = () => {
   if (pending) return;
-  if (Object.hasOwn(monitoring,current)) refreshMonitoring(current);
+  clearMonitoringCache();
+  if (Object.hasOwn(monitoring,current)) refreshMonitoring(current, false, {force: true});
   else retry?.();
 };
 document.querySelector('#export').onclick = async event => {
