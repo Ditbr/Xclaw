@@ -6,7 +6,7 @@ import asyncio
 import csv
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, nullcontext
 from inspect import isawaitable
 from typing import TYPE_CHECKING
 
@@ -98,6 +98,10 @@ def register_media_tools(
     get_latest_image: Callable[[], Awaitable[bytes | None]] | None = None,
     on_image_saved: Callable[[Path], Awaitable[None] | None] | None = None,
     latest_image_chat_id: str = "",
+    image_success_limit: int = 2,
+    file_success_limit: int = 3,
+    check_daily_media_quota: Callable[[], None] | None = None,
+    daily_media_attempt: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> None:
     async def save_and_send(
         data: bytes,
@@ -121,7 +125,7 @@ def register_media_tools(
 
     if on_send_image is not None:
         send_image = on_send_image
-        image_quota = _MediaQuota("image", success_limit=2, attempt_limit=4)
+        image_quota = _MediaQuota("image", image_success_limit, 2 * image_success_limit)
         image_delivery_lock = asyncio.Lock()
 
         async def image(
@@ -142,32 +146,37 @@ def register_media_tools(
                     )
                 operation, inputs = edit_image_bytes, (raw, prompt)
             async with image_quota.attempt():
-                try:
-                    result = await operation(
-                        *inputs,
-                        size=args.size,
-                        settings=settings,
-                        db=db,
-                        run_id=run_id,
-                    )
-                except ValueError as error:
-                    raise ToolError(str(error)) from None
-                async with image_delivery_lock:
-                    path = await save_and_send(result.data, result.filename, send_image)
+                with ExitStack() as reservation:
+                    reservation.enter_context(daily_media_attempt())
+                    if check_daily_media_quota is not None:
+                        check_daily_media_quota()
                     try:
-                        if latest_image_chat_id and db is not None:
-                            path = await asyncio.to_thread(
-                                save_chat_artifact, settings, db, result.filename, result.data,
-                                latest_image_chat_id=latest_image_chat_id, existing_path=path,
-                            )
-                        if on_image_saved is not None:
-                            saved = on_image_saved(path)
-                            if isawaitable(saved):
-                                await saved
-                    except Exception as error:
-                        logger.warning(
-                            "Could not remember latest image (%s)", type(error).__name__,
+                        result = await operation(
+                            *inputs,
+                            size=args.size,
+                            settings=settings,
+                            db=db,
+                            run_id=run_id,
                         )
+                    except ValueError as error:
+                        raise ToolError(str(error)) from None
+                    async with image_delivery_lock:
+                        path = await save_and_send(result.data, result.filename, send_image)
+                        reservation.close()
+                        try:
+                            if latest_image_chat_id and db is not None:
+                                path = await asyncio.to_thread(
+                                    save_chat_artifact, settings, db, result.filename, result.data,
+                                    latest_image_chat_id=latest_image_chat_id, existing_path=path,
+                                )
+                            if on_image_saved is not None:
+                                saved = on_image_saved(path)
+                                if isawaitable(saved):
+                                    await saved
+                        except Exception as error:
+                            logger.warning(
+                                "Could not remember latest image (%s)", type(error).__name__,
+                            )
             return {
                 "status": "sent",
                 "filename": result.filename,
@@ -197,7 +206,7 @@ def register_media_tools(
 
     if on_send_file is not None:
         send_file = on_send_file
-        file_quota = _MediaQuota("file", success_limit=3, attempt_limit=6)
+        file_quota = _MediaQuota("file", file_success_limit, 2 * file_success_limit)
 
         async def file(args: FileArguments) -> dict[str, str | int]:
             try:

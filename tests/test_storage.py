@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from sqlite3 import IntegrityError
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -463,6 +464,101 @@ def test_backup_wrong_passphrase_leaves_existing_output(tmp_path: Path) -> None:
         decrypt_backup_archive(encrypted, output, "another.tar.gz")
     assert output.read_bytes() == b"previous backup"
     assert set(tmp_path.iterdir()) == {encrypted, output}
+
+
+@pytest.fixture
+def backup_manifest(tmp_path):
+    data = b"verified archive fixture"
+    source = tmp_path / "archive.tar.gz"
+    source.write_bytes(data)
+    encrypted = tmp_path / "archive.enc"
+    passphrase = uuid4().hex
+    iterations = 12_345
+    payload_digest = encrypt_backup_archive(source, encrypted, passphrase, iterations=iterations)
+    manifest = {
+        "payload_sha256": payload_digest.upper(),
+        "plaintext_sha256": hashlib.sha256(data).hexdigest(),
+        "pbkdf2_iterations": iterations,
+    }
+    return encrypted, passphrase, data, manifest
+
+
+def test_decrypt_verifies_manifest_and_iteration_override(tmp_path, backup_manifest):
+    encrypted, passphrase, data, manifest = backup_manifest
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    restored = tmp_path / "restored.tar.gz"
+    result = decrypt_backup_archive(encrypted, restored, passphrase, manifest_path=path)
+    assert result == manifest["plaintext_sha256"]
+    assert restored.read_bytes() == data
+
+    path.write_text(json.dumps({**manifest, "pbkdf2_iterations": 25_000}))
+    assert decrypt_backup_archive(
+        encrypted, restored, passphrase, manifest_path=path, iterations=12_345,
+    ) == result
+
+
+@pytest.mark.parametrize("bad_iterations", [None, True, "12345", 9999, 2_147_483_648])
+def test_decrypt_defaults_with_invalid_manifest_iterations(
+    tmp_path, backup_manifest, monkeypatch, bad_iterations,
+):
+    encrypted, passphrase, _, manifest = backup_manifest
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({**manifest, "pbkdf2_iterations": bad_iterations}))
+    crypt = Mock()
+    monkeypatch.setattr("xclaw.storage.backup._crypt_backup_archive", crypt)
+    decrypt_backup_archive(encrypted, tmp_path / "restored", passphrase, manifest_path=path)
+    assert crypt.call_args.args[3] == 200_000
+
+
+def test_decrypt_rejects_tampered_ciphertext_before_openssl(tmp_path, backup_manifest, monkeypatch):
+    encrypted, passphrase, _, manifest = backup_manifest
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    encrypted.write_bytes(encrypted.read_bytes() + b"tampered")
+    run = Mock(side_effect=AssertionError("OpenSSL started before checking the manifest"))
+    monkeypatch.setattr("xclaw.storage.backup.subprocess.run", run)
+    restored = tmp_path / "restored.tar.gz"
+    with pytest.raises(ValueError, match="payload_sha256"):
+        decrypt_backup_archive(encrypted, restored, passphrase, manifest_path=path)
+    run.assert_not_called()
+    assert not restored.exists()
+
+
+def test_decrypt_discards_plaintext_when_manifest_does_not_match(tmp_path, backup_manifest):
+    encrypted, passphrase, _, manifest = backup_manifest
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({**manifest, "plaintext_sha256": "0" * 64}))
+    restored = tmp_path / "restored.tar.gz"
+    restored.write_bytes(b"original")
+    files = set(tmp_path.iterdir())
+    with pytest.raises(ValueError, match="plaintext_sha256"):
+        decrypt_backup_archive(encrypted, restored, passphrase, manifest_path=path)
+    assert restored.read_bytes() == b"original"
+    assert set(tmp_path.iterdir()) == files
+
+
+def test_decrypt_rejects_unsafe_or_invalid_manifest(tmp_path, backup_manifest):
+    encrypted, passphrase, _, manifest = backup_manifest
+    path = tmp_path / "manifest.json"
+    restored = tmp_path / "restored.tar.gz"
+    for raw, message in (
+        (b" " * (64 * 1024 + 1), "64 KiB"),
+        (b"[1]", "JSON object"),
+        (b"{invalid", "JSON object"),
+        (json.dumps({**manifest, "payload_sha256": "g" * 64}).encode(), "payload_sha256"),
+        (json.dumps({**manifest, "plaintext_sha256": "a" * 63}).encode(), "plaintext_sha256"),
+    ):
+        path.write_bytes(raw)
+        with pytest.raises(ValueError, match=message):
+            decrypt_backup_archive(encrypted, restored, passphrase, manifest_path=path)
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    with pytest.raises(OSError):
+        decrypt_backup_archive(encrypted, restored, passphrase, manifest_path=link)
+    with pytest.raises(ValueError, match="regular file"):
+        decrypt_backup_archive(encrypted, restored, passphrase, manifest_path=tmp_path)
+    assert not restored.exists()
 
 
 def test_git_backup_keeps_one_snapshot_and_restores_from_clone(tmp_path: Path) -> None:

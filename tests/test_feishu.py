@@ -1193,6 +1193,54 @@ async def test_openapi_messenger_builds_patch_request_and_checks_response(monkey
         messenger.patch_card("om_reply", card)
 
 
+@pytest.mark.parametrize(("filename", "limit"), [
+    ("scan.pdf", 10 * 1024 * 1024),
+    ("sheet.xlsx", 10 * 1024 * 1024),
+    ("notes.md", 2 * 1024 * 1024),
+])
+async def test_feishu_preflights_event_file_size_before_sdk_download(
+    workspace, filename, limit,
+):
+    pytest.importorskip("lark_oapi")
+    db, settings, _ = workspace
+    lark, _, toast_response = await feishu._load_feishu_sdk()
+    messenger = Messenger()
+    messenger.download_message_resource = Mock(side_effect=IngestError("download attempted"))
+    service = FeishuBotService(db, settings, messenger)
+    reporter = feishu.BotRuntimeReporter(settings.data_dir, "feishu")
+    client = feishu.build_feishu_ws_client(
+        lark, toast_response, "app", "offline", service, reporter,
+    )
+
+    async def dispatch(message_id, size):
+        client._event_handler._do_without_validation(json.dumps({
+            "schema": "2.0",
+            "header": {"event_type": "im.message.receive_v1", "event_id": message_id},
+            "event": {"message": {
+                "message_id": message_id, "chat_id": "chat", "message_type": "file",
+                "content": json.dumps({
+                    "file_key": "key", "file_name": filename, "file_size": size,
+                }),
+            }},
+        }).encode())
+        await service.drain()
+
+    await dispatch("oversized", limit + 1)
+    assert messenger.texts == [("oversized", f"附件超过大小限制（{limit} 字节）。")]
+    messenger.download_message_resource.assert_not_called()
+    await dispatch("exact-limit", limit)
+    messenger.download_message_resource.assert_called_once_with(
+        "exact-limit", "key", max_bytes=limit,
+    )
+
+
+@pytest.mark.parametrize("size", [None, True, "900000000", -1, 0, 3.5])
+def test_feishu_ignores_invalid_event_file_size(size):
+    assert feishu._extract_feishu_file(json.dumps({
+        "file_key": " key ", "file_name": " example.txt ", "file_size": size,
+    })) == ("key", "example.txt", None)
+
+
 async def test_feishu_drops_new_inbound_events_at_capacity(workspace, monkeypatch, caplog):
     pytest.importorskip("lark_oapi")
     db, settings, _ = workspace
@@ -2445,7 +2493,7 @@ async def test_feishu_image_qa_remembers_upload_for_text_edit_and_clear(
     )
     analyze.assert_awaited_once()
     assert analyze.await_args.args == (b"uploaded",)
-    assert analyze.await_args.kwargs["prompt"] == (caption or service._image_prompt)
+    assert analyze.await_args.kwargs["prompt"] == (caption or core._IMAGE_PROMPT)
     edit.assert_not_called()
 
     # A new service instance resolves the saved basename from the database.

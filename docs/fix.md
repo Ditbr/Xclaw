@@ -750,6 +750,21 @@
 
 ---
 
+### FIX-043: 看板安全纵深加固、实时机器人控制/白名单/限额闭环与全站路由滚动记忆修复
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-16
+* **影响位置**：`src/xclaw/observability/app.py`、`src/xclaw/observability/controls.py`、`src/xclaw/observability/queries.py`、`src/xclaw/observability/actions.py`、`src/xclaw/observability/index.html`、`src/xclaw/channels/core.py`、`src/xclaw/channels/feishu.py`、`src/xclaw/channels/qq.py`、`src/xclaw/channels/onebot.py`、`src/xclaw/tools/media.py`、`src/xclaw/storage/backup.py`、`src/xclaw/cli.py`
+* **现象与复现**：
+  * 安全审计检出 4 项收敛点：看板 `GET /api/*` 仍接受 `?token=` URL 传参；看板 CSP 依赖 `script-src 'unsafe-inline'`；`decrypt-backup` 未提供 `--manifest` 摘要自动校验；飞书附件下载前未利用事件元数据 `file_size` 提前拦截超大文件。
+  * 看板缺少动态控制三机器人通道（暂停/恢复、OneBot 模式切换）与在线维护白名单/对话频控/生图配额的界面与零重启生效链路。
+  * 看板一级视图与二级详情页（`runs/:id`、`documents/:id`）共享 `window` 滚动条且未按路由隔离记忆，导致从二级页返回一级页丢失原位置、进入不同二级页错误滑到上一个二级页位置，且知识库返回时重置分页/搜索条件。
+* **修复方案**：
+  1. `app.py` 启动解析内联 `<script>` 自动计算 SHA-256 写入 `script-src 'sha256-...'` 替换 `'unsafe-inline'`；统一拒绝全部 `/api/*` 携带 `?token=` 查询参数；`backup.py` / `cli.py` 增补 `decrypt-backup --manifest` 密文与明文双 SHA-256 校验；`feishu.py` 下载前按 `file_size` 预检拦截。
+  2. 新增 `controls.py`（SQLite `app_settings` 键 `dashboard_bot_controls`）及 `GET/PUT /api/bot-controls`、`POST /api/bot-controls/channels/{channel}`（严格 Bearer + `dashboard_enable_actions` 门禁 + 脱敏审计），在 `AssistantService` / `OneBotService` / `register_media_tools` 实现暂停、白名单、OneBot 模式切换、媒体管理员门禁与每小时对话/24h 生图/单轮媒体配额零重启生效。
+  3. `index.html` 在监控总览页与机器人页新增通道控制部件与白名单/配额表单（脏表单免轮询覆盖）；引入 `routeScroll` / `drawerScroll` / `documentsState`，实现一级页、各独立二级页与诊断抽屉的精准位置保存/恢复及新二级页自动归零。
+* **修复结果**：全量测试 **1,332 passed**，前端门禁、真实 SHA-256 CSP 无头 Chrome 41/41 实测、`ruff`、离线三轨评测与敏感扫描全绿。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

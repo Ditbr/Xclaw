@@ -7,7 +7,7 @@ import re
 import sqlite3
 import struct
 import unicodedata
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from math import fsum, hypot, isfinite
@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS watch_jobs (
 """
 _WATCH_JOBS_DUE_INDEX = """
 CREATE INDEX IF NOT EXISTS idx_watch_jobs_due ON watch_jobs(enabled, next_run_at);
+"""
+_APP_SETTINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -267,11 +274,7 @@ CREATE TABLE IF NOT EXISTS user_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope_key, id DESC);
 
-CREATE TABLE IF NOT EXISTS app_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+""" + _APP_SETTINGS_SCHEMA + """
 
 CREATE TABLE IF NOT EXISTS traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1920,14 +1923,33 @@ class Database:
 
     def set_app_setting(self, key: str, value: str) -> None:
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (key, value, _iso(datetime.now(UTC))),
-            )
+            self._write_app_setting(conn, key, value)
+
+    @staticmethod
+    def _write_app_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, value, _iso(datetime.now(UTC))),
+        )
+
+    def update_app_setting(
+        self, key: str, update: Callable[[str | None], str | None],
+    ) -> str | None:
+        """Update a setting atomically across processes. Returning None deletes it."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(_APP_SETTINGS_SCHEMA)
+            row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+            value = update(row["value"] if row is not None else None)
+            if value is None:
+                conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+            else:
+                self._write_app_setting(conn, key, value)
+            return value
 
     def delete_app_setting(self, key: str) -> bool:
         with self.connect() as conn:

@@ -104,7 +104,7 @@ def _extract_feishu_message_text(message_type: str, raw_content: str) -> str | N
     return _extract_feishu_content(message_type, raw_content)[0]
 
 
-def _extract_feishu_file(raw_content: str) -> tuple[str, str] | None:
+def _extract_feishu_file(raw_content: str) -> tuple[str, str, int | None] | None:
     try:
         payload = json.loads(raw_content)
     except (ValueError, TypeError):
@@ -113,7 +113,8 @@ def _extract_feishu_file(raw_content: str) -> tuple[str, str] | None:
         return None
     key, name = payload.get("file_key"), payload.get("file_name")
     if isinstance(key, str) and key.strip() and isinstance(name, str) and name.strip():
-        return key.strip(), name.strip()
+        size = payload.get("file_size")
+        return key.strip(), name.strip(), size if type(size) is int and size > 0 else None
     return None
 
 
@@ -293,21 +294,22 @@ def build_feishu_ws_client(
             logger.warning("Dropping Feishu message because event workers are busy")
             return
         message_type = message.message_type
-        if message_type in {"audio", "media"}:
-            schedule_message(service.handle_unsupported_media(message_id=message.message_id))
-            return
         sender_id = getattr(getattr(event, "sender", None), "sender_id", None)
         metadata = {
             "chat_id": message.chat_id or "",
             "message_id": message.message_id,
             "sender_open_id": getattr(sender_id, "open_id", None) or "",
         }
-        if message_type == "file":
+        if message_type in {"audio", "media"}:
+            schedule_message(service.handle_unsupported_media(**metadata))
+        elif message_type == "file":
             attachment = _extract_feishu_file(message.content or "")
             if attachment is not None:
-                key, name = attachment
+                key, name, size = attachment
                 schedule_message(
-                    service.handle_file_message(file_key=key, file_name=name, **metadata)
+                    service.handle_file_message(
+                        file_key=key, file_name=name, file_size=size, **metadata,
+                    )
                 )
         elif message_type in {"image", "post"}:
             text, image_key = _extract_feishu_content(message_type, message.content or "")

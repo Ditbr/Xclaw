@@ -184,6 +184,17 @@ def test_cli_sync_and_decrypt_backups(tmp_path: Path, monkeypatch: pytest.Monkey
     assert decrypted.exit_code == 0, decrypted.output
     assert "SHA-256:" in decrypted.output
     assert restored.read_bytes() == archive.read_bytes()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(subprocess.check_output([
+        "git", "-C", str(remote), "show", "refs/heads/backup:manifest.json",
+    ]))
+    restored.unlink()
+    for args in ([], ["--iterations", "200000"]):
+        decrypted = runner.invoke(app, [
+            "decrypt-backup", str(payload), "-o", str(restored), "--manifest", str(manifest), *args,
+        ])
+        assert decrypted.exit_code == 0, decrypted.output
+        assert restored.read_bytes() == archive.read_bytes()
 
 
 @pytest.mark.parametrize(

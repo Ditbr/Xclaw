@@ -2,14 +2,18 @@
 
 import asyncio
 import logging
+from base64 import b64encode
 from contextlib import asynccontextmanager, suppress
+from hashlib import sha256
 from hmac import compare_digest
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from xclaw.config import Settings
 from xclaw.llm.embeddings import configured_embeddings
@@ -23,20 +27,56 @@ from xclaw.observability.actions import (
     UnknownActionError,
     action_capability,
     list_actions,
+    persist_bot_controls,
 )
 from xclaw.observability.alerts import build_diagnostic_alert_tracker, run_diagnostic_alert_loop
+from xclaw.observability.controls import BotChannelControlRequest, BotControlsPolicy
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
     evaluate_diagnostics,
     probe_configured_endpoints,
 )
 from xclaw.observability.hardware import HardwareMonitor
-from xclaw.observability.runtime import utc_now
+from xclaw.observability.runtime import CHANNELS, utc_now
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 
 Limit = Annotated[int, Query(ge=1, le=500)]
 logger = logging.getLogger(__name__)
+
+
+class _InlineScripts(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hashes: list[str] = []
+        self._script: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script" and not any(name == "src" for name, _ in attrs):
+            self._script = []
+
+    def handle_data(self, data):
+        if self._script is not None:
+            self._script.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._script is not None:
+            script = "".join(self._script).encode("utf-8")
+            digest = b64encode(sha256(script).digest()).decode("ascii")
+            self.hashes.append(f"'sha256-{digest}'")
+            self._script = None
+
+
+class _ResetBotControls(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reset: Literal[True]
+
+    @field_validator("reset", mode="before")
+    @classmethod
+    def require_true(cls, value: object) -> object:
+        if value is not True:
+            raise ValueError("Reset must be true.")
+        return value
 
 
 def create_dashboard_app(
@@ -79,18 +119,30 @@ def create_dashboard_app(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
     )
     page = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+    scripts = _InlineScripts()
+    scripts.feed(page)
+    scripts.close()
+    script_sources = " ".join(scripts.hashes) or "'none'"
 
     def authorize(
+        request: Request,
         authorization: Annotated[str, Header()] = "",
-        token: str = "",
     ) -> None:
-        expected = settings.dashboard_token.encode()
-        scheme, _, bearer = authorization.partition(" ")
         if not settings.dashboard_token.strip():
             return
-        candidates = (bearer if scheme.lower() == "bearer" else "", token)
-        if not any(compare_digest(expected, candidate.encode()) for candidate in candidates):
-            raise HTTPException(401, "Dashboard token required", {"WWW-Authenticate": "Bearer"})
+        scheme, _, bearer = authorization.partition(" ")
+        if (
+            "token" in request.query_params or scheme.lower() != "bearer"
+            or not compare_digest(settings.dashboard_token.encode(), bearer.encode())
+        ):
+            raise HTTPException(
+                401, "Dashboard Bearer header required", {"WWW-Authenticate": "Bearer"},
+            )
+
+    def authorize_write(_authorized: Annotated[None, Depends(authorize)]) -> None:
+        available, reason = action_capability(settings)
+        if not available:
+            raise HTTPException(403, reason)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 
@@ -102,7 +154,7 @@ def create_dashboard_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            f"default-src 'none'; script-src {script_sources}; style-src 'unsafe-inline'; "
             "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
             "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
@@ -127,22 +179,8 @@ def create_dashboard_app(
             "recent_audit": recent_audit,
         }
 
-    @app.post("/api/actions/{action_id}")
-    async def perform_action(
-        action_id: str, request: Request, response: Response,
-        authorization: Annotated[str, Header()] = "",
-    ):
-        if settings.dashboard_token.strip():
-            scheme, _, bearer = authorization.partition(" ")
-            if (
-                "token" in request.query_params or scheme.lower() != "bearer"
-                or not compare_digest(settings.dashboard_token.encode(), bearer.encode())
-            ):
-                raise HTTPException(401, "Dashboard Bearer header required",
-                                    {"WWW-Authenticate": "Bearer"})
-        available, reason = action_capability(settings)
-        if not available:
-            raise HTTPException(403, reason)
+    @api.post("/actions/{action_id}", dependencies=[Depends(authorize_write)])
+    async def perform_action(action_id: str, response: Response):
         try:
             result = await runner.run(action_id)
         except UnknownActionError as error:
@@ -233,6 +271,48 @@ def create_dashboard_app(
     @api.get("/bots")
     def bots():
         return queries.bot_analytics(db, settings)
+
+    @api.get("/bot-controls")
+    def bot_controls():
+        available, reason = action_capability(settings)
+        return {
+            "available": available, "disabled_reason": reason,
+            **queries.bot_controls_payload(db, settings),
+        }
+
+    @api.put("/bot-controls", dependencies=[Depends(authorize_write)])
+    def replace_bot_controls(body: BotControlsPolicy | _ResetBotControls):
+        policy = body if isinstance(body, BotControlsPolicy) else None
+        summary = persist_bot_controls(
+            settings, "update_bot_controls", "更新机器人控制与配额", lambda _: policy,
+        )
+        return {"ok": True, "summary": summary, **bot_controls()}
+
+    @api.post("/bot-controls/channels/{channel}", dependencies=[Depends(authorize_write)])
+    def control_bot_channel(channel: str, body: BotChannelControlRequest):
+        if channel not in CHANNELS:
+            raise HTTPException(404, "Unknown bot channel")
+        if channel != "onebot" and body.model_fields_set & {"mode", "reset_mode"}:
+            raise HTTPException(400, "Mode controls are only supported by OneBot")
+
+        def update(policy: BotControlsPolicy) -> BotControlsPolicy:
+            paused = set(policy.paused_channels)
+            if body.paused is True:
+                paused.add(channel)
+            elif body.paused is False:
+                paused.discard(channel)
+            mode = policy.onebot_mode_override
+            if body.reset_mode:
+                mode = None
+            elif body.mode is not None:
+                mode = body.mode
+            return policy.model_copy(update={
+                "paused_channels": [name for name in CHANNELS if name in paused],
+                "onebot_mode_override": mode,
+            })
+
+        summary = persist_bot_controls(settings, "control_bot_channel", "控制机器人通道", update)
+        return {"ok": True, "summary": summary, **bot_controls()}
 
     @api.get("/hardware")
     def hardware():

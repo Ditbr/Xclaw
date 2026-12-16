@@ -8,6 +8,7 @@ from typing import Any
 
 from xclaw.config import Settings
 from xclaw.models import DocumentTier, RawItemStatus
+from xclaw.observability.controls import resolve_effective_bot_controls
 from xclaw.observability.runtime import (
     CHANNEL_LABELS,
     CHANNELS,
@@ -455,6 +456,23 @@ def _chat_activity(
     }
 
 
+def bot_controls_payload(db: Database, settings: Settings) -> dict[str, Any]:
+    resolved = resolve_effective_bot_controls(db, settings)
+    runtimes = read_bot_runtimes(settings.data_dir, settings)
+    effective = resolved["effective"]
+    resolved["channels"] = [
+        {
+            "channel": channel, "display_name": CHANNEL_LABELS[channel],
+            "configured": runtime["configured"], "status": runtime["effective_status"],
+            "paused": channel in effective["paused_channels"],
+            "mode": effective["onebot_mode"] if channel == "onebot" else runtime["mode"],
+            "shared_process": runtime["shared_process"],
+        }
+        for channel, runtime in runtimes.items()
+    ]
+    return resolved
+
+
 def bot_analytics(
     db: Database, settings: Settings, *, now: datetime | None = None, stale_seconds: int = 120,
 ) -> dict[str, Any]:
@@ -463,6 +481,12 @@ def bot_analytics(
     runtimes = read_bot_runtimes(
         settings.data_dir, settings, stale_seconds=stale_seconds, now=current,
     )
+    resolved = resolve_effective_bot_controls(db, settings)
+    effective = resolved["effective"]
+    for channel, runtime in runtimes.items():
+        runtime["paused"] = channel in effective["paused_channels"]
+    if resolved["controls"]["onebot_mode_override"] is not None:
+        runtimes["onebot"]["mode"] = effective["onebot_mode"]
     bots = {
         channel: {
             "channel": channel, "display_name": CHANNEL_LABELS[channel],

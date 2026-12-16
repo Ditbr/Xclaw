@@ -1,8 +1,11 @@
 import builtins
 import json
+import re
 import runpy
 import shutil
+from base64 import b64encode
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,6 +17,7 @@ from typer.testing import CliRunner
 from xclaw.cli import app
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
+from xclaw.observability import app as dashboard_app
 from xclaw.observability.app import create_dashboard_app
 from xclaw.observability.hardware import collect_workspace_storage
 from xclaw.observability.runtime import BotRuntimeReporter
@@ -141,11 +145,34 @@ def test_dashboard_security_headers(workspace, path, status):
     assert response.headers["Referrer-Policy"] == "no-referrer"
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["X-Frame-Options"] == "DENY"
+    page = Path(dashboard_app.__file__).with_name("index.html").read_text(encoding="utf-8")
+    scripts = re.findall(r"<script\b[^>]*>(.*?)</script\s*>", page, re.IGNORECASE | re.DOTALL)
+    assert scripts
+    hashes = " ".join(
+        f"'sha256-{b64encode(sha256(script.encode()).digest()).decode()}'" for script in scripts
+    )
+    assert "script-src 'unsafe-inline'" not in response.headers["Content-Security-Policy"]
     assert response.headers["Content-Security-Policy"] == (
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        f"default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; "
         "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
+
+
+def test_dashboard_hashes_each_inline_script(workspace, tmp_path, monkeypatch):
+    scripts = ('\nconst text = "飞书 &amp; <b>";\n', "\n// second script\n")
+    page = tmp_path / "index.html"
+    page.write_text(
+        f"<SCRIPT type='module'>{scripts[0]}</SCRIPT>"
+        f"<script src='/external.js'>ignored</script><script>{scripts[1]}</script>",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dashboard_app, "__file__", str(tmp_path / "app.py"))
+    csp = TestClient(create_dashboard_app(*workspace)).get("/").headers["Content-Security-Policy"]
+    hashes = " ".join(
+        f"'sha256-{b64encode(sha256(script.encode()).digest()).decode()}'" for script in scripts
+    )
+    assert f"script-src {hashes};" in csp
 
 
 def test_overview_and_offline_shell(workspace):
@@ -416,6 +443,7 @@ def test_documents_and_search(workspace, monkeypatch):
         "/api/documents/doc-note",
         "/api/search?q=durable",
         "/api/bots",
+        "/api/bot-controls",
         "/api/hardware",
         "/api/analytics",
         "/api/diagnostics",
@@ -438,10 +466,14 @@ def test_auth_guard(workspace, path):
     assert client.get("/").status_code == 200
     response = client.get(path)
     assert response.status_code == 401
+    assert response.json()["detail"] == "Dashboard Bearer header required"
     assert response.headers["www-authenticate"] == "Bearer"
     assert client.get(path, headers={"Authorization": "Basic " + secret}).status_code == 401
     assert client.get(path, headers={"Authorization": "Bearer " + secret}).status_code == 200
-    assert client.get(path, params={"token": secret, "q": "durable"}).status_code == 200
+    assert client.get(path, params={"token": secret, "q": "durable"}).status_code == 401
+    assert client.get(
+        path, params={"token": "", "q": "durable"}, headers={"Authorization": f"Bearer {secret}"},
+    ).status_code == 401
 
 
 def test_snapshot_masks_activity_and_preserves_database(workspace):

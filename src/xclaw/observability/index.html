@@ -400,6 +400,81 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   background: var(--bad-soft); border: 1px solid #FECACA; color: #B42318;
 }
 
+/* ---------- bot controls ---------- */
+.pill.paused {
+  background: var(--warn-soft); border-color: #FCD34D; color: #B45309; font-weight: 650;
+}
+.btn.compact { height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; }
+.bot-ctrl-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding-top: 10px; border-top: 1px dashed var(--border);
+}
+.ctrl-note { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.ctrl-feedback:empty { display: none; }
+.ctrl-confirm {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; width: 100%;
+  padding: 7px 9px; border-radius: 8px; font-size: 12px;
+  background: var(--warn-soft); border: 1px solid #FDE68A; color: #92400E;
+}
+.ctrl-panel { display: grid; gap: 14px; min-width: 0; }
+.ctrl-block { display: grid; gap: 10px; min-width: 0; }
+.ctrl-block > h4 { font-size: 13.5px; font-weight: 650; color: var(--text); }
+.ctrl-cards {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; grid-auto-rows: 1fr;
+}
+.ctrl-card {
+  display: grid; gap: 8px; align-content: start; min-width: 0; padding: 12px 14px;
+  border: 1px solid var(--border); border-left: 3px solid var(--channel, var(--neutral));
+  border-radius: 10px; background: var(--surface-2);
+}
+.ctrl-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.ctrl-card-head strong { font-size: 13px; font-weight: 650; color: var(--text); }
+.ctrl-facts {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; margin: 0;
+}
+.ctrl-facts dt { font-size: 11.5px; color: var(--muted); }
+.ctrl-facts dd { margin: 0; font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.ctrl-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ctrl-segments {
+  display: inline-flex; align-items: center; gap: 3px; padding: 2px; border-radius: 9px;
+  background: var(--surface-3); border: 1px solid var(--border); flex-wrap: wrap;
+}
+.ctrl-segments button {
+  border: 0; background: transparent; padding: 4px 9px; border-radius: 6px;
+  font-size: 12px; color: var(--muted);
+}
+.ctrl-segments button[aria-pressed=true] {
+  background: var(--surface); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.ctrl-empty { justify-self: start; }
+.ctrl-empty[hidden] { display: none; }
+.ctrl-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
+.ctrl-span { grid-column: 1 / -1; }
+.ctrl-field { display: grid; gap: 5px; min-width: 0; font-size: 12px; color: var(--muted); }
+.ctrl-label { font-size: 12.5px; font-weight: 550; color: var(--text-2); }
+.ctrl-field textarea, .ctrl-field input[type=number] {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-2); font: inherit; font-size: 13px;
+}
+.ctrl-field textarea { min-height: 74px; resize: vertical; line-height: 1.5; }
+.ctrl-field input[type=number] { height: 32px; }
+.ctrl-field.is-invalid textarea, .ctrl-field.is-invalid input { border-color: var(--bad); }
+.ctrl-hint { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.ctrl-error { font-size: 12px; color: var(--bad); overflow-wrap: anywhere; }
+.ctrl-error[hidden] { display: none; }
+.ctrl-check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.ctrl-check input { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--brand); }
+.ctrl-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ctrl-banner {
+  display: grid; gap: 4px; padding: 10px 12px; border-radius: 9px; font-size: 12.5px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--info));
+  background: var(--tone-soft, var(--info-soft)); color: var(--text-2); overflow-wrap: anywhere;
+}
+.ctrl-banner strong { font-size: 13px; font-weight: 650; color: var(--tone, var(--info)); }
+
 /* ---------- resources ---------- */
 .res-list { display: grid; gap: 14px; }
 .res-card { display: grid; gap: 7px; }
@@ -817,6 +892,12 @@ body.detail-lock { overflow: hidden; }
   .span-6 { grid-column: span 12; }
   .ops-grid { grid-template-columns: minmax(0, 1fr); }
 }
+@container content (max-width: 900px) {
+  .ctrl-cards { grid-template-columns: minmax(0, 1fr); }
+}
+@container content (max-width: 820px) {
+  .ctrl-form { grid-template-columns: minmax(0, 1fr); }
+}
 @container content (max-width: 520px) {
   .gauge-grid { grid-template-columns: minmax(0, 1fr); }
 }
@@ -850,7 +931,7 @@ body.detail-lock { overflow: hidden; }
   .topbar { padding-inline: 16px; }
   .content { padding: 16px; }
   .kpis, .checks, .trend-grid, .gauge-grid, .cat-cards, .stat-grid.wide, .metrics, .bot-cards,
-  .ops-grid {
+  .ops-grid, .ctrl-cards, .ctrl-form {
     grid-template-columns: minmax(0, 1fr);
   }
   .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
@@ -1231,6 +1312,33 @@ async function apiPost(path) {
   }
   return response.json();
 }
+function describeApiError(payload, status) {
+  const fallback = status === 401 ? '请输入 Dashboard token 后再执行操作。'
+    : status === 403 ? '服务端未启用机器人控制操作。'
+    : '请求失败 (' + status + ')。';
+  const detail = payload?.detail;
+  if (typeof detail === 'string' && detail) return detail;
+  if (Array.isArray(detail) && detail.length) {
+    const parts = detail.map(item => {
+      const path = Array.isArray(item?.loc) ? item.loc.filter(part => part !== 'body').join('.') : '';
+      const message = item?.msg || '校验失败';
+      return path ? path + '：' + message : message;
+    }).filter(Boolean);
+    if (parts.length) return parts.join('；');
+  }
+  return fallback;
+}
+async function apiRequest(method, path, body) {
+  const headers = token ? {Authorization:'Bearer ' + token} : {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch('/api/' + path, {
+    method, headers, cache:'no-store',
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(describeApiError(payload, response.status));
+  return payload;
+}
 async function load(paths, render, {automatic = false, remember = true} = {}) {
   const id = ++requestId;
   if (remember) retry = () => load(paths, render);
@@ -1240,7 +1348,8 @@ async function load(paths, render, {automatic = false, remember = true} = {}) {
     notice.textContent = '加载中…';
   }
   try {
-    const data = Array.isArray(paths) ? await Promise.all(paths.map(api)) : await api(paths);
+    const data = Array.isArray(paths) ? await Promise.all(paths.map(path =>
+      typeof path === 'function' ? path() : api(path))) : await api(paths);
     if (id !== requestId) return;
     if (automatic && isEditing()) return;
     entryMotion = !automatic;
@@ -1539,7 +1648,384 @@ function resolveSharedProcess(bot, allBots) {
   return {shared: members.length >= 2, channels: members};
 }
 
-function botCard(parent, bot, allBots) {
+/* ---------- bot controls ---------- */
+let controlsState = null;
+let controlsFeedback = null;
+let controlsBusy = false;
+let controlsDirty = false;
+let controlsParts = null;
+let controlsFormNode = null;
+
+const onebotIdPattern = /^[1-9][0-9]{4,19}$/;
+const chatIdPattern = /^[A-Za-z0-9:_-]{3,128}$/;
+const splitTokens = text => String(text ?? '').split(/[\s,，、;；]+/).map(part => part.trim()).filter(Boolean);
+const fetchControls = () => api('bot-controls').catch(() => null);
+
+function controlsBlockReason(controls) {
+  if (!token) return '请先在顶部输入 Dashboard token 并点击「连接」后再操作。';
+  if (!controls) return '无法获取机器人控制状态。';
+  if (!controls.available) return controls.disabled_reason || '服务端未启用机器人控制。';
+  return '';
+}
+function channelState(entry) {
+  if (!entry) return mutedState;
+  if (entry.configured === false && entry.status === 'not_reported') return botStates.unconfigured;
+  return botStates[entry.status] ?? mutedState;
+}
+function renderControlsBanner(host) {
+  host.replaceChildren();
+  const note = controlsFeedback;
+  if (!note) return;
+  const banner = add(host, 'div', undefined, 'ctrl-banner ' + (note.tone || 'info'));
+  banner.setAttribute('role', note.tone === 'bad' ? 'alert' : 'status');
+  add(banner, 'strong', note.title);
+  add(banner, 'p', note.message);
+}
+async function controlChannel(channel, body, title) {
+  if (controlsBusy) return;
+  controlsBusy = true;
+  try {
+    const result = await apiRequest('POST', 'bot-controls/channels/' + encoded(channel), body);
+    controlsState = result;
+    controlsFeedback = {tone:'good', title, message: result.summary || '已生效。'};
+  } catch (error) {
+    controlsFeedback = {tone:'bad', title, message: error.message};
+  } finally {
+    controlsBusy = false;
+  }
+  if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);
+  else retry?.();
+}
+function pauseControl(host, {channel, name, paused, reason}) {
+  const render = () => {
+    host.replaceChildren();
+    const button = add(host, 'button', paused ? '恢复响应' : '暂停响应', 'btn compact');
+    button.type = 'button';
+    if (reason) {
+      button.disabled = true;
+      button.title = reason;
+      add(host, 'span', reason, 'ctrl-note');
+    } else {
+      button.title = paused ? '立即恢复该通道响应' : '暂停后该通道不再响应新消息';
+    }
+    button.onclick = () => {
+      if (paused) { controlChannel(channel, {paused:false}, '已恢复「' + name + '」'); return; }
+      host.replaceChildren();
+      const bar = add(host, 'div', undefined, 'ctrl-confirm');
+      add(bar, 'span', '确认暂停「' + name + '」？暂停后该通道将不再响应消息。');
+      const yes = add(bar, 'button', '确认暂停', 'btn compact primary');
+      yes.type = 'button';
+      yes.onclick = () => controlChannel(channel, {paused:true}, '已暂停「' + name + '」');
+      const no = add(bar, 'button', '取消', 'btn compact');
+      no.type = 'button';
+      no.onclick = render;
+    };
+  };
+  render();
+}
+function botControlRow(parent, bot, controls) {
+  const row = add(parent, 'div', undefined, 'bot-ctrl-row');
+  const state = (controls?.channels ?? []).find(item => item.channel === bot.channel);
+  const paused = bot.runtime.paused === true || state?.paused === true;
+  const reason = controlsBlockReason(controls);
+  pauseControl(add(row, 'div', undefined, 'ctrl-actions'),
+    {channel: bot.channel, name: bot.display_name, paused, reason});
+  if (bot.channel === 'onebot') {
+    const mode = state?.mode || bot.runtime.mode;
+    const next = mode === 'full' ? 'casual' : 'full';
+    const label = next === 'full' ? '全功能' : '闲聊';
+    const button = add(row, 'button', '切' + label, 'btn compact');
+    button.type = 'button';
+    if (reason) {
+      button.disabled = true;
+      button.title = reason;
+    } else {
+      button.title = '将 OneBot 模式切换为' + label;
+    }
+    button.onclick = () => controlChannel('onebot', {mode: next}, 'OneBot 模式已切换为' + label);
+  }
+  return row;
+}
+
+function renderControlCards(host, controls, reason) {
+  host.replaceChildren();
+  const entries = controls?.channels ?? [];
+  for (const [key, name] of channels) {
+    const state = entries.find(item => item.channel === key);
+    const title = state?.display_name ?? name;
+    const card = add(host, 'section', undefined, 'ctrl-card');
+    card.style.setProperty('--channel', channelColor(key));
+    const head = add(card, 'div', undefined, 'ctrl-card-head');
+    add(head, 'strong', title);
+    const badges = add(head, 'div', undefined, 'bot-badges');
+    const [label, tone] = channelState(state);
+    pill(badges, label, tone, true);
+    if (state?.paused) pill(badges, '已暂停', 'paused').title = '该通道已暂停响应';
+    const facts = add(card, 'dl', undefined, 'ctrl-facts');
+    for (const [name2, value] of [
+      ['暂停状态', state ? (state.paused ? '已暂停' : '运行中') : blank],
+      ['当前模式', state?.mode ?? blank],
+      ['已配置', state ? yesNo(state.configured) : blank],
+      ['共享进程', state ? (state.shared_process ? '是' : '否') : blank]
+    ]) {
+      const item = add(facts, 'div');
+      add(item, 'dt', name2);
+      add(item, 'dd', display(value));
+    }
+    pauseControl(add(card, 'div', undefined, 'ctrl-actions'),
+      {channel: key, name: title, paused: Boolean(state?.paused), reason});
+    if (key === 'onebot') {
+      const group = add(add(card, 'div', undefined, 'ctrl-actions'), 'div', undefined, 'ctrl-segments');
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', 'OneBot 模式');
+      const override = controls?.controls?.onebot_mode_override ?? null;
+      for (const [value, text] of [['casual','闲聊'],['full','全功能'],[null,'跟随 .env']]) {
+        const button = add(group, 'button', text);
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(override === value));
+        if (reason) {
+          button.disabled = true;
+          button.title = reason;
+        } else {
+          button.title = value === null ? '清除覆盖，恢复跟随 .env 配置' : '将 OneBot 模式切换为' + text;
+        }
+        button.onclick = () => value === null
+          ? controlChannel('onebot', {reset_mode:true}, 'OneBot 模式已恢复跟随 .env')
+          : controlChannel('onebot', {mode:value}, 'OneBot 模式已切换为' + text);
+      }
+    }
+  }
+}
+
+function buildControlsForm(controls, reason) {
+  const form = document.createElement('form');
+  form.className = 'ctrl-form';
+  const effective = controls?.effective ?? {};
+  const envDefaults = controls?.env_defaults ?? {};
+  const controlsNow = controls?.controls ?? {};
+  const validators = {};
+  const emptyChoice = {};
+  const markDirty = () => { controlsDirty = true; };
+
+  const allowFields = [
+    ['onebot_allowed_groups', 'QQ 小号允许群号', 'onebot', '留空表示不限制，多个群号用逗号或换行分隔'],
+    ['onebot_allowed_users', 'QQ 小号允许私聊 QQ 号', 'onebot', '留空表示不限制，多个 QQ 号用逗号或换行分隔'],
+    ['feishu_allowed_chats', '飞书允许会话 ID', 'chat', '留空表示不限制，多个会话 ID 用逗号或换行分隔'],
+    ['qq_allowed_chats', 'QQ 官方允许会话 ID', 'chat', '留空表示不限制，多个会话 ID 用逗号或换行分隔']
+  ];
+  for (const [key, label, kind, placeholder] of allowFields) {
+    const field = add(form, 'label', undefined, 'ctrl-field');
+    add(field, 'span', label, 'ctrl-label');
+    const area = add(field, 'textarea');
+    area.name = key;
+    area.id = 'ctrl-' + key;
+    area.rows = 3;
+    area.placeholder = placeholder;
+    area.value = (effective[key] ?? []).join('\n');
+    area.disabled = Boolean(reason);
+    if (reason) area.title = reason;
+    const override = controlsNow[key];
+    add(field, 'span', '当前生效 ' + (effective[key] ?? []).length + ' 条 · .env 默认 ' +
+      (envDefaults[key] ?? []).length + ' 条 · ' +
+      (override == null ? '当前跟随 .env' : override.length ? '当前为控制台覆盖' : '当前覆盖为不限制') +
+      ' · 留空时可在下方选择「明确不限制」或「沿用 .env」', 'ctrl-hint');
+    const error = add(field, 'span', undefined, 'ctrl-error');
+    error.hidden = true;
+    const choice = add(field, 'span', undefined, 'ctrl-segments ctrl-empty');
+    choice.setAttribute('role', 'group');
+    choice.setAttribute('aria-label', label + ' 留空时的含义');
+    const emptyModes = {};
+    let emptyMode = override == null ? 'env' : 'explicit';
+    emptyChoice[key] = () => emptyMode;
+    const paintChoice = () => {
+      const empty = splitTokens(area.value).length === 0;
+      choice.hidden = !empty;
+      for (const [mode, button] of Object.entries(emptyModes)) {
+        button.setAttribute('aria-pressed', String(mode === emptyMode));
+      }
+    };
+    for (const [mode, text, hint] of [
+      ['explicit', '明确不限制', '保存为 []，即该渠道不做任何白名单限制'],
+      ['env', '沿用 .env', '保存为 null，即回到 .env 默认配置']
+    ]) {
+      const button = add(choice, 'button', text);
+      button.type = 'button';
+      button.title = hint;
+      if (reason) button.disabled = true;
+      button.onclick = () => { emptyMode = mode; markDirty(); paintChoice(); };
+      emptyModes[mode] = button;
+    }
+    validators[key] = () => {
+      const tokens = splitTokens(area.value);
+      const invalid = tokens.filter(item => !(kind === 'onebot'
+        ? onebotIdPattern.test(item) : chatIdPattern.test(item)));
+      if (invalid.length) {
+        field.classList.add('is-invalid');
+        error.hidden = false;
+        error.textContent = (kind === 'onebot'
+          ? '需为 5–20 位纯数字（首位不能为 0）：'
+          : '需为 3–128 位字母、数字或 : _ - ：') + invalid.slice(0, 3).join('、') +
+          (invalid.length > 3 ? ' 等 ' + invalid.length + ' 项' : '');
+        return null;
+      }
+      field.classList.remove('is-invalid');
+      error.hidden = true;
+      error.textContent = '';
+      return tokens;
+    };
+    area.oninput = () => { markDirty(); validators[key](); paintChoice(); };
+    paintChoice();
+  }
+
+  const quotaFields = [
+    ['chat_rate_limit_per_hour', '单人每小时对话次数上限', 0, 500, '0 = 不限'],
+    ['media_daily_limit', '单人每日生图/改图次数上限', 0, 100, '0 = 不限'],
+    ['media_max_images_per_turn', '单轮最多生图数', 1, 4, '默认 2'],
+    ['media_max_files_per_turn', '单轮最多生成文件数', 1, 5, '默认 3']
+  ];
+  for (const [key, label, min, max, note] of quotaFields) {
+    const field = add(form, 'label', undefined, 'ctrl-field');
+    add(field, 'span', label, 'ctrl-label');
+    const input = add(field, 'input');
+    input.name = key;
+    input.id = 'ctrl-' + key;
+    input.type = 'number';
+    input.min = String(min);
+    input.max = String(max);
+    input.step = '1';
+    input.value = String(effective[key] ?? min);
+    input.disabled = Boolean(reason);
+    if (reason) input.title = reason;
+    add(field, 'span', '范围 ' + min + '–' + max + ' · ' + note + ' · .env 默认 ' +
+      display(envDefaults[key]), 'ctrl-hint');
+    const error = add(field, 'span', undefined, 'ctrl-error');
+    error.hidden = true;
+    validators[key] = () => {
+      const raw = input.value.trim();
+      const value = Number(raw);
+      if (!raw || !Number.isInteger(value) || value < min || value > max) {
+        field.classList.add('is-invalid');
+        error.hidden = false;
+        error.textContent = '请输入 ' + min + '–' + max + ' 之间的整数。';
+        return null;
+      }
+      field.classList.remove('is-invalid');
+      error.hidden = true;
+      error.textContent = '';
+      return value;
+    };
+    input.oninput = () => { markDirty(); validators[key](); };
+  }
+
+  const adminField = add(form, 'label', undefined, 'ctrl-field');
+  const checkRow = add(adminField, 'span', undefined, 'ctrl-check');
+  const box = add(checkRow, 'input');
+  box.name = 'media_admin_only';
+  box.id = 'ctrl-media_admin_only';
+  box.type = 'checkbox';
+  box.checked = Boolean(effective.media_admin_only);
+  box.disabled = Boolean(reason);
+  if (reason) box.title = reason;
+  add(checkRow, 'span', '仅管理员允许生图与生成文件');
+  add(adminField, 'span', '开启后仅管理员可触发生图与文件生成 · .env 默认 ' +
+    yesNo(envDefaults.media_admin_only), 'ctrl-hint');
+  box.onchange = markDirty;
+
+  const bar = add(form, 'div', undefined, 'ctrl-bar ctrl-span');
+  const save = add(bar, 'button', '保存并立即生效', 'btn primary');
+  save.type = 'submit';
+  const reset = add(bar, 'button', '恢复默认配置', 'btn');
+  reset.type = 'button';
+  if (reason) {
+    save.disabled = true;
+    reset.disabled = true;
+    save.title = reason;
+    reset.title = reason;
+  }
+  const submit = async (body, title) => {
+    if (controlsBusy) return;
+    controlsBusy = true;
+    save.disabled = true;
+    reset.disabled = true;
+    try {
+      const result = await apiRequest('PUT', 'bot-controls', body);
+      controlsState = result;
+      controlsDirty = false;
+      controlsFeedback = {tone:'good', title, message: result.summary || '配置已立即生效。'};
+    } catch (error) {
+      controlsFeedback = {tone:'bad', title: title + '失败', message: error.message};
+    } finally {
+      controlsBusy = false;
+    }
+    if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);
+    else retry?.();
+  };
+  reset.onclick = () => {
+    bar.replaceChildren();
+    const confirmBar = add(bar, 'div', undefined, 'ctrl-confirm');
+    add(confirmBar, 'span', '确认恢复默认？将清空全部控制台覆盖并回到 .env 默认配置。');
+    const yes = add(confirmBar, 'button', '确认恢复', 'btn compact primary');
+    yes.type = 'button';
+    yes.onclick = () => submit({reset:true}, '恢复默认配置');
+    const no = add(confirmBar, 'button', '取消', 'btn compact');
+    no.type = 'button';
+    no.onclick = () => { bar.replaceChildren(); bar.append(save, reset); };
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const body = {
+      paused_channels: [...(controlsNow.paused_channels ?? [])],
+      onebot_mode_override: controlsNow.onebot_mode_override ?? null,
+      media_admin_only: box.checked
+    };
+    let valid = true;
+    for (const [key] of allowFields) {
+      const tokens = validators[key]();
+      if (tokens === null) { valid = false; continue; }
+      body[key] = tokens.length ? tokens : (emptyChoice[key]() === 'env' ? null : []);
+    }
+    for (const [key] of quotaFields) {
+      const value = validators[key]();
+      if (value === null) { valid = false; continue; }
+      body[key] = value;
+    }
+    if (!valid) {
+      controlsFeedback = {tone:'bad', title:'保存失败', message:'表单存在非法输入，请修正后重试。'};
+      if (controlsParts) renderControlsBanner(controlsParts.bannerHost);
+      return;
+    }
+    submit(body, '保存成功');
+  };
+  return form;
+}
+
+function buildControlsPanel() {
+  const node = panel(document.createDocumentFragment(), '机器人控制、白名单与配额', 'panel',
+    '通道暂停、OneBot 模式、白名单与用量限额');
+  const note = node.head.querySelector('.panel-sub');
+  const body = add(node, 'div', undefined, 'ctrl-panel');
+  const bannerHost = add(body, 'div', undefined, 'ctrl-feedback');
+  const blockA = add(body, 'div', undefined, 'ctrl-block');
+  add(blockA, 'h4', '通道实时控制');
+  const cardsHost = add(blockA, 'div', undefined, 'ctrl-cards');
+  const blockB = add(body, 'div', undefined, 'ctrl-block');
+  add(blockB, 'h4', '白名单与用量限额设置');
+  const formHost = add(blockB, 'div');
+  return {node, note, bannerHost, cardsHost, formHost};
+}
+function renderControlsPanel(parent, controls) {
+  const parts = controlsParts || (controlsParts = buildControlsPanel());
+  if (controls) controlsState = controls;
+  const reason = controlsBlockReason(controls);
+  parts.note.textContent = reason || '通道暂停、OneBot 模式、白名单与用量限额';
+  renderControlsBanner(parts.bannerHost);
+  renderControlCards(parts.cardsHost, controls, reason);
+  if (!controlsDirty || !controlsFormNode) controlsFormNode = buildControlsForm(controls, reason);
+  parts.formHost.replaceChildren(controlsFormNode);
+  parent.append(parts.node);
+}
+
+function botCard(parent, bot, allBots, controls) {
   const {runtime:r, sessions:s, messages:m, traces:t} = bot;
   const shared = resolveSharedProcess(bot, allBots);
   const card = add(parent, 'section', undefined, 'card bot-card');
@@ -1557,6 +2043,7 @@ function botCard(parent, bot, allBots) {
     pill(badges, '共享进程', 'plain').title =
       '与 ' + shared.channels.map(channelName).join('、') + ' 共用进程 PID ' + num(r.pid);
   }
+  if (r.paused === true) pill(badges, '已暂停', 'paused').title = '该通道已暂停响应';
   const grid = stats(body, [
     ['24h 消息', num(m.last_24h)],
     ['活跃会话', pair(s.active_24h, s.total)],
@@ -1574,6 +2061,7 @@ function botCard(parent, bot, allBots) {
   add(foot, 'span', '最近活跃 ' + time(latest(r.last_message_at, m.last_message_at)));
   const error = botError(r);
   if (error) add(body, 'p', error, 'bot-error');
+  botControlRow(body, bot, controls);
   return card;
 }
 
@@ -1609,7 +2097,8 @@ function issuePreview(parent, diagnostics) {
   diagnostics.issues.slice(0, 4).forEach(issue => issueCard(list, issue));
   return block;
 }
-function monitor(parent, data) {
+function monitor(parent, payload) {
+  const [data, controls] = payload;
   const {diagnostics:d, bots:b, hardware:h} = data;
   updateHealth(d);
   const online = b.bots.filter(bot => bot.runtime.effective_status === 'online').length;
@@ -1636,8 +2125,11 @@ function monitor(parent, data) {
 
   const botSection = add(parent, 'div', undefined, 'stack');
   add(botSection, 'h2', '三机器人实时状态', 'section-title');
+  renderControlsBanner(add(botSection, 'div', undefined, 'ctrl-feedback'));
+  const blockReason = controlsBlockReason(controls);
+  if (blockReason) add(botSection, 'p', blockReason, 'ctrl-note');
   const cards = add(botSection, 'div', undefined, 'bot-cards');
-  b.bots.forEach(bot => botCard(cards, bot, b.bots));
+  b.bots.forEach(bot => botCard(cards, bot, b.bots, controls));
 
   const row4 = add(parent, 'div', undefined, 'grid');
   const left4 = add(row4, 'div', undefined, 'span-5 stack');
@@ -1679,7 +2171,8 @@ function comparison(parent, bots) {
   }));
   table(parent,rows,[['metric','指标'],...channels.map(([key,name]) => [key,name])]);
 }
-function renderBots(parent, data) {
+function renderBots(parent, payload) {
+  const [data, controls] = payload;
   const s = data.summary;
   const kpiRow = add(parent, 'div', undefined, 'kpis');
   kpi(kpiRow, {name:'message', label:'消息总量', value:num(s.messages.total), tone:'info',
@@ -1691,6 +2184,7 @@ function renderBots(parent, data) {
   kpi(kpiRow, {name:'coins', label:'24h Token', value:num(s.traces.tokens_24h), tone:'neutral',
     sub:'累计成本 ' + usd(s.traces.cost_usd_total) + ' · 未归属链路 ' +
       num(s.unattributed_traces_24h)});
+  renderControlsPanel(parent, controls);
   comparison(panel(parent,'运行与活动对比','panel','全部会话 ID 已脱敏展示'),data.bots);
   const charts = add(parent,'div',undefined,'grid');
   const chartLeft = add(charts,'div',undefined,'span-6 stack');
@@ -2084,6 +2578,12 @@ const detailFoot = document.querySelector('#detail-foot');
 let detailHeadMain, detailRefresh, detailClose;
 let detailSeq = 0, detailCheck = null, detailTrigger = null, detailDrawerOpen = false;
 let lastActionNotice = null;
+function saveDrawerScroll() {
+  if (detailDrawerOpen && detailCheck) drawerScroll.set(detailCheck.id, detailBody.scrollTop);
+}
+function applyDrawerScroll(id) {
+  detailBody.scrollTop = drawerScroll.has(id) ? drawerScroll.get(id) : 0;
+}
 const badgeTones = {
   ok:'good', '正常':'good', completed:'good', passed:'good', note:'good',
   started:'info', noop:'neutral',
@@ -2100,7 +2600,7 @@ function ensureDetailHeader() {
   const actions = add(detailHead, 'div', undefined, 'detail-head-actions');
   detailRefresh = add(actions, 'button', '刷新', 'btn');
   detailRefresh.type = 'button';
-  detailRefresh.onclick = () => fetchDiagnosticDetail();
+  detailRefresh.onclick = () => { saveDrawerScroll(); fetchDiagnosticDetail(); };
   detailClose = add(actions, 'button', '关闭', 'btn');
   detailClose.type = 'button';
   detailClose.onclick = () => closeDiagnosticDrawer();
@@ -2338,14 +2838,17 @@ function fetchDiagnosticDetail() {
     updateDetailHead(data.check || check, data.checked_at);
     renderDetailBody(data);
     renderDetailFooter(data);
+    applyDrawerScroll(check.id);
   }, error => {
     if (seq !== detailSeq) return;
     detailRefresh.disabled = false;
     renderDetailError(error.message);
+    detailBody.scrollTop = 0;
   });
 }
 function openDiagnosticDrawer(check, trigger) {
   if (!check || !check.id) return;
+  if (detailDrawerOpen && detailCheck && detailCheck.id !== check.id) saveDrawerScroll();
   const opening = !detailDrawerOpen;
   ensureDetailHeader();
   if (lastActionNotice && lastActionNotice.checkId !== check.id) lastActionNotice = null;
@@ -2365,6 +2868,7 @@ function openDiagnosticDrawer(check, trigger) {
 }
 function closeDiagnosticDrawer({focus = true} = {}) {
   if (!detailDrawerOpen) return;
+  saveDrawerScroll();
   detailDrawerOpen = false;
   detailSeq++;
   detailCheck = null;
@@ -2796,6 +3300,28 @@ const viewMeta = {
   runs:['流水线','工作区与运维'], traces:['链路追踪','工作区与运维'], documents:['知识库','工作区与运维'],
   jobs:['Scheduled Jobs','工作区与运维']
 };
+/* ---------- route scroll memory ---------- */
+const routeScroll = new Map();
+const drawerScroll = new Map();
+let activeRouteKey = 'view:monitor';
+let routePending = false;
+function saveRouteScroll() {
+  routeScroll.set(activeRouteKey, Math.max(0, window.scrollY));
+}
+function enterRoute(routeKey) {
+  saveRouteScroll();
+  activeRouteKey = routeKey;
+  routePending = true;
+}
+function settleRoute(automatic = false) {
+  if (!routePending) return;
+  routePending = false;
+  if (automatic) return;
+  const top = routeScroll.has(activeRouteKey) ? routeScroll.get(activeRouteKey) : 0;
+  const apply = () => window.scrollTo({top, behavior:'instant'});
+  apply();
+  requestAnimationFrame(() => { apply(); requestAnimationFrame(apply); });
+}
 function draw(name, render, {automatic = false} = {}) {
   hideTip();
   const focused = document.activeElement;
@@ -2806,10 +3332,11 @@ function draw(name, render, {automatic = false} = {}) {
   render(fragment);
   view.replaceChildren(fragment);
   if (focusFallback) nav.focus({preventScroll:true});
+  settleRoute(automatic);
 }
 const monitoring = {
-  monitor:['snapshot',monitor],
-  bots:['bots',renderBots],
+  monitor:[['snapshot', fetchControls], monitor],
+  bots:[['bots', fetchControls], renderBots],
   diagnostics:[['diagnostics','analytics'],(parent,[data,llm]) => renderDiagnostics(parent,data,llm)],
   hardware:['hardware',renderHardware],
   analytics:['analytics',renderAnalytics],
@@ -2863,12 +3390,14 @@ const spanColumns = [
 const docColumns = [
   ['title','标题'],['doc_tier','层级'],['published_at','发布时间',time],['summary','摘要']
 ];
-function details(path, render, title) {
+function details(path, render, title, routeKey) {
+  enterRoute(routeKey);
   detailOpen = true;
   load(path,data => {
     view.replaceChildren();
     if (title) setPageTitle(title);
     render(data);
+    settleRoute();
   });
 }
 function openDocument(row) {
@@ -2880,8 +3409,10 @@ function openDocument(row) {
     add(view,'p',[doc.doc_tier,doc.doc_id,time(doc.published_at),doc.source_url]
       .filter(Boolean).join(' · '),'muted');
     add(view,'pre',display(doc.body_markdown));
-  }, row.title);
+  }, row.title, 'detail:doc:' + row.doc_id);
 }
+const documentsState = {mode:'browse', doc_tier:'', include_inbox:false, offset:0, q:'', searchMode:'hybrid'};
+const docPageSize = 100;
 const pages = {
   jobs() {
     const results = add(view,'div');
@@ -2893,6 +3424,7 @@ const pages = {
         ['next_run_at','下次运行',time],['last_run_at','上次运行',time],
         ['chat_id_masked','会话'],['created_at','创建时间',time]
       ]);
+      settleRoute();
     });
   },
   runs() {
@@ -2916,7 +3448,8 @@ const pages = {
           ['step_name','步骤'],['created_at','时间',time],['state','状态']
         ]);
         table(panel(view,'链路时间线'),data.traces,spanColumns);
-      }, row.run_id));
+      }, row.run_id, 'detail:run:' + row.run_id));
+      settleRoute();
     });
   },
   traces() {
@@ -2924,6 +3457,7 @@ const pages = {
     const refresh = params => load('traces?' + params,rows => {
       results.replaceChildren();
       table(results,rows,spanColumns);
+      settleRoute();
     });
     filters(block,[
       {name:'run_id',label:'Run ID'},{name:'span_name',label:'Span'},{name:'model',label:'模型'},
@@ -2933,36 +3467,98 @@ const pages = {
     refresh('');
   },
   documents() {
-    const pageSize = 100;
-    const browse = (params, offset = 0) => {
-      params = new URLSearchParams(params);
-      params.set('limit',pageSize); params.set('offset',offset);
-      load('documents?' + params,rows => {
+    const block = panel(view,'知识库','panel','分层浏览或使用 Hybrid / BM25 检索，点击标题阅读正文');
+    const browseForm = add(block,'form',undefined,'filters');
+    const tierField = add(browseForm,'label','层级','field');
+    const tier = add(tierField,'select');
+    tier.name = 'doc_tier';
+    for (const [value,label] of [['','全部'],['note','Note'],['digest','Digest'],['inbox','Inbox']]) {
+      add(tier,'option',label).value = value;
+    }
+    tier.value = documentsState.doc_tier;
+    const inboxField = add(browseForm,'label',undefined,'field check');
+    const inbox = add(inboxField,'input');
+    inbox.type = 'checkbox';
+    inbox.name = 'include_inbox';
+    inbox.checked = documentsState.include_inbox;
+    add(inboxField,'span','包含 Inbox');
+    add(browseForm,'button','浏览','btn').type = 'submit';
+
+    const searchForm = add(block,'form',undefined,'filters');
+    const queryField = add(searchForm,'label','关键词','field');
+    const query = add(queryField,'input');
+    query.name = 'q';
+    query.value = documentsState.q;
+    const modeField = add(searchForm,'label','模式','field');
+    const mode = add(modeField,'select');
+    mode.name = 'mode';
+    for (const [value,label] of [['hybrid','Hybrid'],['bm25','BM25']]) add(mode,'option',label).value = value;
+    mode.value = documentsState.searchMode;
+    add(searchForm,'button','搜索','btn').type = 'submit';
+
+    const results = add(block,'div');
+    const browse = () => {
+      const params = new URLSearchParams();
+      if (documentsState.doc_tier) params.set('doc_tier', documentsState.doc_tier);
+      if (documentsState.include_inbox) params.set('include_inbox','true');
+      params.set('limit', String(docPageSize));
+      params.set('offset', String(documentsState.offset));
+      load('documents?' + params, rows => {
         results.replaceChildren();
-        table(results,rows,docColumns,openDocument);
+        table(results, rows, docColumns, openDocument);
         const controls = add(results,'div',undefined,'actions');
-        const previous = add(controls,'button','上一页','btn'); previous.type = 'button';
-        previous.disabled = offset === 0;
-        previous.onclick = () => browse(params,offset - pageSize);
-        add(controls,'span','第 ' + num(offset / pageSize + 1) + ' 页 · 本页 ' + num(rows.length) + ' 条','eyebrow');
-        const next = add(controls,'button','下一页','btn'); next.type = 'button';
-        next.disabled = rows.length < pageSize;
-        next.onclick = () => browse(params,offset + pageSize);
+        const previous = add(controls,'button','上一页','btn');
+        previous.type = 'button';
+        previous.disabled = documentsState.offset === 0;
+        previous.onclick = () => {
+          documentsState.offset = Math.max(0, documentsState.offset - docPageSize);
+          browse();
+        };
+        add(controls,'span','第 ' + num(documentsState.offset / docPageSize + 1) + ' 页 · 本页 ' +
+          num(rows.length) + ' 条','eyebrow');
+        const next = add(controls,'button','下一页','btn');
+        next.type = 'button';
+        next.disabled = rows.length < docPageSize;
+        next.onclick = () => {
+          documentsState.offset += docPageSize;
+          browse();
+        };
+        settleRoute();
       });
     };
-    const block = panel(view,'知识库','panel','分层浏览或使用 Hybrid / BM25 检索，点击标题阅读正文');
-    filters(block,[
-      {name:'doc_tier',label:'层级',choices:[['','全部'],['note','Note'],['digest','Digest'],['inbox','Inbox']]},
-      {name:'include_inbox',label:'包含 Inbox',type:'checkbox',value:'true'}
-    ],'浏览',params => browse(params));
-    filters(block,[
-      {name:'q',label:'关键词'},{name:'mode',label:'模式',choices:[['hybrid','Hybrid'],['bm25','BM25']]}
-    ],'搜索',params => load('search?' + params,rows => {
-      results.replaceChildren();
-      table(results,rows,[['title','标题'],['score','得分',num],['content','摘要']],openDocument);
-    }));
-    const results = add(block,'div');
-    browse('');
+    const search = () => {
+      const params = new URLSearchParams();
+      params.set('q', documentsState.q);
+      params.set('mode', documentsState.searchMode);
+      load('search?' + params, rows => {
+        results.replaceChildren();
+        table(results, rows, [['title','标题'],['score','得分',num],['content','摘要']], openDocument);
+        settleRoute();
+      });
+    };
+    browseForm.onsubmit = event => {
+      event.preventDefault();
+      documentsState.mode = 'browse';
+      documentsState.doc_tier = tier.value;
+      documentsState.include_inbox = inbox.checked;
+      documentsState.offset = 0;
+      browse();
+    };
+    searchForm.onsubmit = event => {
+      event.preventDefault();
+      const text = query.value.trim();
+      if (!text) {
+        results.replaceChildren();
+        add(results,'p','请输入关键词后再搜索。','chart-empty');
+        return;
+      }
+      documentsState.mode = 'search';
+      documentsState.q = text;
+      documentsState.searchMode = mode.value;
+      search();
+    };
+    if (documentsState.mode === 'search' && documentsState.q) search();
+    else browse();
   }
 };
 function closeDrawer() {
@@ -2970,6 +3566,7 @@ function closeDrawer() {
   document.querySelector('#menu-toggle').setAttribute('aria-expanded','false');
 }
 function selectView(name) {
+  enterRoute('view:' + name);
   closeDiagnosticDrawer({focus: false});
   ++requestId;
   pending = false;

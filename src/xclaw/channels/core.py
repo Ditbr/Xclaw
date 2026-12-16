@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
+from collections import OrderedDict, deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
@@ -16,6 +17,8 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from sqlite3 import IntegrityError
 from stat import S_ISREG
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -35,6 +38,7 @@ from xclaw.config import (
 from xclaw.llm.image_gen import MAX_IMAGE_EDIT_BYTES, ImageTimeoutError, edit_image_bytes
 from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image
 from xclaw.models import DocumentRecord
+from xclaw.observability.controls import BotControlsPolicy, load_bot_controls
 from xclaw.observability.runtime import BotRuntimeReporter, classify_channel
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_chat_artifact
 from xclaw.pipeline.ingest import (
@@ -713,6 +717,79 @@ async def shared_model_router(
         yield router
 
 
+@dataclass(frozen=True)
+class AssistantBehavior:
+    assistant_prompt: str
+    image_prompt: str
+    image_prompt_with_caption: bool
+    enable_knowledge_tools: bool
+    enable_web_tools: bool
+    enable_watchlist: bool
+    enable_memory: bool
+    enable_ingest: bool
+    help_text: str | None
+
+
+class _SlidingWindow:
+    def __init__(self, seconds: int, max_count: int) -> None:
+        self._seconds = seconds
+        self._max_count = max_count
+        self._events: dict[tuple[str, str], deque[float]] = {}
+        self._pending: dict[tuple[str, str], int] = {}
+        self._lock = Lock()
+        self._next_cleanup = 0.0
+
+    def _events_for(self, key: tuple[str, str], now: float) -> deque[float]:
+        cutoff = now - self._seconds
+        if now >= self._next_cleanup:
+            self._events = {
+                actor: events for actor, events in self._events.items()
+                if events and events[-1] > cutoff
+            }
+            self._next_cleanup = now + 60.0
+        events = self._events.setdefault(key, deque(maxlen=self._max_count))
+        while events and events[0] <= cutoff:
+            events.popleft()
+        return events
+
+    def allow_and_count(self, key: tuple[str, str], limit: int) -> bool:
+        with self._lock:
+            now = monotonic()
+            events = self._events_for(key, now)
+            if limit and len(events) >= limit:
+                return False
+            events.append(now)
+            return True
+
+    @contextmanager
+    def reserve(self, key: tuple[str, str], limit: int) -> Iterator[None]:
+        with self._lock:
+            events = self._events_for(key, monotonic())
+            pending = self._pending.get(key, 0)
+            if limit and len(events) + pending >= limit:
+                raise ToolError(
+                    f"今日图片生成/编辑次数已达上限（{limit} 次/24小时），请明日再试。"
+                )
+            self._pending[key] = pending + 1
+        delivered = False
+        try:
+            yield
+            delivered = True
+        finally:
+            with self._lock:
+                if delivered:
+                    now = monotonic()
+                    self._events_for(key, now).append(now)
+                if self._pending[key] == 1:
+                    del self._pending[key]
+                else:
+                    self._pending[key] -= 1
+
+
+_PAUSED_MESSAGE = "当前通道已在控制台暂停响应，请在看板恢复后再试。"
+_MEDIA_ADMIN_MESSAGE = "图片与文件生成当前仅限管理员使用。"
+
+
 class AssistantService:
     """Process assistant messages independently of the channel transport."""
 
@@ -762,21 +839,29 @@ class AssistantService:
         self._channel_name = channel_name
         self._reply_prefix_setting_key = reply_prefix_setting_key
         self._default_reply_prefix = default_reply_prefix
-        self._assistant_prompt = (
-            _ASSISTANT_PROMPT.format(channel=channel_name)
-            if assistant_prompt is None else assistant_prompt
+        self._default_behavior = AssistantBehavior(
+            assistant_prompt=(
+                _ASSISTANT_PROMPT.format(channel=channel_name)
+                if assistant_prompt is None else assistant_prompt
+            ),
+            image_prompt=_IMAGE_PROMPT if image_prompt is None else image_prompt,
+            image_prompt_with_caption=image_prompt_with_caption,
+            enable_knowledge_tools=enable_knowledge_tools,
+            enable_web_tools=enable_web_tools,
+            enable_watchlist=enable_watchlist,
+            enable_memory=enable_memory,
+            enable_ingest=enable_ingest,
+            help_text=help_text,
         )
-        self._image_prompt = _IMAGE_PROMPT if image_prompt is None else image_prompt
-        self._image_prompt_with_caption = image_prompt_with_caption
+        self._behavior_override: ContextVar[AssistantBehavior | None] = ContextVar(
+            "assistant_behavior_override", default=None,
+        )
+        self._policy_override: ContextVar[BotControlsPolicy | None] = ContextVar(
+            "assistant_policy_override", default=None,
+        )
         self._prompt_context_provider = prompt_context_provider
         self._speaker_label_provider = speaker_label_provider
         self._delayed_progress_seconds = delayed_progress_seconds
-        self._enable_knowledge_tools = enable_knowledge_tools
-        self._enable_web_tools = enable_web_tools
-        self._enable_watchlist = enable_watchlist
-        self._enable_memory = enable_memory
-        self._enable_ingest = enable_ingest
-        self._help_text = help_text
         self._extra_tools_registrar = extra_tools_registrar
         self._tool_output_limit = tool_output_limit
         self._plugins = tuple(plugins)
@@ -795,6 +880,28 @@ class AssistantService:
         self._seen_messages: OrderedDict[str, None] = OrderedDict()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._reporter: BotRuntimeReporter | None = None
+        self._chat_quota = _SlidingWindow(60 * 60, 500)
+        self._daily_media_quota = _SlidingWindow(24 * 60 * 60, 100)
+
+    @property
+    def _behavior(self) -> AssistantBehavior:
+        return self._behavior_override.get() or self._default_behavior
+
+    def _current_policy(self) -> BotControlsPolicy:
+        return self._policy_override.get() or load_bot_controls(self._db)
+
+    @contextmanager
+    def use_message_controls(
+        self, policy: BotControlsPolicy, behavior: AssistantBehavior,
+    ) -> Iterator[None]:
+        """Keep concurrent messages on the policy and behavior selected at dispatch."""
+        policy_token = self._policy_override.set(policy)
+        behavior_token = self._behavior_override.set(behavior)
+        try:
+            yield
+        finally:
+            self._behavior_override.reset(behavior_token)
+            self._policy_override.reset(policy_token)
 
     def attach_reporter(self, reporter: BotRuntimeReporter | None) -> None:
         self._reporter = reporter
@@ -941,18 +1048,104 @@ class AssistantService:
             allowed = self._settings.admin_open_id_set
         return not allowed or open_id.strip() in allowed
 
+    def _is_controls_admin(self, open_id: str) -> bool:
+        """Grant dashboard policy exemptions only to explicitly configured administrators."""
+        allowed = self._admin_open_ids
+        if allowed is None:
+            allowed = self._settings.admin_open_id_set
+        return open_id.strip() in allowed
+
+    async def _reply_help(self, message_id: str) -> None:
+        if self._behavior.help_text is None:
+            await self._send_reply_card(message_id, build_help_card())
+        else:
+            await self._send_text(message_id, self._behavior.help_text)
+
+    async def _reply_status(self, message_id: str, *, paused: bool = False) -> None:
+        stats = self._db.get_stats()
+        reply = (
+            "Xclaw 状态："
+            f"信源 {stats['sources_count']} | 原始条目 {stats['raw_items_count']} | "
+            f"知识文档 {stats['documents_count']} | Chunks {stats['chunks_count']}"
+        )
+        await self._send_text(message_id, f"{reply}\n{_PAUSED_MESSAGE}" if paused else reply)
+
+    async def intercept_message(
+        self, *, chat_id: str, message_id: str, sender_open_id: str, command: str = "",
+        policy: BotControlsPolicy | None = None,
+    ) -> bool | None:
+        policy = policy if policy is not None else self._current_policy()
+        channel = classify_channel(chat_id)
+        admin = self._is_controls_admin(sender_open_id)
+        if channel in policy.paused_channels:
+            if not admin:
+                return False
+            if command == "/status":
+                await self._reply_status(message_id, paused=True)
+            else:
+                await self._send_text(message_id, _PAUSED_MESSAGE)
+                if command == "/help":
+                    await self._reply_help(message_id)
+            return True
+        allowed = {"feishu": policy.feishu_allowed_chats, "qq": policy.qq_allowed_chats}
+        if (chats := allowed.get(channel)) and chat_id not in chats and not admin:
+            return False
+        return None
+
+    @staticmethod
+    def _quota_key(chat_id: str, sender_open_id: str) -> tuple[str, str]:
+        return classify_channel(chat_id), sender_open_id.strip() or chat_id
+
+    async def _chat_rate_allowed(
+        self, chat_id: str, message_id: str, sender_open_id: str, policy: BotControlsPolicy,
+    ) -> bool:
+        limit = policy.chat_rate_limit_per_hour
+        if self._is_controls_admin(sender_open_id) or self._chat_quota.allow_and_count(
+            self._quota_key(chat_id, sender_open_id), limit,
+        ):
+            return True
+        await self._send_text(
+            message_id, f"本小时对话次数已达上限（{limit} 次/小时），请稍后再试。",
+        )
+        return False
+
+    def _daily_media_attempt(
+        self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
+    ) -> AbstractContextManager[None]:
+        if self._is_controls_admin(sender_open_id):
+            return nullcontext()
+        return self._daily_media_quota.reserve(
+            self._quota_key(chat_id, sender_open_id), policy.media_daily_limit,
+        )
+
     async def handle_file_message(
         self, *, chat_id: str, message_id: str, file_key: str, file_name: str,
-        sender_open_id: str = "",
+        sender_open_id: str = "", file_size: int | None = None,
     ) -> bool:
         if not message_id or self._mark_seen(message_id):
             return False
         if self._reporter is not None:
             self._reporter.record_message_received()
-        if self._enable_ingest and not self._is_admin(sender_open_id):
+        chat_id = chat_id.strip()
+        intercepted = await self.intercept_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
+        )
+        if intercepted is not None:
+            return intercepted
+        name = file_name.strip().lower()
+        max_bytes = None
+        if name.endswith(".pdf"):
+            max_bytes = _MAX_PDF_BYTES
+        elif name.endswith(OFFICE_ATTACHMENT_SUFFIXES):
+            max_bytes = MAX_OFFICE_BYTES
+        elif name.endswith(_TEXT_ATTACHMENT_SUFFIXES):
+            max_bytes = _MAX_TEXT_ATTACHMENT_BYTES
+        if max_bytes is not None and file_size is not None and file_size > max_bytes:
+            await self._send_text(message_id, f"附件超过大小限制（{max_bytes} 字节）。")
+            return True
+        if self._behavior.enable_ingest and not self._is_admin(sender_open_id):
             await self._send_text(message_id, "该操作仅限管理员执行。")
             return True
-        name = file_name.strip().lower()
         if name.endswith(".pdf"):
             await self._send_text(
                 message_id,
@@ -979,9 +1172,16 @@ class AssistantService:
             )
         return True
 
-    async def handle_unsupported_media(self, *, message_id: str) -> bool:
+    async def handle_unsupported_media(
+        self, *, message_id: str, chat_id: str = "", sender_open_id: str = "",
+    ) -> bool:
         if not message_id or self._mark_seen(message_id):
             return False
+        intercepted = await self.intercept_message(
+            chat_id=chat_id.strip(), message_id=message_id, sender_open_id=sender_open_id,
+        )
+        if intercepted is not None:
+            return intercepted
         await self._send_text(
             message_id,
             "当前已支持文本、链接、PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown 和 CSV 文档"
@@ -1061,14 +1261,26 @@ class AssistantService:
 
     async def _reply_with_image_edit(
         self, chat_id: str, message_id: str, data: bytes, prompt: str, question: str,
-        send_image: SendMedia,
+        send_image: SendMedia, *, sender_open_id: str, policy: BotControlsPolicy,
     ) -> None:
         try:
-            async with self._delayed_progress(message_id, lambda: "正在修改图片中，稍微等我一下…"):
-                result = await edit_image_bytes(
-                    data, prompt, settings=self._settings, db=self._db,
-                    run_id=f"edit-{classify_channel(chat_id)}-{uuid4().hex[:10]}",
-                )
+            with self._daily_media_attempt(chat_id, sender_open_id, policy):
+                async with self._delayed_progress(
+                    message_id, lambda: "正在修改图片中，稍微等我一下…",
+                ):
+                    result = await edit_image_bytes(
+                        data, prompt, settings=self._settings, db=self._db,
+                        run_id=f"edit-{classify_channel(chat_id)}-{uuid4().hex[:10]}",
+                    )
+                try:
+                    await send_image(result.data, result.filename)
+                except Exception as error:
+                    self._record_error(error)
+                    logger.warning("Could not deliver edited image (%s)", type(error).__name__)
+                    raise ToolError("图片已修改，但发送失败，请稍后重试。") from error
+        except ToolError as error:
+            await self._send_text(message_id, str(error))
+            return
         except (ImageTimeoutError, TimeoutError) as error:
             self._record_error(error)
             await self._send_text(message_id, "图片修改超时，请稍后重试。")
@@ -1079,13 +1291,6 @@ class AssistantService:
             await self._send_text(
                 message_id, "图片修改失败，请检查图片格式、大小和修改要求后重试。",
             )
-            return
-        try:
-            await send_image(result.data, result.filename)
-        except Exception as error:
-            self._record_error(error)
-            logger.warning("Could not deliver edited image (%s)", type(error).__name__)
-            await self._send_text(message_id, "图片已修改，但发送失败，请稍后重试。")
             return
         saved = await asyncio.to_thread(
             self._save_chat_latest_image, chat_id, result.data, result.filename,
@@ -1108,7 +1313,19 @@ class AssistantService:
             self._reporter.record_message_received()
         chat_id = chat_id.strip()
         prompt = _MENTION_RE.sub(" ", prompt).strip()
+        policy = self._current_policy()
+        intercepted = await self.intercept_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
+            policy=policy,
+        )
+        if intercepted is not None:
+            return intercepted
         edit_prompt = _extract_image_edit_prompt(prompt)
+        if edit_prompt and policy.media_admin_only and not self._is_controls_admin(sender_open_id):
+            await self._send_text(message_id, _MEDIA_ADMIN_MESSAGE)
+            return True
+        if not await self._chat_rate_allowed(chat_id, message_id, sender_open_id, policy):
+            return True
         send_image = self._media_sender(message_id, "reply_image")
         lock = self._chat_locks.setdefault(chat_id, asyncio.Lock()) if chat_id else nullcontext()
         async with lock:
@@ -1141,7 +1358,7 @@ class AssistantService:
                     await self._reply_with_image_edit(
                         chat_id, message_id, data, edit_prompt,
                         self._speaker_question(chat_id, sender_open_id, f"[图片] {prompt}"),
-                        send_image,
+                        send_image, sender_open_id=sender_open_id, policy=policy,
                     )
                 elif use_vision:
                     await self._analyze_chat_image(
@@ -1201,9 +1418,9 @@ class AssistantService:
         try:
             if len(data) > _MAX_IMAGE_BYTES:
                 raise IngestError("图片超过 5 MiB 的图片理解大小限制。")
-            vision_prompt = prompt or self._image_prompt
-            if prompt and self._image_prompt_with_caption:
-                vision_prompt = f"{self._image_prompt}\n{prompt}"
+            vision_prompt = prompt or self._behavior.image_prompt
+            if prompt and self._behavior.image_prompt_with_caption:
+                vision_prompt = f"{self._behavior.image_prompt}\n{prompt}"
             async with self._chat_semaphore:
                 analysis = await analyze_image(
                     data, prompt=self._speaker_question(
@@ -1251,8 +1468,24 @@ class AssistantService:
         chat_id = chat_id.strip()
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
+        policy = self._current_policy()
+        intercepted = await self.intercept_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
+            command=cmd, policy=policy,
+        )
+        if intercepted is not None:
+            return intercepted
+        image_edit = cmd.lower() in _IMAGE_EDIT_COMMANDS
+        if image_edit and policy.media_admin_only and not self._is_controls_admin(sender_open_id):
+            await self._send_text(message_id, _MEDIA_ADMIN_MESSAGE)
+            return True
+        if (
+            not cmd.startswith("/") or cmd in {"/ask", "/dive", "/web", "/search"}
+            or image_edit
+        ) and not await self._chat_rate_allowed(chat_id, message_id, sender_open_id, policy):
+            return True
         is_admin = self._is_admin(sender_open_id)
-        if self._enable_ingest and cmd == "/ingest" and not is_admin:
+        if self._behavior.enable_ingest and cmd == "/ingest" and not is_admin:
             await self._send_text(message_id, "该操作仅限管理员执行。")
             return True
 
@@ -1274,14 +1507,14 @@ class AssistantService:
                 and argument.split(maxsplit=1)[0] in {"enable", "disable", "reset", "add", "remove"}
             )
         )
-        if self._enable_knowledge_tools and admin_command and not is_admin:
+        if self._behavior.enable_knowledge_tools and admin_command and not is_admin:
             await self._send_text(message_id, "该操作仅限管理员执行。")
-        elif self._enable_knowledge_tools and cmd == "/collect":
+        elif self._behavior.enable_knowledge_tools and cmd == "/collect":
             await self._send_text(message_id, "正在触发采集与情报漏斗，完成后自动推送结果...")
             self._schedule(self._collect(chat_id, message_id))
-        elif self._enable_knowledge_tools and cmd == "/weekly":
+        elif self._behavior.enable_knowledge_tools and cmd == "/weekly":
             await self._schedule_weekly(chat_id, message_id, argument)
-        elif self._enable_ingest and is_admin and (
+        elif self._behavior.enable_ingest and is_admin and (
             cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned)
         ):
             url = argument if cmd == "/ingest" else cleaned
@@ -1290,18 +1523,17 @@ class AssistantService:
             else:
                 await self._send_text(message_id, "正在抓取并研读该链接，完成后自动推送知识卡片...")
                 self._schedule(self._ingest(chat_id, message_id, url))
-        elif self._enable_watchlist and cmd in _JOB_COMMANDS:
+        elif self._behavior.enable_watchlist and cmd in _JOB_COMMANDS:
             await self._handle_watch_command(chat_id, message_id, cmd, argument)
         elif cmd == "/help":
-            if self._help_text is None:
-                await self._send_reply_card(message_id, build_help_card())
-            else:
-                await self._send_text(message_id, self._help_text)
-        elif chat_id:
-            async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
-                await self._handle_message(chat_id, message_id, cleaned, sender_open_id)
+            await self._reply_help(message_id)
         else:
-            await self._handle_message(chat_id, message_id, cleaned, sender_open_id)
+            lock = (
+                self._chat_locks.setdefault(chat_id, asyncio.Lock()) if chat_id else nullcontext()
+            )
+            with self.use_message_controls(policy, self._behavior):
+                async with lock:
+                    await self._handle_message(chat_id, message_id, cleaned, sender_open_id, policy)
         return True
 
     async def _handle_watch_command(
@@ -1354,12 +1586,13 @@ class AssistantService:
             await self._deliver_command_card(job["chat_id"], message_id, card)
 
     async def _handle_message(
-        self, chat_id: str, message_id: str, cleaned: str, sender_open_id: str
+        self, chat_id: str, message_id: str, cleaned: str, sender_open_id: str,
+        policy: BotControlsPolicy,
     ) -> None:
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
 
-        if not self._enable_knowledge_tools and cmd in _KNOWLEDGE_COMMANDS:
+        if not self._behavior.enable_knowledge_tools and cmd in _KNOWLEDGE_COMMANDS:
             await self._send_text(message_id, _UNKNOWN_COMMAND_REPLY)
             return
 
@@ -1377,7 +1610,7 @@ class AssistantService:
             await self._send_text(message_id, reply)
             return
 
-        if self._enable_web_tools and cmd == "/web":
+        if self._behavior.enable_web_tools and cmd == "/web":
             if not argument:
                 await self._send_text(message_id, "用法：/web <关键词>")
             else:
@@ -1411,10 +1644,11 @@ class AssistantService:
             await self._reply_with_image_edit(
                 chat_id, message_id, data, argument,
                 self._speaker_question(chat_id, sender_open_id, cleaned), send_image,
+                sender_open_id=sender_open_id, policy=policy,
             )
             return
 
-        if self._enable_memory and cmd == "/memory":
+        if self._behavior.enable_memory and cmd == "/memory":
             await self._reply_memory(message_id, sender_open_id.strip() or chat_id, argument)
             return
 
@@ -1471,13 +1705,7 @@ class AssistantService:
             return
 
         if cmd == "/status":
-            stats = self._db.get_stats()
-            reply = (
-                "Xclaw 状态："
-                f"信源 {stats['sources_count']} | 原始条目 {stats['raw_items_count']} | "
-                f"知识文档 {stats['documents_count']} | Chunks {stats['chunks_count']}"
-            )
-            await self._send_text(message_id, reply)
+            await self._reply_status(message_id)
             return
 
         if cmd == "/recent":
@@ -1864,7 +2092,7 @@ class AssistantService:
             return
 
         cited_docs = []
-        if self._enable_knowledge_tools:
+        if self._behavior.enable_knowledge_tools:
             refs = dict.fromkeys(
                 bracketed or inline_code
                 for bracketed, inline_code in _DOC_REFERENCE_RE.findall(_card_markdown(text))
@@ -1927,7 +2155,9 @@ class AssistantService:
                     )
 
         is_admin = self._is_admin(sender_open_id)
-        memory_scope = (sender_open_id.strip() or chat_id.strip()) if self._enable_memory else ""
+        policy = self._current_policy()
+        behavior = self._behavior
+        memory_scope = (sender_open_id.strip() or chat_id.strip()) if behavior.enable_memory else ""
         channel = classify_channel(chat_id)
         run_id = f"chat-{channel}-{uuid4().hex[:10]}"
 
@@ -1939,7 +2169,7 @@ class AssistantService:
                 self._settings.data_dir / "tool_outputs", output_limit=self._tool_output_limit
             ) as context:
                 registry = ToolRegistry(timeout=max(20.0, self._settings.llm_timeout_seconds))
-                if self._enable_knowledge_tools:
+                if behavior.enable_knowledge_tools:
                     register_knowledge_tools(
                         registry,
                         self._db,
@@ -1959,28 +2189,40 @@ class AssistantService:
                         provider=self._embed_provider,
                         allow_profile_updates=is_admin,
                     )
-                if self._enable_web_tools:
+                if behavior.enable_web_tools:
                     register_web_tools(
                         registry, db=self._db, settings=self._settings, router=router,
                         embed_provider=self._embed_provider, vault=self._vault,
                         allow_ingest=is_admin,
                     )
-                if self._enable_watchlist:
+                if behavior.enable_watchlist:
                     register_watchlist_tools(registry, db=self._db, chat_id=chat_id)
-                on_send_image = self._media_sender(message_id, "reply_image")
-                on_send_file = self._media_sender(message_id, "reply_file")
+                media_allowed = not policy.media_admin_only or self._is_controls_admin(
+                    sender_open_id,
+                )
+                on_send_image = (
+                    self._media_sender(message_id, "reply_image") if media_allowed else None
+                )
+                on_send_file = (
+                    self._media_sender(message_id, "reply_file") if media_allowed else None
+                )
                 if on_send_image or on_send_file:
                     register_media_tools(
                         registry, settings=self._settings, db=self._db, run_id=run_id,
                         on_send_image=on_send_image, on_send_file=on_send_file,
                         get_latest_image=get_latest_image if chat_id else None,
                         latest_image_chat_id=chat_id,
+                        image_success_limit=policy.media_max_images_per_turn,
+                        file_success_limit=policy.media_max_files_per_turn,
+                        daily_media_attempt=lambda: self._daily_media_attempt(
+                            chat_id, sender_open_id, policy,
+                        ),
                     )
                 if memory_scope:
                     _register_memory_tools(registry, self._db, memory_scope)
                 if (
-                    self._enable_knowledge_tools or self._enable_web_tools
-                    or self._enable_watchlist or self._enable_memory
+                    behavior.enable_knowledge_tools or behavior.enable_web_tools
+                    or behavior.enable_watchlist or behavior.enable_memory
                 ):
                     context.register_tool(registry)
                 if self._extra_tools_registrar is not None:
@@ -1990,13 +2232,13 @@ class AssistantService:
                 now = datetime.now(resolve_timezone(DEFAULT_TIMEZONE))
                 weekday = "一二三四五六日"[now.weekday()]
                 current_time = f"当前北京时间：{now:%Y-%m-%d %H:%M} (周{weekday})"
-                prompt = self._assistant_prompt
+                prompt = behavior.assistant_prompt
                 if on_send_image and await asyncio.to_thread(self._has_chat_latest_image, chat_id):
                     prompt += (
                         "\n当前会话已有最近一张图片，如用户要求修改、换背景、加元素、改风格，"
                         "请直接调用 edit_image。"
                     )
-                if self._enable_knowledge_tools and is_admin:
+                if behavior.enable_knowledge_tools and is_admin:
                     prompt += (
                         "\n用 manage_sources 管理信源，用 add_custom_source 和 "
                         "remove_custom_source 添加或移除自定义信源。"
@@ -2024,7 +2266,7 @@ class AssistantService:
                 if extra_context := "\n\n".join(filter(None, prompt_contexts)):
                     prompt += "\n" + extra_context
                 prompt += f"\n{current_time}"
-                if self._enable_web_tools:
+                if behavior.enable_web_tools:
                     prompt += f"\n{_search_backend_status(self._settings)}"
                 agent = AgentLoop(
                     router,

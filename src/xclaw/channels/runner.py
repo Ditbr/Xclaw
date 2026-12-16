@@ -307,6 +307,7 @@ async def _serve_all_on_loop(
                 onebot_service = OneBotService(
                     db, settings, onebot_messenger, vault=vault, embed_provider=provider,
                     router=router, chat_semaphore=chat_semaphore,
+                    embedding_stack=stack,
                 )
                 onebot_gateway = OneBotWebSocketClient(
                     settings, actions, onebot_service, reporter=reporters["onebot"],

@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -15,6 +16,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
+from hmac import compare_digest
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -26,6 +28,7 @@ _ARCHIVE_PATTERN = "xclaw-backup-*.tar.gz"
 _STAGING_PREFIX = ".xclaw-backup-"
 OFFSITE_STATUS_FILENAME = ".offsite-sync.json"
 PBKDF2_ITERATIONS = 200_000
+_MANIFEST_MAX_BYTES = 64 * 1024
 _OPENSSL_PASS_ENV = "XCLAW_BACKUP_OPENSSL_PASS"
 _SNAPSHOT_README = f"""# Xclaw workspace backup
 
@@ -35,7 +38,7 @@ name, encryption settings, and SHA-256 checksums.
 For an encrypted snapshot, set `XCLAW_BACKUP_PASSPHRASE` and run:
 
 ```sh
-xclaw decrypt-backup xclaw-backup.tar.gz.enc --output xclaw-backup.tar.gz
+xclaw decrypt-backup xclaw-backup.tar.gz.enc --manifest manifest.json --output xclaw-backup.tar.gz
 ```
 
 You can also let OpenSSL prompt for the passphrase:
@@ -45,7 +48,7 @@ openssl enc -d -aes-256-cbc -pbkdf2 -iter {PBKDF2_ITERATIONS} -md sha256 \\
   -in xclaw-backup.tar.gz.enc -out xclaw-backup.tar.gz
 ```
 
-Verify the restored archive against `plaintext_sha256` before extracting it.
+If you decrypt with OpenSSL, verify the archive against `plaintext_sha256` before extracting it.
 For an unencrypted snapshot, verify `xclaw-backup.tar.gz` directly.
 """
 
@@ -191,7 +194,8 @@ def _latest_archive(directory: Path) -> Path:
 
 
 def _crypt_backup_archive(
-    source_path: Path, dest_path: Path, passphrase: str, iterations: int, *, decrypt: bool
+    source_path: Path, dest_path: Path, passphrase: str, iterations: int, *, decrypt: bool,
+    payload_sha256: str | None = None, plaintext_sha256: str | None = None,
 ) -> str:
     if not passphrase.strip():
         raise ValueError("Backup passphrase must be non-empty.")
@@ -216,6 +220,13 @@ def _crypt_backup_archive(
     with os.fdopen(fd, "rb") as source:
         if not S_ISREG(os.fstat(source.fileno()).st_mode):
             raise ValueError("Backup archive must be a regular file.")
+        if payload_sha256 is not None:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if not compare_digest(digest, payload_sha256):
+                raise ValueError(
+                    "Backup ciphertext SHA-256 does not match manifest payload_sha256."
+                )
+            source.seek(0)
         with _atomic_output(dest_path, mode=0o600) as output:
             try:
                 result = subprocess.run(
@@ -227,7 +238,12 @@ def _crypt_backup_archive(
             if result.returncode:
                 raise RuntimeError(f"Backup {operation} failed (exit {result.returncode}).")
             output.seek(0)
-            return hashlib.file_digest(output, "sha256").hexdigest()
+            digest = hashlib.file_digest(output, "sha256").hexdigest()
+            if plaintext_sha256 is not None and not compare_digest(digest, plaintext_sha256):
+                raise ValueError(
+                    "Backup plaintext SHA-256 does not match manifest plaintext_sha256."
+                )
+            return digest
 
 
 def encrypt_backup_archive(
@@ -237,9 +253,49 @@ def encrypt_backup_archive(
 
 
 def decrypt_backup_archive(
-    source_path: Path, dest_path: Path, passphrase: str, *, iterations: int = PBKDF2_ITERATIONS
+    source_path: Path, dest_path: Path, passphrase: str, *,
+    manifest_path: Path | None = None, iterations: int | None = None,
 ) -> str:
-    return _crypt_backup_archive(source_path, dest_path, passphrase, iterations, decrypt=True)
+    payload_sha256 = plaintext_sha256 = None
+    if manifest_path is not None:
+        payload_sha256, plaintext_sha256, manifest_iterations = _read_manifest(manifest_path)
+        if iterations is None:
+            iterations = manifest_iterations
+    return _crypt_backup_archive(
+        source_path, dest_path, passphrase,
+        PBKDF2_ITERATIONS if iterations is None else iterations, decrypt=True,
+        payload_sha256=payload_sha256, plaintext_sha256=plaintext_sha256,
+    )
+
+
+def _read_manifest(path: Path) -> tuple[str, str, int | None]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Backup manifest must be a regular file.")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            raw = file.read(_MANIFEST_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MANIFEST_MAX_BYTES:
+        raise ValueError("Backup manifest exceeds 64 KiB.")
+    try:
+        manifest = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise ValueError("Backup manifest must be a JSON object.") from error
+    if not isinstance(manifest, dict):
+        raise ValueError("Backup manifest must be a JSON object.")
+
+    def digest(key: str) -> str:
+        value = manifest.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", value):
+            raise ValueError(f"Backup manifest {key} must be a 64-digit SHA-256 hex digest.")
+        return value.lower()
+
+    iterations = manifest.get("pbkdf2_iterations")
+    if type(iterations) is not int or not 10_000 <= iterations <= 2_147_483_647:
+        iterations = None
+    return digest("payload_sha256"), digest("plaintext_sha256"), iterations
 
 
 def sync_backup_git(

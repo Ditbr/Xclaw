@@ -214,13 +214,22 @@ def sync_backup(
 def decrypt_backup(
     source: Path,
     output: Annotated[Path, typer.Option("--output", "-o", help="Destination .tar.gz path.")],
+    manifest: Annotated[
+        Path | None, typer.Option(help="Verify checksums from this manifest."),
+    ] = None,
+    iterations: Annotated[
+        int | None, typer.Option(min=10_000, max=2_147_483_647, help="Override PBKDF2 iterations."),
+    ] = None,
 ) -> None:
     """Decrypt an off-site backup archive."""
     with _pipeline_errors():
         settings = Settings()
         if not settings.backup_passphrase.strip():
             raise ValueError("Configure XCLAW_BACKUP_PASSPHRASE in .env to decrypt backups.")
-        sha256 = decrypt_backup_archive(source, output, settings.backup_passphrase)
+        sha256 = decrypt_backup_archive(
+            source, output, settings.backup_passphrase,
+            manifest_path=manifest, iterations=iterations,
+        )
     console.print(f"Archive: {output.resolve()}", markup=False, soft_wrap=True)
     console.print(f"SHA-256: {sha256}")
 

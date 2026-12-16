@@ -22,6 +22,7 @@ from xclaw import cli
 from xclaw.channels import core, feishu, onebot
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.image_gen import GeneratedImage
+from xclaw.observability.controls import BotControlsPolicy, save_bot_controls
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, MAX_ARTIFACT_BYTES
 from xclaw.storage.db import Database
@@ -103,6 +104,99 @@ def test_onebot_mode_defaults_to_casual(monkeypatch):
     assert Settings(_env_file=None).onebot_mode == "casual"
     monkeypatch.setenv("XCLAW_ONEBOT_MODE", "full")
     assert Settings(_env_file=None).onebot_mode == "full"
+
+
+async def test_onebot_allowlists_and_pause_update_without_reconnecting(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_allowed_groups = "30001"
+    settings.onebot_allowed_users = "40001"
+    settings.onebot_admin_user_ids = "40001"
+    router = ScriptedRouter([])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    assert not await service.handle_event(message(1, "/help", user=40002))
+    assert not await service.handle_event(message(2, "[CQ:at,qq=9001] /help", group=30002))
+
+    save_bot_controls(db, BotControlsPolicy(
+        onebot_allowed_groups=["30002"], onebot_allowed_users=["40002"],
+    ))
+    assert not await service.handle_event(message(3, "/help", user=40001))
+    assert not await service.handle_event(message(4, "[CQ:at,qq=9001] /help", group=30001))
+    assert await service.handle_event(message(5, "/help", user=40002))
+    assert await service.handle_event(message(6, "[CQ:at,qq=9001] /help", group=30002))
+
+    save_bot_controls(db, BotControlsPolicy(
+        paused_channels=["onebot"], onebot_allowed_groups=[], onebot_allowed_users=[],
+    ))
+    count = len(socket.requests)
+    assert not await service.handle_event(message(7, "/help", user=40002))
+    assert not await service.handle_event(
+        message(8, "[CQ:at,qq=9001] 群成员名单", user=40002, group=30001),
+    )
+    assert not await service.handle_event(
+        message(9, [segment("file", file="test.txt", file_id="fixture")], user=40002),
+    )
+    assert len(socket.requests) == count
+    assert await service.handle_event(message(10, "/status", user=40001))
+    assert "暂停响应" in replies(socket)[-1]
+    assert not router.requests
+
+    save_bot_controls(db, BotControlsPolicy())
+    assert await service.handle_event(message(11, "/help", user=40001))
+    assert not await service.handle_event(message(12, "/help", user=40002))
+
+
+async def test_onebot_live_mode_changes_tools_prompts_and_help(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    router = ScriptedRouter([[choice({"content": "你好"}, "stop")] for _ in range(3)])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    for index, mode in enumerate(("full", "casual", "full"), 1):
+        save_bot_controls(db, BotControlsPolicy(onebot_mode_override=mode))
+        assert await service.handle_event(message(2 * index, "你好"))
+        assert await service.handle_event(message(2 * index + 1, "/help"))
+        full = mode == "full"
+        messages, options = router.requests[-1]
+        tools = {tool["function"]["name"] for tool in options["tools"]}
+        assert {"generate_image", "edit_image", "generate_file"} <= tools
+        assert ("remember_fact" in tools) is full
+        assert ("list_watch_jobs" in tools) is full
+        assert ("search_knowledge" in tools) is full
+        assert ("实时搜索后端" in messages[0]["content"]) is full
+        assert ("像朋友" in messages[0]["content"]) is not full
+        assert ("/collect" in replies(socket)[-1]) is full
+        assert service._watch_chat_enabled(f"onebot:private:{USER}") is full
+
+
+async def test_onebot_mode_switch_keeps_inflight_message_behavior(workspace, wire, monkeypatch):
+    db, settings, _ = workspace
+    messenger, _ = wire
+    service = onebot.OneBotService(db, settings, messenger)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    captured = []
+
+    async def run(chat_id, question, **kwargs):
+        if question == "first":
+            started.set()
+            await release.wait()
+        captured.append((question, service._service._behavior))
+        return "done"
+
+    monkeypatch.setattr(service._service, "_run_agent", run)
+    first = asyncio.create_task(service.handle_event(message(1, "first")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        save_bot_controls(db, BotControlsPolicy(onebot_mode_override="full"))
+        assert await service.handle_event(message(2, "second", user=USER + 1))
+    finally:
+        release.set()
+        await first
+    (_, full), (_, casual) = captured
+    assert full.enable_ingest and full.image_prompt == onebot._QQ_IMAGE_PROMPT
+    assert not casual.enable_ingest and casual.image_prompt == onebot._ONEBOT_CASUAL_IMAGE_PROMPT
+    assert not full.image_prompt_with_caption and casual.image_prompt_with_caption
 
 
 async def test_casual_chat_uses_only_media_tools(workspace, wire):

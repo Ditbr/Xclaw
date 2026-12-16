@@ -714,6 +714,9 @@ class QQBotService:
             if nickname is not None or _GROUP_ROSTER_RE.fullmatch(text):
                 if self._service._mark_seen(message_id):
                     return False
+                intercepted = await self._service.intercept_message(**metadata)
+                if intercepted is not None:
+                    return intercepted
                 reply = await asyncio.to_thread(
                     self._group_command_reply, target_openid, sender, nickname,
                 )

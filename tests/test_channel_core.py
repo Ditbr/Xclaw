@@ -7,13 +7,14 @@ import sys
 from collections import Counter
 from contextlib import asynccontextmanager
 from threading import current_thread
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from pydantic import ValidationError
 from test_agent import ScriptedRouter, call_chunks, choice
-from test_feishu import Messenger
+from test_feishu import ImageEditingMessenger, Messenger
 
 from xclaw.channels import (
     AssistantService,
@@ -26,10 +27,13 @@ from xclaw.channels import (
 from xclaw.channels.qq import QQBotService
 from xclaw.config import Settings
 from xclaw.llm import router as llm_router
+from xclaw.llm.image_gen import GeneratedImage
+from xclaw.observability.controls import BotControlsPolicy, save_bot_controls
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.heartbeat import Heartbeat
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
+from xclaw.tools import media
 
 
 @pytest.fixture
@@ -46,6 +50,240 @@ def workspace(settings):
     db = Database(settings.db_path)
     db.init_schema()
     return db, MarkdownVault(settings.vault_dir)
+
+
+async def test_assistant_pause_and_chat_allowlists_apply_to_all_message_entries(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    messenger = ImageEditingMessenger()
+    service = AssistantService(db, settings, messenger)
+    run = AsyncMock(return_value="done")
+    monkeypatch.setattr(service, "_run_agent", run)
+
+    async def text(message_id, chat_id, sender="user", text="hello"):
+        return await service.handle_text_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender, text=text,
+        )
+
+    save_bot_controls(db, BotControlsPolicy(paused_channels=["feishu", "qq"]))
+    assert not await text("paused", "oc_feishu")
+    assert not await text("member-help", "qq:group:closed", text="/help")
+    assert not await service.handle_file_message(
+        chat_id="oc_feishu", message_id="file", file_key="key", file_name="file.pdf",
+        sender_open_id="user",
+    )
+    assert not await service.handle_image_message(
+        chat_id="oc_feishu", message_id="image", image_key="key", sender_open_id="user",
+    )
+    assert not messenger.texts and not messenger.replies and not messenger.downloads
+    assert await text("admin-chat", "oc_feishu", sender="admin")
+    assert messenger.texts[-1][1] == "当前通道已在控制台暂停响应，请在看板恢复后再试。"
+    assert await text("admin-status", "oc_feishu", sender="admin", text="/status")
+    assert "Xclaw 状态" in messenger.texts[-1][1] and "暂停响应" in messenger.texts[-1][1]
+    assert await text("admin-help", "oc_feishu", sender="admin", text="/help")
+    assert "暂停响应" in messenger.texts[-1][1]
+    assert messenger.replies[-1][0] == "admin-help"
+    run.assert_not_awaited()
+
+    save_bot_controls(db, BotControlsPolicy(
+        feishu_allowed_chats=["oc_open"], qq_allowed_chats=["qq:group:open"],
+    ))
+    assert not await text("feishu-denied", "oc_feishu")
+    assert not await text("qq-denied", "qq:group:closed")
+    assert await text("feishu-allowed", "oc_open")
+    assert await text("qq-allowed", "qq:group:open")
+    assert await text("admin-bypass", "oc_feishu", sender="admin")
+    assert run.await_count == 3
+    save_bot_controls(db, BotControlsPolicy(feishu_allowed_chats=[], qq_allowed_chats=[]))
+    assert await text("feishu-unrestricted", "oc_feishu")
+    assert await text("qq-unrestricted", "qq:group:closed")
+
+
+async def test_chat_rate_limit_is_shared_across_rooms_and_expires(workspace, settings, monkeypatch):
+    db, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    messenger = Messenger()
+    service = AssistantService(db, settings, messenger)
+    run = AsyncMock(return_value="done")
+    monkeypatch.setattr(service, "_run_agent", run)
+    now = 100.0
+    monkeypatch.setattr(core, "monotonic", lambda: now)
+
+    async def text(message_id, chat_id, sender="user"):
+        return await service.handle_text_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender, text="hello",
+        )
+
+    first, second, qq = "oc_first", "oc_second", "qq:group:example"
+    assert await text("before-enabling", first)
+    save_bot_controls(db, BotControlsPolicy(chat_rate_limit_per_hour=1))
+    assert await text("over-limit", second)
+    assert messenger.texts[-1] == (
+        "over-limit", "本小时对话次数已达上限（1 次/小时），请稍后再试。",
+    )
+    assert run.await_count == 1
+    assert await text("qq-separate", qq)
+    assert await text("other-user", first, "other")
+    assert await text("admin-1", first, "admin")
+    assert await text("admin-2", second, "admin")
+    assert await text("anonymous-1", first, "")
+    assert await text("anonymous-2", second, "")
+    assert await text("anonymous-blocked", second, "")
+    assert run.await_count == 7
+    now += 3600
+    assert await text("expired", second)
+    assert run.await_count == 8
+
+
+class MediaMessenger(ImageEditingMessenger):
+    def __init__(self):
+        super().__init__()
+        self.files = []
+
+    def reply_file(self, message_id, data, *, filename):
+        self.files.append((message_id, data, filename))
+
+
+async def test_media_admin_gate_removes_tools_and_blocks_direct_edits(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    router = ScriptedRouter([[choice({"content": "done"}, "stop")] for _ in range(3)])
+    messenger = MediaMessenger()
+    service = AssistantService(db, settings, messenger, router=router)
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edit.png"))
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+    save_bot_controls(db, BotControlsPolicy(media_admin_only=True))
+
+    async def text(message_id, sender, text):
+        assert await service.handle_text_message(
+            chat_id="chat", message_id=message_id, sender_open_id=sender, text=text,
+        )
+
+    await text("chat", "peer", "file please")
+    await text("slash", "peer", "/edit remove background")
+    assert await service.handle_image_message(
+        chat_id="chat", message_id="caption", image_key="key", sender_open_id="peer",
+        prompt="/edit make it blue",
+    )
+    assert not messenger.downloads
+    edit.assert_not_awaited()
+    assert messenger.texts[-2:] == [
+        ("slash", "图片与文件生成当前仅限管理员使用。"),
+        ("caption", "图片与文件生成当前仅限管理员使用。"),
+    ]
+    await text("admin", "admin", "file please")
+    save_bot_controls(db, BotControlsPolicy())
+    await text("open", "peer", "file please")
+    tools_by_turn = [
+        {tool["function"]["name"] for tool in options["tools"]} for _, options in router.requests
+    ]
+    media_names = {"generate_image", "edit_image", "generate_file"}
+    assert not tools_by_turn[0] & media_names
+    assert media_names <= tools_by_turn[1] and media_names <= tools_by_turn[2]
+
+
+async def test_daily_media_quota_spans_tools_and_direct_edits_and_reserves_concurrently(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    messenger = MediaMessenger()
+    service = AssistantService(db, settings, messenger, router=ScriptedRouter([]))
+    now = 100.0
+    monkeypatch.setattr(core, "monotonic", lambda: now)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def generate(prompt, **kwargs):
+        if prompt == "first":
+            started.set()
+            await release.wait()
+        if prompt == "fail":
+            raise ValueError("provider rejected the request")
+        return GeneratedImage(b"generated", "image/png", "generated.png")
+
+    calls = {}
+
+    async def run(self, question, registry, **kwargs):
+        result = await registry.call("generate_image", {"prompt": question})
+        calls[question] = result
+        return SimpleNamespace(text="done")
+
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    monkeypatch.setattr(core.AgentLoop, "run", run)
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edit.png"))
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+    save_bot_controls(db, BotControlsPolicy(media_daily_limit=1))
+
+    async def text(message_id, chat, sender="user"):
+        return await service.handle_text_message(
+            chat_id=chat, message_id=message_id, sender_open_id=sender, text=message_id,
+        )
+
+    assert await text("fail", "chat")
+    assert not calls["fail"]["ok"]
+    first = asyncio.create_task(text("first", "chat"))
+    quota_message = "今日图片生成/编辑次数已达上限（1 次/24小时），请明日再试。"
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert await text("concurrent", "other-room")
+        assert calls["concurrent"] == {"ok": False, "error": quota_message}
+    finally:
+        release.set()
+        assert await first
+    assert calls["first"]["ok"]
+    assert await service.handle_text_message(
+        chat_id="chat", message_id="edit", sender_open_id="user", text="/edit make it blue",
+    )
+    assert messenger.texts[-1] == ("edit", quota_message)
+    edit.assert_not_awaited()
+    assert await text("admin-1", "chat", "admin")
+    assert await text("admin-2", "chat", "admin")
+    assert calls["admin-1"]["ok"] and calls["admin-2"]["ok"]
+    now += 24 * 60 * 60
+    assert await service.handle_image_message(
+        chat_id="other-room", message_id="expired", image_key="key",
+        sender_open_id="user", prompt="/edit make it blue",
+    )
+    edit.assert_awaited_once()
+    assert await text("after-direct-edit", "chat")
+    assert calls["after-direct-edit"] == {"ok": False, "error": quota_message}
+
+
+async def test_assistant_uses_live_per_turn_media_limits(workspace, settings, monkeypatch):
+    db, _ = workspace
+    messenger = MediaMessenger()
+    service = AssistantService(db, settings, messenger, router=ScriptedRouter([]))
+    generate = AsyncMock(return_value=GeneratedImage(b"image", "image/png", "generated.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    results = []
+
+    async def run(self, question, registry, **kwargs):
+        images = [await registry.call("generate_image", {"prompt": question}) for _ in range(4)]
+        files = [
+            await registry.call("generate_file", {"filename": "report.txt", "content": "test"})
+            for _ in range(5)
+        ]
+        results.append((images, files))
+        return SimpleNamespace(text="done")
+
+    monkeypatch.setattr(core.AgentLoop, "run", run)
+    for turn, images, files in (("first", 1, 1), ("second", 3, 4)):
+        save_bot_controls(db, BotControlsPolicy(
+            media_max_images_per_turn=images, media_max_files_per_turn=files,
+        ))
+        assert await service.handle_text_message(chat_id="chat", message_id=turn, text=turn)
+        image_calls, file_calls = results[-1]
+        assert sum(call["ok"] for call in image_calls) == images
+        assert sum(call["ok"] for call in file_calls) == files
+        assert image_calls[-1]["error"] == f"Only {images} images can be generated per turn"
+        assert file_calls[-1]["error"] == f"Only {files} files can be generated per turn"
+    assert len(messenger.images) == 4
+    assert len(messenger.files) == 5
 
 
 @pytest.mark.parametrize(("field", "default", "minimum", "maximum"), [

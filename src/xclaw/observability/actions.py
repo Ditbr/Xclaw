@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import signal
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -25,6 +25,7 @@ from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import SourceConfig
 from xclaw.observability.alerts import BEIJING_TIME, PushPlusNotifier
+from xclaw.observability.controls import BotControlsPolicy, update_bot_controls
 from xclaw.observability.queries import LATENCY_BASELINE_KEY, pipeline_health
 from xclaw.observability.runtime import sanitize_error, utc_now
 from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
@@ -385,13 +386,13 @@ class ActionAuditLog:
 
     def append(
         self, action_id: str, invocation_id: str, outcome: ActionOutcome,
-        *, error: str | None = None,
+        *, error: str | None = None, label: str | None = None,
     ) -> None:
         entry = {
             "timestamp": utc_now().isoformat(),
             "action_id": action_id,
             "invocation_id": invocation_id,
-            "label": _ACTIONS[action_id].label,
+            "label": _ACTIONS[action_id].label if label is None else label,
             "status": outcome.status,
             "summary": sanitize_error(outcome.summary),
             "details": {
@@ -436,6 +437,34 @@ class ActionAuditLog:
             if len(entries) >= limit:
                 break
         return entries
+
+
+def persist_bot_controls(
+    settings: Settings, action_id: str, label: str,
+    update: Callable[[BotControlsPolicy], BotControlsPolicy | None],
+) -> str:
+    summary = ""
+
+    def audited_update(current: BotControlsPolicy) -> BotControlsPolicy | None:
+        nonlocal summary
+        policy = update(current)
+        before = current.model_dump()
+        after = (policy or BotControlsPolicy()).model_dump()
+        changed = sum(before[key] != value for key, value in after.items())
+        summary = f"{label}，变更 {changed} 项。"
+        outcome = ActionOutcome("completed", summary, {
+            "changed_fields": changed,
+            "paused_channel_count": len(after["paused_channels"]),
+            "onebot_mode_overridden": after["onebot_mode_override"] is not None,
+            "media_admin_only": after["media_admin_only"],
+            "chat_rate_limit_enabled": after["chat_rate_limit_per_hour"] > 0,
+            "media_daily_limit_enabled": after["media_daily_limit"] > 0,
+        })
+        ActionAuditLog(settings.data_dir).append(action_id, uuid4().hex, outcome, label=label)
+        return policy
+
+    update_bot_controls(Database(settings.db_path), audited_update)
+    return summary
 
 
 class DashboardActionRunner:

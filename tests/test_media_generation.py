@@ -10,7 +10,7 @@ from base64 import b64encode
 from email import policy
 from email.parser import BytesParser
 from io import BytesIO
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from zipfile import ZipFile
 
 import httpx
@@ -39,7 +39,7 @@ from xclaw.pipeline.export import (
 from xclaw.pipeline.office import extract_office_text
 from xclaw.storage.db import Database
 from xclaw.tools import media
-from xclaw.tools.registry import ToolRegistry
+from xclaw.tools.registry import ToolError, ToolRegistry
 
 TABLE = "| 名称 | 都市 |\n| --- | :---: |\n| 小王 | 上海 |"
 
@@ -668,6 +668,30 @@ async def test_media_tools_limit_parallel_calls_per_turn(settings, monkeypatch):
     assert generate.await_args.kwargs["run_id"] == "turn"
     assert send_file.await_count == 3
     assert len(list((settings.data_dir / "generated").iterdir())) == 5
+
+
+async def test_media_daily_quota_callback_blocks_image_operations(settings, monkeypatch):
+    generate, edit = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    monkeypatch.setattr(media, "edit_image_bytes", edit)
+    send_image, send_file = AsyncMock(), AsyncMock()
+    check = Mock(side_effect=ToolError("daily quota exhausted"))
+    registry = ToolRegistry()
+    media.register_media_tools(
+        registry, settings=settings, db=None, on_send_image=send_image, on_send_file=send_file,
+        get_latest_image=AsyncMock(return_value=b"existing image"),
+        check_daily_media_quota=check,
+    )
+    for name in ("generate_image", "edit_image"):
+        assert await registry.call(name, {"prompt": "cat"}) == {
+            "ok": False, "error": "daily quota exhausted",
+        }
+    assert (await registry.call("generate_file", {"filename": "ok.txt", "content": "ok"}))["ok"]
+    assert check.call_count == 2
+    generate.assert_not_awaited()
+    edit.assert_not_awaited()
+    send_image.assert_not_awaited()
+    send_file.assert_awaited_once()
 
 
 @pytest.mark.parametrize(("tool", "args", "limit"), [

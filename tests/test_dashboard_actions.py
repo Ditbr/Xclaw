@@ -28,6 +28,7 @@ from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig, SourceType
 from xclaw.observability import actions
 from xclaw.observability.app import create_dashboard_app
+from xclaw.observability.controls import BOT_CONTROLS_KEY, BotControlsPolicy, load_bot_controls
 from xclaw.observability.queries import LATENCY_BASELINE_KEY
 from xclaw.pipeline import heartbeat as heartbeat_module
 from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
@@ -109,8 +110,148 @@ def test_post_requires_bearer_header_before_revealing_capability(workspace):
                 assert result.json()["detail"] == "Dashboard Bearer header required"
                 assert result.headers["www-authenticate"] == "Bearer"
             assert client.get("/api/actions").status_code == 401
-            assert client.get("/api/actions", params={"token": settings.dashboard_token}).is_success
+            assert client.get(
+                "/api/actions", params={"token": settings.dashboard_token},
+            ).status_code == 401
     assert not audit_path(settings).exists()
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("PUT", "/api/bot-controls"), ("POST", "/api/bot-controls/channels/feishu"),
+])
+def test_bot_control_write_capability(workspace, method, path):
+    settings, db = workspace
+    app = create_dashboard_app(settings, db)
+    token = settings.dashboard_token
+    client = TestClient(app)
+    for headers, params in (
+        ({}, {}),
+        ({}, {"token": token}),
+        ({"Authorization": f"Bearer {token}"}, {"token": ""}),
+    ):
+        response = client.request(method, path, headers=headers, params=params, json={})
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+    settings.dashboard_enable_actions = False
+    client = dashboard(settings, db)
+    assert client.request(method, path, json={}).status_code == 403
+    assert client.get("/api/bot-controls").json()["available"] is False
+    settings.dashboard_enable_actions = True
+    settings.dashboard_token = ""
+    assert dashboard(settings, db).request(method, path, json={}).status_code == 403
+    assert not audit_path(settings).exists()
+
+
+def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(workspace):
+    settings, db = workspace
+    settings.onebot_allowed_groups = "98765432101"
+    settings.onebot_allowed_users = "87654321987"
+    group, user = "1234554321", "2234554321"
+    with dashboard(settings, db) as client:
+        response = client.get("/api/bot-controls").json()
+        assert response["available"] and response["disabled_reason"] is None
+        assert response["controls"] == BotControlsPolicy().model_dump()
+        defaults = response["env_defaults"]
+        assert response["effective"] == defaults
+        assert defaults["onebot_allowed_groups"] == ["98765432101"]
+        assert defaults["onebot_allowed_users"] == ["87654321987"]
+        assert [row["channel"] for row in response["channels"]] == ["feishu", "qq", "onebot"]
+        assert set(response["channels"][0]) == {
+            "channel", "display_name", "configured", "status", "paused", "mode", "shared_process",
+        }
+
+        put = client.put("/api/bot-controls", json={
+            "onebot_allowed_groups": [f"  {group} ", group],
+            "onebot_allowed_users": [],
+            "paused_channels": ["onebot", "feishu", "onebot"],
+            "media_admin_only": True, "media_daily_limit": 4,
+        })
+        assert put.status_code == 200 and put.json()["ok"]
+        assert put.json()["effective"]["onebot_allowed_groups"] == [group]
+        assert put.json()["effective"]["onebot_allowed_users"] == []
+        assert put.json()["effective"]["paused_channels"] == ["feishu", "onebot"]
+        assert load_bot_controls(db).media_daily_limit == 4
+
+        onebot = "/api/bot-controls/channels/onebot"
+        result = client.post(onebot, json={"paused": False, "mode": "full"})
+        assert result.status_code == 200 and result.json()["ok"]
+        assert result.json()["effective"]["paused_channels"] == ["feishu"]
+        assert result.json()["channels"][-1]["mode"] == "full"
+        assert client.get("/api/bot-controls").json()["controls"] == result.json()["controls"]
+        bot_data = client.get("/api/bots").json()
+        snapshot = client.get("/api/snapshot").json()
+        for projection in (bot_data, snapshot["bots"]):
+            bots = {entry["channel"]: entry for entry in projection["bots"]}
+            assert bots["feishu"]["runtime"]["paused"] is True
+            assert bots["onebot"]["runtime"]["paused"] is False
+            assert bots["onebot"]["runtime"]["mode"] == "full"
+
+        assert client.put("/api/bot-controls", json={
+            "onebot_allowed_users": [user], "onebot_mode_override": "full",
+        }).is_success
+        assert client.post(onebot, json={"reset_mode": True}).json()["effective"][
+            "onebot_mode"
+        ] == settings.onebot_mode
+        reset = client.put("/api/bot-controls", json={"reset": True})
+        assert reset.is_success and reset.json()["effective"] == defaults
+        assert db.get_app_setting(BOT_CONTROLS_KEY) is None
+        action_data = client.get("/api/actions").json()
+        assert len(action_data["actions"]) == 10
+        audit = action_data["recent_audit"]
+        assert {row["action_id"]: row["label"] for row in audit} == {
+            "update_bot_controls": "更新机器人控制与配额",
+            "control_bot_channel": "控制机器人通道",
+        }
+        assert all("changed_fields" in row["details"] for row in audit)
+    contents = audit_path(settings).read_text()
+    identifiers = (
+        group, user, *defaults["onebot_allowed_groups"], *defaults["onebot_allowed_users"],
+    )
+    for identifier in identifiers:
+        assert identifier not in contents
+
+
+def test_bot_controls_rejects_invalid_policy_and_channel(workspace):
+    settings, db = workspace
+    with dashboard(settings, db) as client:
+        for body in (
+            {"onebot_allowed_users": ["01234"]}, {"onebot_allowed_groups": ["１２３４５"]},
+            {"feishu_allowed_chats": ["ou/invalid"]}, {"qq_allowed_chats": ["ab"]},
+            {"qq_allowed_chats": [f"chat-{i}" for i in range(201)]},
+            {"chat_rate_limit_per_hour": 501}, {"media_daily_limit": -1},
+            {"media_max_images_per_turn": 5}, {"media_max_files_per_turn": 0},
+            {"paused_channels": ["unknown"]}, {"reset": False}, {"reset": 1},
+            {"reset": True, "media_daily_limit": 1}, {"unexpected": True},
+        ):
+            assert client.put("/api/bot-controls", json=body).status_code == 422
+        base = "/api/bot-controls/channels/"
+        assert client.post(base + "unknown", json={"paused": True}).status_code == 404
+        assert client.post(base + "feishu", json={"mode": "full"}).status_code == 400
+        assert client.post(base + "qq", json={"reset_mode": True}).status_code == 400
+        assert client.post(base + "onebot", json={"mode": "invalid"}).status_code == 422
+        assert client.post(base + "onebot", json={"invalid": True}).status_code == 422
+    assert db.get_app_setting(BOT_CONTROLS_KEY) is None
+    assert not audit_path(settings).exists()
+
+
+def test_bot_controls_handles_legacy_and_damaged_settings_and_concurrent_patches(workspace):
+    settings, db = workspace
+    with db.connect() as conn:
+        conn.execute("DROP TABLE app_settings")
+    assert load_bot_controls(db) == BotControlsPolicy()
+    with dashboard(settings, db) as client:
+        assert client.put("/api/bot-controls", json={"media_daily_limit": 3}).is_success
+        db.set_app_setting(BOT_CONTROLS_KEY, "{invalid")
+        response = client.get("/api/bot-controls").json()
+        assert response["controls"] == BotControlsPolicy().model_dump()
+
+        def pause(channel):
+            return client.post(f"/api/bot-controls/channels/{channel}", json={"paused": True})
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            responses = pool.map(pause, ("feishu", "qq", "onebot"))
+            assert all(response.is_success for response in responses)
+        assert load_bot_controls(db).paused_channels == ["feishu", "qq", "onebot"]
 
 
 @pytest.mark.parametrize(
@@ -479,8 +620,8 @@ def write_executable(path, script):
 def test_offsite_sync_script_mode(offsite_workspace, tmp_path, caplog, scenario, code, message):
     settings, db, backups = offsite_workspace
     settings.dashboard_offsite_backup_mode = "script"
-    if scenario == "timeout":
-        settings.dashboard_offsite_backup_timeout_seconds = 0.75
+    # Leave time for the host to start the real shell process before checking the deadline.
+    settings.dashboard_offsite_backup_timeout_seconds = 5.0 if scenario == "timeout" else 10.0
     marker = tmp_path / "executed"
     body = f': > "{marker}"\n'
     if scenario == "nonzero":
@@ -660,6 +801,7 @@ exit {code}
 @pytest.mark.parametrize("code", [0, 17])
 def test_offsite_sync_trigger_script_end_to_end(offsite_workspace, host_bridge, code):
     settings, db, _ = offsite_workspace
+    settings.dashboard_offsite_backup_timeout_seconds = 10.0
     invoke, marker = host_bridge
     runtime = settings.data_dir / "runtime"
     request_path = runtime / "offsite_sync_request.json"

@@ -27,7 +27,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from xclaw.channels.core import configure_bot_thread_pool, shared_model_router
+from xclaw.channels.core import AssistantBehavior, configure_bot_thread_pool, shared_model_router
 from xclaw.channels.feishu import _CHAT_MATH_PROMPT, FeishuBotService
 from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
 from xclaw.channels.qq import (
@@ -48,6 +48,7 @@ from xclaw.channels.qq import (
 )
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
+from xclaw.observability.controls import BotControlsPolicy, load_bot_controls
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
@@ -705,38 +706,58 @@ class OneBotService:
         vault: MarkdownVault | None = None, router: ModelRouter | None = None,
         chat_semaphore: asyncio.Semaphore | None = None,
         embed_provider: EmbeddingProvider | None = None,
+        embedding_stack: AsyncExitStack | None = None,
     ) -> None:
-        casual = settings.onebot_mode == "casual"
-        self._casual = casual
         self._db = db
+        self._settings = settings
         self._messenger = messenger
-        self._allowed_groups = settings.onebot_allowed_group_set
-        self._allowed_users = settings.onebot_allowed_user_set
+        self._embedding_stack = embedding_stack if embed_provider is None else None
+        self._embedding_lock = asyncio.Lock()
         self._service = FeishuBotService(
             db, settings, messenger, vault=vault, router=router, embed_provider=embed_provider,
             chat_semaphore=chat_semaphore,
             admin_open_ids=settings.onebot_admin_user_id_set,
             digest_chat_setting_key=ONEBOT_DIGEST_CHAT_KEY,
-            default_chat_id="", chat_filter=lambda cid: not casual and cid.startswith("onebot:"),
+            default_chat_id="", chat_filter=self._watch_chat_enabled,
             prefer_passive_replies=True,
             channel_name=_CHANNEL_NAME,
             reply_prefix_setting_key=ONEBOT_REPLY_PREFIX_KEY,
             default_reply_prefix="",
-            assistant_prompt=_ONEBOT_CASUAL_PROMPT if casual else _QQ_ASSISTANT_PROMPT,
-            image_prompt=_ONEBOT_CASUAL_IMAGE_PROMPT if casual else _QQ_IMAGE_PROMPT,
-            image_prompt_with_caption=casual,
+            assistant_prompt=_QQ_ASSISTANT_PROMPT,
+            image_prompt=_QQ_IMAGE_PROMPT,
             prompt_context_provider=self._group_prompt_context,
             speaker_label_provider=self._group_speaker_label,
             delayed_progress_seconds=settings.qq_progress_notice_seconds or None,
-            enable_knowledge_tools=not casual,
-            enable_web_tools=not casual,
-            enable_watchlist=not casual,
-            enable_memory=not casual,
-            enable_ingest=not casual,
-            help_text=_ONEBOT_CASUAL_HELP if casual else None,
             extra_tools_registrar=self._register_tools,
             tool_output_limit=32_000,
         )
+        self._casual_behavior = AssistantBehavior(
+            assistant_prompt=_ONEBOT_CASUAL_PROMPT,
+            image_prompt=_ONEBOT_CASUAL_IMAGE_PROMPT,
+            image_prompt_with_caption=True,
+            enable_knowledge_tools=False,
+            enable_web_tools=False,
+            enable_watchlist=False,
+            enable_memory=False,
+            enable_ingest=False,
+            help_text=_ONEBOT_CASUAL_HELP,
+        )
+
+    def _watch_chat_enabled(self, chat_id: str) -> bool:
+        if not chat_id.startswith("onebot:"):
+            return False
+        policy = load_bot_controls(self._db)
+        return (policy.onebot_mode_override or self._settings.onebot_mode) == "full"
+
+    async def _ensure_embeddings(self) -> None:
+        async with self._embedding_lock:
+            if self._embedding_stack is not None:
+                provider = await self._embedding_stack.enter_async_context(
+                    configured_embeddings(self._settings, self._db),
+                )
+                self._service._embed_provider = provider
+                self._service._watch_scheduler._embed_provider = provider
+                self._embedding_stack = None
 
     async def _live_group_members(
         self, group_id: int, *, no_cache: bool = False,
@@ -831,7 +852,7 @@ class OneBotService:
             member["display_name"] for member in self._db.list_qq_group_members(group)
             if member["display_name"]
         )
-        reminder_guidance = "" if self._casual else "（包括定时提醒）"
+        reminder_guidance = "（包括定时提醒）" if self._service._behavior.enable_watchlist else ""
         return (
             f"本群成员昵称：{names or '暂无'}\n"
             f"当前发言者：{self._group_speaker_label(chat_id, sender_id)}\n"
@@ -885,6 +906,15 @@ class OneBotService:
     async def handle_event(self, event: dict[str, Any]) -> bool:
         if event.get("post_type") != "message":
             return False
+        policy = load_bot_controls(self._db)
+        casual = (policy.onebot_mode_override or self._settings.onebot_mode) == "casual"
+        behavior = self._casual_behavior if casual else self._service._default_behavior
+        with self._service.use_message_controls(policy, behavior):
+            return await self._handle_message_event(event, policy, casual=casual)
+
+    async def _handle_message_event(
+        self, event: dict[str, Any], policy: BotControlsPolicy, *, casual: bool,
+    ) -> bool:
         sender = event.get("sender")
         sender = sender if isinstance(sender, dict) else {}
         user_id = _id(event.get("user_id")) or _id(sender.get("user_id"))
@@ -897,9 +927,10 @@ class OneBotService:
         sender_name = _string(sender.get("card")) or _string(sender.get("nickname"))
         if target_type == "group":
             target_id = _id(event.get("group_id"))
-            if target_id is None or (
-                self._allowed_groups and str(target_id) not in self._allowed_groups
-            ):
+            allowed = policy.onebot_allowed_groups
+            if allowed is None:
+                allowed = self._settings.onebot_allowed_group_set
+            if target_id is None or (allowed and str(target_id) not in allowed):
                 return False
             chat_id = f"{ONEBOT_GROUP_PREFIX}{target_id}"
             group = _group_key(target_id)
@@ -910,7 +941,10 @@ class OneBotService:
             except SQLiteError:
                 logger.warning("Could not update OneBot group roster", exc_info=True)
         elif target_type == "private":
-            if self._allowed_users and sender_id not in self._allowed_users:
+            allowed = policy.onebot_allowed_users
+            if allowed is None:
+                allowed = self._settings.onebot_allowed_user_set
+            if allowed and sender_id not in allowed:
                 return False
             target_id, chat_id, group = user_id, f"{ONEBOT_PRIVATE_PREFIX}{user_id}", ""
         else:
@@ -948,11 +982,16 @@ class OneBotService:
             sender_id=sender_id, sender_name=sender_name,
         )
         metadata = {"chat_id": chat_id, "message_id": message_id, "sender_open_id": sender_id}
-        if self._casual and document and image is None:
+        if not casual and "onebot" not in policy.paused_channels:
+            await self._ensure_embeddings()
+        if casual and document and image is None:
             if text:
                 return await self._service.handle_text_message(text=text, **metadata)
             if self._service._mark_seen(message_id):
                 return False
+            intercepted = await self._service.intercept_message(**metadata)
+            if intercepted is not None:
+                return intercepted
             await self._service._send_text(
                 message_id, "我这边只支持聊天、生图、改图和生成文件，暂不接收文档归档哦~",
             )
@@ -972,6 +1011,9 @@ class OneBotService:
             if nickname or _GROUP_ROSTER_RE.fullmatch(text):
                 if self._service._mark_seen(message_id):
                     return False
+                intercepted = await self._service.intercept_message(**metadata)
+                if intercepted is not None:
+                    return intercepted
                 reply = await self._group_command_reply(target_id, sender_id, nickname)
                 await asyncio.to_thread(
                     self._messenger.reply_text, message_id, reply, resolve_mentions=False,
@@ -1139,6 +1181,7 @@ async def _serve_onebot(
             )
             service = OneBotService(
                 db, settings, messenger, vault=vault, embed_provider=provider, router=router,
+                embedding_stack=stack,
             )
             service._service.attach_reporter(reporter)
             alerter = build_onebot_alert_tracker(settings)
