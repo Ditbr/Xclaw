@@ -781,6 +781,24 @@
 
 ---
 
+### FIX-045: Android 端 NapCat 远程登录引导修复、固定签名自更新、启动动效与趋势图全量滑动查看
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-16
+* **影响位置**：`mobile/android/tsbridge/bridge.go`、`mobile/android/tsbridge/proxy.go`、`mobile/android/tsbridge/bridge_test.go`、`mobile/android/app/src/main/java/io/xclaw/mobile/NapCatActivity.kt`、`MainActivity.kt`、`SessionLoaderView.kt`、`SessionLoadingCard.kt`、`AppUpdater.kt`、`ConfigValidator.kt`、`SettingsActivity.kt`、`mobile/android/app/src/main/res/raw/napcat_mobile.js`、`.github/workflows/android-apk.yml`、`src/xclaw/observability/index.html`
+* **现象与复现**：
+  * **真机「测试 NapCat 联通但无法打开 NapCat」**：设置页「测试 NapCat」直接走 Go `tsnet` 客户端返回 `HTTP 200`，但进入 `NapCatActivity` 立即展示错误页「无法打开 NapCat」。
+  * **粘贴带 `/webui` 后缀地址时静态资源错位**：用户按 NapCat 日志粘贴 `https://<host>:6099/webui` 时，探活命中 `/webui/webui/` 仍返回 `HTTP 200`（Express SPA 兜底），而实际加载 `/webui/assets/*` 与 `/api/*` 会错误拼出 `/webui/webui/*`。
+  * **历史日志卡片窄屏越界与冷启动体验单调**：NapCat 历史日志头部行未换行导致 390px 屏幕横向溢出；App 启动与 NapCat 建立会话期间仅展示纯文字卡片；看板硬件采样趋势图此前仅能点击/悬停稀疏分桶中心点，手机端无法手指连续滑动查看全量采样点。
+  * **CI 调试签名不统一导致无法覆盖升级**：此前每次发版缺少固定正式签名与 App 内自更新闭环，覆盖安装需卸载重装。
+* **根因分析**：
+  * `NapCatActivity.showWebView()` 先调用 `WebView.loadDataWithBaseURL(origin + "/__xclaw_app/napcat-storage", ...)` 清理旧目标 `localStorage`，再发起会话引导。在真机 Android Chromium WebView 中，`loadDataWithBaseURL` 会以 `data:` / 不透明源处理，既可能让 `onPageStarted` 收到非 `http://127.0.0.1` URL 被白名单拦截，也会让 `localStorage` 访问抛出 `SecurityError`（`evaluateJavascript` 返回 `"null"`），在发起真实 `bootstrap` 前即触发 `showLoadError()`。
+* **修复方案**：
+  1. **真实 HTTP 同源会话引导 + `/webui` 自动规整**：移除 `NapCatActivity` 中的 `loadDataWithBaseURL` 与 `prepareStorage()`，改为直连 Go 本地代理 `/__xclaw_app/bootstrap?ticket=...`；Go 端为每个 `proxySession` 生成独立于 Cookie 密钥的随机 `storageID` 与按响应随机 CSP nonce，在真实 `http://127.0.0.1:<port>` 同源文档内完成 `localStorage`/`sessionStorage` 隔离后 `location.replace('/')`；`parseNapCatTargetURL` 与 `ConfigValidator.normalizeNapCatUrl` 自动剥离尾随 `/webui` 段；错误页补充脱敏阶段/HTTP/网络错误码。
+  2. **NapCat 移动端适配 + 固定签名与 App 内自更新**：`napcat_mobile.js` 修复历史日志头部横向溢出、支持白边高清二维码导出相册与一键填 Token；GitHub Actions 接入仓库外永久 25 年正式签名 Secrets 自动发布 `android-latest` Release 与 `update-manifest.json`；`AppUpdater` 实现 HTTPS 下载 + SHA-256 / 包名 / `versionCode` / 签名证书四重校验后原地覆盖安装。
+  3. **原生加载动画与趋势图全量采样滑动**：新增零依赖 Canvas + `ValueAnimator` 动效视图 `SessionLoaderView` 与 `SessionLoadingCard`（覆盖应用启动/私网连接/看板会话与 NapCat 会话，含三阶段进度与 220ms 淡出）；看板 `index.html` 在保留平滑分桶视觉曲线的同时保留完整原始 `samples` 数组，新增 `touch-action: pan-y` + 方向判别 + 二分查找全量采样滑动查看与标题栏实时读数。
+* **修复结果**：关联提交 `e48c883`、`be18233`、`1c57cb8`；Go `tsbridge` 13 项全通过、Android 单元测试 15 项全通过 + Gradle 调试构建通过、Python 可观测测试 70 项全通过、无头 Chrome 128 点滑动与 390px 布局校验通过；GitHub Actions 自动发布固定签名正式版 **`v0.1.6`（`build 106`）**，ECS 看板热更新生效。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown
