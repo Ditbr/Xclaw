@@ -29,7 +29,10 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 
 class MainActivity : AppCompatActivity() {
+    private enum class LoadingStage { CONFIG, TAILSCALE, DASHBOARD }
+
     private lateinit var binding: ActivityMainBinding
+    private lateinit var sessionCard: SessionLoadingCard
     private lateinit var downloads: DashboardDownloads
     private val app get() = application as XclawApplication
     private val manager get() = app.bridgeManager
@@ -37,12 +40,15 @@ class MainActivity : AppCompatActivity() {
     private var webView: WebView? = null
     private var webOrigin = ""
     private var webRevision = -1L
+    private var readingConfig = false
+    private var pendingBridgeState: BridgeUiState? = null
     private var startupFailed = false
     private var backPressedAt = -2_000L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
+        sessionCard = SessionLoadingCard(binding.stateCard)
         setContentView(binding.root)
         applyLightSystemBars(binding.root)
         downloads = DashboardDownloads(this, savedInstanceState)
@@ -52,7 +58,7 @@ class MainActivity : AppCompatActivity() {
         binding.napcatButton.setOnClickListener { startActivity(Intent(this, NapCatActivity::class.java)) }
         binding.refreshButton.setOnClickListener {
             val view = webView
-            if (view != null && !binding.stateCard.isVisible) {
+            if (view != null && !sessionCard.isShowing) {
                 view.reload()
             } else {
                 hideDashboard()
@@ -76,7 +82,11 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { manager.state.collect { if (app.unlocked && !startupFailed) render(it) } }
+                launch {
+                    manager.state.collect {
+                        if (app.unlocked && !startupFailed && !readingConfig && it != pendingBridgeState) render(it)
+                    }
+                }
                 launch { app.startupUpdate.collect(::renderUpdateNotice) }
             }
         }
@@ -84,8 +94,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadConfig() {
+        if (readingConfig || pendingBridgeState != null) return
+        readingConfig = true
+        showCard("正在启动 Xclaw", "正在读取本机配置。", stage = LoadingStage.CONFIG)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { app.configStore.load() }
+            readingConfig = false
             val config = result.getOrNull()
             if (config == null) {
                 startupFailed = true
@@ -127,10 +141,24 @@ class MainActivity : AppCompatActivity() {
     private fun enter(config: MobileConfig) {
         app.unlocked = true
         binding.topBar.isVisible = true
-        render(manager.state.value)
+        val state = manager.state.value
+        val startingBridge = config.targetUrl.isNotBlank() &&
+            (state.state == "unconfigured" || state.state == "stopped" || state.state == "error")
+        if (startingBridge) {
+            pendingBridgeState = state
+            render(state.copy(state = "connecting", message = "正在启动 Tailscale 私网通道。"))
+        } else {
+            render(state)
+        }
         renderUpdateNotice(app.startupUpdate.value)
         app.checkStartupUpdate(config.updateSource)
-        lifecycleScope.launch { manager.applyConfig(config) }
+        lifecycleScope.launch {
+            manager.applyConfig(config)
+            if (startingBridge) {
+                pendingBridgeState = null
+                render(manager.state.value)
+            }
+        }
     }
 
     private fun renderUpdateNotice(update: StartupUpdate?) {
@@ -167,7 +195,10 @@ class MainActivity : AppCompatActivity() {
                 showCard("等待授权登录", state.message, action, { openAuthUrl(state.authUrl) }, showSettings = true)
             }
             "error", "stopped" -> showCard("未连接", state.message, "重试", ::loadConfig, showSettings = true)
-            else -> showCard("连接中", state.message, showSettings = true)
+            "connecting", "running" -> showCard(
+                "连接中", state.message, showSettings = true, stage = LoadingStage.TAILSCALE,
+            )
+            else -> showCard("未连接", state.message, showSettings = true)
         }
     }
 
@@ -177,8 +208,8 @@ class MainActivity : AppCompatActivity() {
         action: String? = null,
         run: (() -> Unit)? = null,
         showSettings: Boolean = false,
+        stage: LoadingStage? = null,
     ) {
-        binding.stateCard.isVisible = true
         binding.stateTitle.text = title
         binding.stateMessage.text = message
         binding.primaryButton.isVisible = action != null
@@ -187,6 +218,7 @@ class MainActivity : AppCompatActivity() {
         binding.secondaryButton.isVisible = showSettings
         binding.secondaryButton.text = "设置"
         binding.secondaryButton.setOnClickListener { openSettings() }
+        sessionCard.show(stage?.ordinal)
     }
 
     private fun showDashboard(state: BridgeUiState) {
@@ -199,7 +231,7 @@ class MainActivity : AppCompatActivity() {
         webRevision = state.dashboardRevision
         if (switching) view.clearCache(true)
         binding.webContainer.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
-        showCard("正在打开看板", "正在建立本地会话。")
+        showCard("正在打开看板", "正在通过私网建立看板会话。", stage = LoadingStage.DASHBOARD)
         lifecycleScope.launch {
             val bootstrap = manager.bootstrapUrl(state.proxyOrigin).getOrNull()
             if (webView !== view) return@launch
@@ -251,7 +283,7 @@ class MainActivity : AppCompatActivity() {
                 if (webView === view && ConfigValidator.isAllowedWebViewUrl(url, origin) &&
                     requestIsDashboard(url)
                 ) {
-                    binding.stateCard.isVisible = false
+                    sessionCard.hide()
                     downloads.onPageFinished(view)
                 }
             }

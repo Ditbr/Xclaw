@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <declare-styleable name="SessionLoaderView">
+        <attr name="sessionLoaderStyle" format="enum">
+            <enum name="xclaw" value="0" />
+            <enum name="napcat" value="1" />
+        </attr>
+    </declare-styleable>
+
+    <color name="xclaw_loading_tint">#E8F0FF</color>
+    <color name="xclaw_loading_complete">#E9F6EE</color>
+
+    <style name="Widget.Xclaw.SessionCard" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@android:color/white</item>
+        <item name="cardCornerRadius">28dp</item>
+        <item name="cardElevation">3dp</item>
+        <item name="strokeColor">@color/xclaw_line</item>
+        <item name="strokeWidth">1dp</item>
+    </style>
+
+    <style name="Widget.Xclaw.SessionProgress" parent="Widget.Material3.LinearProgressIndicator">
+        <item name="android:indeterminate">true</item>
+        <item name="trackThickness">3dp</item>
+        <item name="trackCornerRadius">2dp</item>
+        <item name="indicatorColor">@color/xclaw_primary</item>
+        <item name="trackColor">@color/xclaw_loading_tint</item>
+    </style>
+
+    <style name="Widget.Xclaw.SessionStep" parent="">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:layout_marginHorizontal">2dp</item>
+        <item name="android:background">@drawable/session_step_background</item>
+        <item name="android:gravity">center</item>
+        <item name="android:paddingHorizontal">3dp</item>
+        <item name="android:paddingVertical">5dp</item>
+        <item name="android:textAppearance">?attr/textAppearanceLabelSmall</item>
+        <item name="android:textColor">@color/session_step_text</item>
+    </style>
+</resources>

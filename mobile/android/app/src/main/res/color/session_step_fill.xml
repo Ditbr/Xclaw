@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true" android:color="@color/xclaw_loading_tint" />
+    <item android:state_activated="true" android:color="@color/xclaw_loading_complete" />
+    <item android:color="@color/xclaw_background" />
+</selector>

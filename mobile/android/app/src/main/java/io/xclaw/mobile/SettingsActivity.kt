@@ -122,7 +122,7 @@ class SettingsActivity : AppCompatActivity() {
         if (target == null) return
 
         val rawNapcat = binding.napcatUrl.text.toString()
-        val napcat = if (rawNapcat.isBlank()) "" else ConfigValidator.normalizeTargetUrl(rawNapcat).getOrNull()
+        val napcat = if (rawNapcat.isBlank()) "" else ConfigValidator.normalizeNapCatUrl(rawNapcat).getOrNull()
         binding.napcatLayout.error = if (napcat == null) "请输入有效的 HTTP 或 HTTPS 地址" else null
         if (napcat == null) return
 

@@ -8,7 +8,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.UUID
 
 internal data class BridgeUiState(
     val state: String = "unconfigured",
@@ -35,7 +34,6 @@ internal class BridgeManager(context: Context) {
     private val stateDir = File(context.noBackupFilesDir, "tsnet")
     private val mutableState = MutableStateFlow(BridgeUiState())
     val state = mutableState.asStateFlow()
-    val napcatStorageEpoch: String = UUID.randomUUID().toString()
 
     private var generation = 0L
     private var napcatRevision = 0L

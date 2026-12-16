@@ -621,12 +621,32 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 @keyframes trend-draw { from { stroke-dashoffset: 1; } }
 @keyframes trend-fade { from { opacity: 0; } }
 .trend-hit { fill: var(--brand); fill-opacity: 0; pointer-events: all; cursor: crosshair; }
+.trend-card .chart, .trend-hit { touch-action: pan-y; -webkit-tap-highlight-color: transparent; }
+.trend-card .chart {
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.trend-card .chart:focus, .trend-card .chart:focus-visible,
+.trend-card .chart *:focus, .trend-card .chart *:focus-visible { outline: none; }
 .trend-cursor { opacity: 0; pointer-events: none; transition: opacity .15s ease; }
 .trend-cursor.is-active { opacity: 1; }
 .trend-cursor-line { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 3 3; }
 .trend-cursor-halo { fill: var(--series, var(--brand)); fill-opacity: .16; }
 .trend-cursor-dot { fill: #FFFFFF; stroke: var(--series, var(--brand)); stroke-width: 2; }
 .trend-marker { pointer-events: none; }
+.trend-scrub {
+  display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 18px; margin-top: -4px;
+  font-size: 11.5px; line-height: 18px; color: var(--faint); transition: color .16s ease;
+}
+.trend-scrub::before {
+  content: ''; flex: none; width: 14px; height: 4px; border-radius: 999px;
+  background: var(--border-strong); transition: background-color .16s ease;
+}
+.trend-scrub-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.trend-scrub.is-active { color: var(--text-2); }
+.trend-scrub.is-active::before { background: var(--series, var(--brand)); }
 
 /* ---------- chart motion: hover / focus feedback ---------- */
 .chart-band {
@@ -3162,6 +3182,13 @@ const dayClockFormat = new Intl.DateTimeFormat(undefined, {
 });
 const axisTime = (at, span) => (span > 12 * 3600000 ? dayClockFormat : clockFormat).format(new Date(at));
 const stamp = at => time(new Date(at).toISOString());
+const pad2 = value => String(value).padStart(2, '0');
+const badgeStamp = at => {
+  const date = new Date(at);
+  return pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + pad2(date.getHours()) +
+    ':' + pad2(date.getMinutes()) + ':' + pad2(date.getSeconds());
+};
+const scrubHint = '滑动查看各采样点';
 const usageTone = percent => !Number.isFinite(percent) ? 'neutral'
   : percent >= 85 ? 'bad' : percent >= 70 ? 'warn' : 'good';
 
@@ -3241,13 +3268,13 @@ function prepareTrend(history, key, label, color, fixedMax) {
   const values = samples.map(sample => sample.value);
   const total = values.reduce((sum, value) => sum + value, 0);
   const series = {
-    key, label, color, fixedMax, count: samples.length,
+    key, label, color, fixedMax, count: samples.length, samples,
     from: samples.length ? samples[0].at : 0, to: samples.length ? samples.at(-1).at : 0,
     latest: values.length ? values.at(-1) : NaN,
     min: values.length ? Math.min(...values) : NaN,
     max: values.length ? Math.max(...values) : NaN,
     avg: values.length ? total / values.length : NaN,
-    bucketed: false, points: []
+    bucketed: false, bucketWidth: 0, points: []
   };
   const raw = () => samples.map(sample => ({at:sample.at, avg:sample.value, min:sample.value,
     max:sample.value, count:1, start:sample.at, end:sample.at}));
@@ -3270,15 +3297,37 @@ function prepareTrend(history, key, label, color, fixedMax) {
     bucket.end = Math.max(bucket.end, sample.at);
   }
   series.bucketed = true;
+  series.bucketWidth = width;
   series.points = [...buckets.keys()].sort((first, second) => first - second).map(index => {
     const bucket = buckets.get(index);
     return {at:series.from + (index + .5) * width, avg:bucket.sum / bucket.count,
-      min:bucket.min, max:bucket.max, count:bucket.count, start:bucket.start, end:bucket.end};
+      min:bucket.min, max:bucket.max, count:bucket.count, start:bucket.start, end:bucket.end, index};
   });
   return series;
 }
 
 let trendSequence = 0;
+/* a touch scrub stays pinned after the finger lifts, until the next interaction elsewhere */
+const trendPin = {card:null, release:null};
+function pinTrend(card, release) {
+  if (trendPin.release && trendPin.card !== card) trendPin.release();
+  trendPin.card = card;
+  trendPin.release = release;
+}
+function unpinTrend(card) {
+  if (card && trendPin.card !== card) return;
+  const release = trendPin.release;
+  trendPin.card = null;
+  trendPin.release = null;
+  if (release) release();
+}
+document.addEventListener('pointerdown', event => {
+  if (!trendPin.release) return;
+  if (trendPin.card && trendPin.card.isConnected && trendPin.card.contains(event.target)) return;
+  unpinTrend();
+}, true);
+window.addEventListener('scroll', () => unpinTrend(), {capture:true, passive:true});
+
 function trendChart(parent, series) {
   const {label, color, fixedMax, points, bucketed, from, to} = series;
   const format = fixedMax ? pct : num;
@@ -3288,14 +3337,16 @@ function trendChart(parent, series) {
   const title = add(head,'span',undefined,'trend-title');
   add(title,'span',undefined,'trend-dot');
   add(title,'span',label);
-  add(head,'strong',format(series.latest),'trend-value');
+  const valueNode = add(head,'strong',format(series.latest),'trend-value');
+  const scrubRow = add(card,'div',undefined,'trend-scrub');
+  const scrubText = add(scrubRow,'span',scrubHint,'trend-scrub-text');
   const chips = add(card,'div',undefined,'trend-stats');
   for (const [name, value] of [['最低',series.min],['平均',series.avg],['峰值',series.max]]) {
     const chip = add(chips,'span',undefined,'trend-stat');
     add(chip,'span',name);
     add(chip,'b',format(value));
   }
-  if (!points.length) { add(card,'p',blank,'chart-empty'); return card; }
+  if (!points.length) { scrubRow.remove(); add(card,'p',blank,'chart-empty'); return card; }
   const width = 560, height = 148, left = 44, right = 14, top = 12, bottom = height - 28;
   const plotWidth = width - left - right, plotHeight = bottom - top;
   const span = to - from, count = points.length;
@@ -3342,14 +3393,43 @@ function trendChart(parent, series) {
   const cursorLine = svgNode(cursor,'line',{class:'trend-cursor-line', x1:0, x2:0, y1:top, y2:bottom});
   const cursorHalo = svgNode(cursor,'circle',{class:'trend-cursor-halo', r:9, cx:0, cy:0});
   const cursorDot = svgNode(cursor,'circle',{class:'trend-cursor-dot', r:4, cx:0, cy:0});
+
+  /* every raw sample keeps an exact (x, y), so scrubbing walks the full timeline */
+  const raw = (series.samples || []).map((sample, index) =>
+    ({x:xOf(sample.at, index), y:yOf(sample.value), sample}));
+  const buckets = new Map();
+  if (bucketed) for (const point of points) buckets.set(point.index, point);
+  const bucketOf = sample => {
+    const step = series.bucketWidth;
+    if (!bucketed || !(step > 0)) return null;
+    const index = Math.min(trendBucketSize - 1, Math.max(0, Math.floor((sample.at - from) / step)));
+    return buckets.get(index) || null;
+  };
+  const nearest = x => {
+    let low = 0, high = raw.length - 1;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (raw[middle].x < x) low = middle + 1; else high = middle;
+    }
+    if (!low) return 0;
+    return raw[low].x - x <= x - raw[low - 1].x ? low : low - 1;
+  };
+  const xAt = clientX => {
+    const matrix = graphic.getScreenCTM();
+    return matrix && matrix.a ? (clientX - matrix.e) / matrix.a : left;
+  };
+
   let active = -1;
   const release = () => {
     active = -1;
     cursor.classList.remove('is-active');
+    valueNode.textContent = format(series.latest);
+    scrubText.textContent = scrubHint;
+    scrubRow.classList.remove('is-active');
     hideTip();
   };
   const reveal = (index, pointer) => {
-    const item = plotted[index];
+    const item = raw[index];
     if (!item) return;
     active = index;
     cursorLine.setAttribute('x1', item.x);
@@ -3359,35 +3439,106 @@ function trendChart(parent, series) {
     cursorDot.setAttribute('cx', item.x);
     cursorDot.setAttribute('cy', item.y);
     cursor.classList.add('is-active');
-    const point = item.point;
-    const heading = point.start === point.end ? stamp(point.at)
-      : stamp(point.start) + ' ~ ' + stamp(point.end);
-    const rows = bucketed
-      ? [[color,'均值',format(point.avg)],
-        [color,'波动范围',format(point.min) + ' ~ ' + format(point.max)],
-        [toneColors.neutral,'样本数',num(point.count)]]
-      : [[color,'当前值',format(point.avg)]];
-    showTip(cursorDot, heading, rows, pointer);
+    valueNode.textContent = format(item.sample.value);
+    scrubText.textContent = badgeStamp(item.sample.at) + ' · 第 ' + (index + 1) + '/' + raw.length + ' 点';
+    scrubRow.classList.add('is-active');
+    const bucket = bucketOf(item.sample);
+    const rows = bucket
+      ? [[color,'采样值',format(item.sample.value)],
+        [color,'区间均值',format(bucket.avg)],
+        [color,'区间范围',format(bucket.min) + ' ~ ' + format(bucket.max)],
+        [toneColors.neutral,'区间样本',num(bucket.count)]]
+      : [[color,'当前值',format(item.sample.value)]];
+    showTip(cursorDot, stamp(item.sample.at), rows, pointer);
   };
-  hit.addEventListener('pointermove', event => {
-    const matrix = graphic.getScreenCTM();
-    const x = matrix ? (event.clientX - matrix.e) / matrix.a : left;
-    let nearest = 0;
-    plotted.forEach((item, index) => {
-      if (Math.abs(item.x - x) < Math.abs(plotted[nearest].x - x)) nearest = index;
+
+  let frame = 0, queuedX = null;
+  const scrubTo = clientX => {
+    queuedX = clientX;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const x = queuedX;
+      queuedX = null;
+      if (x !== null) reveal(nearest(xAt(x)), true);
     });
-    reveal(nearest, true);
+  };
+  const scrubNow = clientX => {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    queuedX = null;
+    reveal(nearest(xAt(clientX)), true);
+  };
+
+  /* idle: nothing held · mouse: hover or drag · pending: touch down, direction unknown
+     scrub: touch locked horizontal · scroll: touch handed back to the page */
+  let mode = 'idle', pointerId = null, startX = 0, startY = 0;
+  const capture = event => {
+    try { hit.setPointerCapture(event.pointerId); } catch (error) { /* pointer already gone */ }
+  };
+  const drop = event => {
+    if (hit.hasPointerCapture(event.pointerId)) hit.releasePointerCapture(event.pointerId);
+  };
+  graphic.addEventListener('pointerdown', event => {
+    if (mode === 'pending' || mode === 'scrub') return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startY = event.clientY;
+    mode = event.pointerType === 'mouse' ? 'mouse' : 'pending';
+    capture(event);
+    if (mode === 'mouse') scrubTo(event.clientX);
   });
-  hit.addEventListener('pointerleave', release);
+  graphic.addEventListener('pointermove', event => {
+    if (event.pointerType === 'mouse') {
+      if (mode === 'idle' || mode === 'mouse') scrubTo(event.clientX);
+      return;
+    }
+    if (event.pointerId !== pointerId) return;
+    if (mode === 'pending') {
+      const dx = Math.abs(event.clientX - startX), dy = Math.abs(event.clientY - startY);
+      if (dx < 6 && dy < 6) return;
+      if (dy > dx) { mode = 'scroll'; drop(event); return; }
+      mode = 'scrub';
+    }
+    if (mode === 'scrub') scrubTo(event.clientX);
+  });
+  graphic.addEventListener('pointerup', event => {
+    if (event.pointerId !== pointerId) return;
+    const touch = event.pointerType !== 'mouse', scrolled = mode === 'scroll';
+    mode = 'idle';
+    pointerId = null;
+    drop(event);
+    if (!touch || scrolled) return;
+    scrubNow(event.clientX);
+    pinTrend(card, release);
+  });
+  graphic.addEventListener('pointercancel', event => {
+    if (event.pointerId !== pointerId) return;
+    mode = 'idle';
+    pointerId = null;
+    drop(event);
+    release();
+    unpinTrend(card);
+  });
+  graphic.addEventListener('pointerleave', event => {
+    if (event.pointerType !== 'mouse') return;
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    queuedX = null;
+    release();
+    unpinTrend(card);
+  });
+
   graphic.setAttribute('tabindex','0');
-  graphic.addEventListener('focus', () => reveal(active < 0 ? count - 1 : active, false));
-  graphic.addEventListener('blur', release);
+  graphic.addEventListener('focus', () => {
+    if (mode === 'idle' && active < 0) reveal(raw.length - 1, false);
+  });
+  graphic.addEventListener('blur', () => { release(); unpinTrend(card); });
   graphic.addEventListener('keydown', event => {
     const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
     if (!step) return;
     event.preventDefault();
-    const base = active < 0 ? count - 1 : active;
-    reveal(Math.min(count - 1, Math.max(0, base + step)), false);
+    const base = active < 0 ? raw.length - 1 : active;
+    reveal(Math.min(raw.length - 1, Math.max(0, base + step)), false);
   });
   return card;
 }

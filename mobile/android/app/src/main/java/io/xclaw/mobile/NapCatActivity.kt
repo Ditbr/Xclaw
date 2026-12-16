@@ -31,7 +31,10 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 
 class NapCatActivity : AppCompatActivity() {
+    private enum class LoadingStage { PROXY, SESSION, PAGE }
+
     private lateinit var binding: ActivityNapcatBinding
+    private lateinit var sessionCard: SessionLoadingCard
     private val app get() = application as XclawApplication
     private val manager get() = app.bridgeManager
     private val mobileScript by lazy {
@@ -53,6 +56,7 @@ class NapCatActivity : AppCompatActivity() {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         binding = ActivityNapcatBinding.inflate(layoutInflater)
+        sessionCard = SessionLoadingCard(binding.stateCard)
         setContentView(binding.root)
         applyLightSystemBars(binding.root)
 
@@ -109,18 +113,21 @@ class NapCatActivity : AppCompatActivity() {
             state.state == "running" -> showCard("NapCat 代理未就绪", "请检查 NapCat WebUI 地址后重试。")
             state.state == "unconfigured" -> showCard("未配置 Tailscale", "请先在设置中填写看板地址。")
             state.state == "needs_login" -> showCard("等待 Tailscale 授权", "请返回看板完成 Tailscale 授权后重试。")
+            state.state == "connecting" -> showCard(
+                "正在连接私网代理", state.message.ifEmpty { "正在等待 Tailscale 连接。" }, stage = LoadingStage.PROXY,
+            )
             else -> showCard("Tailscale 尚未连接", state.message.ifEmpty { "请连接 Tailscale 后重试。" })
         }
     }
 
-    private fun showCard(title: String, message: String, showActions: Boolean = true) {
+    private fun showCard(title: String, message: String, stage: LoadingStage? = null) {
         binding.stateTitle.text = title
         binding.stateMessage.text = message
-        binding.retryButton.isVisible = showActions
-        binding.settingsButton.isVisible = showActions
-        binding.stateCard.isVisible = true
+        binding.retryButton.isVisible = stage == null
+        binding.settingsButton.isVisible = stage == null
         binding.fillTokenButton.isEnabled = false
         binding.saveQrButton.isEnabled = false
+        sessionCard.show(stage?.ordinal)
     }
 
     private fun retry() {
@@ -128,7 +135,7 @@ class NapCatActivity : AppCompatActivity() {
         retrying = true
         failedRevision = null
         destroyWebView()
-        showCard("正在打开 NapCat", "正在检查连接。", showActions = false)
+        showCard("正在打开 NapCat", "正在检查私网代理。", stage = LoadingStage.PROXY)
         lifecycleScope.launch {
             val config = withContext(Dispatchers.IO) { app.configStore.load().getOrNull() }
             if (config != null) manager.applyConfig(config)
@@ -151,9 +158,8 @@ class NapCatActivity : AppCompatActivity() {
         webOrigin = origin
         webRevision = state.napcatRevision
         binding.webContainer.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
-        showCard("正在打开 NapCat", "正在建立本地会话。", showActions = false)
-        val prepareUrl = origin + STORAGE_PATH
-        view.loadDataWithBaseURL(prepareUrl, "<!doctype html><title></title>", "text/html", null, prepareUrl)
+        showCard("正在打开 NapCat", "正在建立 NapCat 本地会话。", stage = LoadingStage.SESSION)
+        bootstrap(view, origin)
     }
 
     private fun bootstrap(view: WebView, origin: String) {
@@ -163,7 +169,7 @@ class NapCatActivity : AppCompatActivity() {
             if (ConfigValidator.isAllowedWebViewUrl(bootstrap, origin)) {
                 view.loadUrl(requireNotNull(bootstrap))
             } else {
-                showLoadError(view)
+                showLoadError(view, "本地会话建立失败")
             }
         }
     }
@@ -184,13 +190,16 @@ class NapCatActivity : AppCompatActivity() {
             setSupportMultipleWindows(false)
         }
         webViewClient = object : WebViewClient() {
-            private var prepared = false
             private var firstPage = true
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (view !== webView || !isCurrentProxy()) return true
                 val target = request.url.toString()
                 if (ConfigValidator.isAllowedWebViewUrl(target, origin)) return false
-                if (request.isForMainFrame) openExternal(target)
+                if (request.isForMainFrame) {
+                    if (request.isRedirect) showLoadError(view, "页面跳转受限")
+                    else openExternal(target)
+                }
                 return true
             }
 
@@ -202,23 +211,19 @@ class NapCatActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                if (view !== webView) return
+                if (view !== webView || !isCurrentProxy()) return
                 binding.fillTokenButton.isEnabled = false
                 binding.saveQrButton.isEnabled = false
                 if (!ConfigValidator.isAllowedWebViewUrl(url, origin)) {
-                    view.stopLoading()
-                    openExternal(url)
-                    showLoadError(view)
+                    showLoadError(view, "页面跳转受限")
+                } else if (firstPage && isNapCatPage(url)) {
+                    binding.stateMessage.text = "正在载入 NapCat WebUI。"
+                    sessionCard.selectStep(LoadingStage.PAGE.ordinal)
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (view !== webView || !isCurrentProxy()) return
-                if (!prepared && url == origin + STORAGE_PATH) {
-                    prepared = true
-                    prepareStorage(view, origin)
-                    return
-                }
                 if (!isNapCatPage(url)) return
                 view.evaluateJavascript(mobileScript) {
                     if (view !== webView || !isCurrentProxy() || !isNapCatPage(view.url)) return@evaluateJavascript
@@ -226,7 +231,7 @@ class NapCatActivity : AppCompatActivity() {
                         view.clearHistory()
                         firstPage = false
                     }
-                    binding.stateCard.isVisible = false
+                    sessionCard.hide()
                     binding.fillTokenButton.isEnabled = true
                     binding.saveQrButton.isEnabled = true
                 }
@@ -237,32 +242,12 @@ class NapCatActivity : AppCompatActivity() {
                 request: WebResourceRequest,
                 error: WebResourceError,
             ) {
-                if (request.isForMainFrame) showLoadError(view)
+                if (request.isForMainFrame) showLoadError(view, "网络错误 (${error.errorCode})")
             }
 
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
-                if (request.isForMainFrame) showLoadError(view)
+                if (request.isForMainFrame) showLoadError(view, "HTTP ${errorResponse.statusCode}")
             }
-        }
-    }
-
-    private fun prepareStorage(view: WebView, origin: String) {
-        // The loopback port can be reused. Retire the previous target's JWT before any upstream script runs.
-        val revision = JSONObject.quote("${manager.napcatStorageEpoch}:$webRevision")
-        val script = """
-            (() => {
-                const key = '__xclawNapCatStorageRevision';
-                if (localStorage.getItem(key) !== $revision) {
-                    localStorage.clear();
-                    sessionStorage.clear();
-                    localStorage.setItem(key, $revision);
-                }
-                return true;
-            })();
-        """.trimIndent()
-        view.evaluateJavascript(script) { result ->
-            if (view !== webView || !isCurrentProxy()) return@evaluateJavascript
-            if (result == "true") bootstrap(view, origin) else showLoadError(view)
         }
     }
 
@@ -271,19 +256,18 @@ class NapCatActivity : AppCompatActivity() {
     }
 
     private fun isNapCatPage(url: String?): Boolean =
-        ConfigValidator.isAllowedWebViewUrl(url, webOrigin) && url?.toUri()?.path.let {
-            it != STORAGE_PATH && it != "/__xclaw_app/bootstrap"
-        }
+        ConfigValidator.isAllowedWebViewUrl(url, webOrigin) && url?.toUri()?.path != "/__xclaw_app/bootstrap"
 
     private fun readyView(): WebView? = webView?.takeIf {
-        !binding.stateCard.isVisible && isCurrentProxy() && isNapCatPage(it.url)
+        !sessionCard.isShowing && isCurrentProxy() && isNapCatPage(it.url)
     }
 
-    private fun showLoadError(view: WebView) {
-        if (webView !== view) return
+    private fun showLoadError(view: WebView, reason: String = "") {
+        if (webView !== view || !isCurrentProxy()) return
         failedRevision = webRevision
         destroyWebView()
-        showCard("无法打开 NapCat", "请检查 WebUI 是否可访问，然后重试。")
+        val message = "请检查 WebUI 是否可访问，然后重试。"
+        showCard("无法打开 NapCat", if (reason.isEmpty()) message else "$reason\n$message")
     }
 
     private fun destroyWebView() {
@@ -331,9 +315,5 @@ class NapCatActivity : AppCompatActivity() {
             if (readyView() !== view) return@evaluateJavascript
             lifecycleScope.launch { exportNapCatQr(result) }
         }
-    }
-
-    private companion object {
-        const val STORAGE_PATH = "/__xclaw_app/napcat-storage"
     }
 }

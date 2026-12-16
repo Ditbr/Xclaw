@@ -131,7 +131,7 @@ func (b *Bridge) SetNapCatTarget(napcatURL string) error {
 		}
 		return nil
 	}
-	target, err := parseTargetURL(napcatURL)
+	target, err := parseNapCatTargetURL(napcatURL)
 	if err != nil {
 		return errors.New("请输入有效的 HTTP 或 HTTPS NapCat 地址")
 	}

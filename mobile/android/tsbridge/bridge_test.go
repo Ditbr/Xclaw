@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
@@ -223,7 +224,7 @@ func TestNapCatProxy(t *testing.T) {
 			if r.Header.Get("Accept-Encoding") != "gzip" || r.Header.Get("Authorization") != "" {
 				t.Error("NapCat diagnostic sent unexpected headers")
 			}
-		case "/api/login", "/webui/session":
+		case "/api/login", "/webui/assets/main.js":
 			if r.Header.Get("Authorization") != "Bearer napcat-jwt" ||
 				r.Header.Get("Cookie") != "theme=light" || r.Header.Get(proxyAuth) != "" {
 				t.Error("NapCat upstream authentication headers were modified or proxy credentials leaked")
@@ -240,9 +241,10 @@ func TestNapCatProxy(t *testing.T) {
 
 	b := newNapCatTestBridge(t, upstream.Client())
 	b.active.proxy = dashboard
-	if err := b.SetNapCatTarget(upstream.URL); err != nil {
+	if err := b.SetNapCatTarget(upstream.URL + "/webui/"); err != nil {
 		t.Fatal(err)
 	}
+	session := b.currentNapCat().route.Load().session
 	origin := b.GetNapCatProxyOrigin()
 	if !strings.HasPrefix(origin, "http://127.0.0.1:") {
 		t.Fatal("NapCat proxy did not bind to loopback")
@@ -271,7 +273,7 @@ func TestNapCatProxy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res.Body.Close()
+		t.Cleanup(func() { res.Body.Close() })
 		return res
 	}
 	dashboardCookie := &http.Cookie{Name: sessionCookie, Value: dashboard.secret}
@@ -287,23 +289,62 @@ func TestNapCatProxy(t *testing.T) {
 	if path := strings.TrimPrefix(dashboardTicket, "http://"+dashboard.host); request(origin+path, nil, "", "").StatusCode != http.StatusForbidden {
 		t.Error("NapCat accepted a dashboard bootstrap ticket")
 	}
-	ticket, err := b.GetNapCatBootstrapURL()
-	if err != nil {
-		t.Fatal(err)
+	if id, err := hex.DecodeString(session.storageID); err != nil || len(id) != 32 || session.storageID == session.secret {
+		t.Fatal("NapCat storage ID must be a separate 32-byte random value")
 	}
-	if parsed, err := url.Parse(ticket); err != nil || len(parsed.Query().Get("ticket")) != 64 {
-		t.Fatal("NapCat bootstrap ticket was not 32 bytes")
+	bootstrap := func() ([]*http.Cookie, string) {
+		t.Helper()
+		ticket, err := b.GetNapCatBootstrapURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := url.Parse(ticket)
+		if err != nil || len(parsed.Query().Get("ticket")) != 64 {
+			t.Fatal("NapCat bootstrap ticket was not 32 bytes")
+		}
+		res := request(ticket, nil, "", "")
+		cookies := res.Cookies()
+		if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
+			res.Header.Get("Cache-Control") != "no-store" || res.Header.Get("Referrer-Policy") != "no-referrer" ||
+			len(cookies) != 1 || cookies[0].Name != napcatSessionCookie || !cookies[0].HttpOnly ||
+			cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" || cookies[0].Value != session.secret {
+			t.Fatal("incorrect NapCat bootstrap response")
+		}
+		const cspPrefix = "default-src 'none'; script-src 'nonce-"
+		csp := res.Header.Get("Content-Security-Policy")
+		nonce := strings.TrimSuffix(strings.TrimPrefix(csp, cspPrefix), "'")
+		if decoded, err := hex.DecodeString(nonce); err != nil || len(decoded) != 32 || csp != cspPrefix+nonce+"'" {
+			t.Fatal("invalid NapCat bootstrap CSP nonce")
+		}
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		html := string(body)
+		for _, fragment := range []string{
+			`<script nonce="` + nonce + `">`,
+			"var key = '__xclawNapCatStorageRevision';",
+			"localStorage.getItem(key) !== '" + session.storageID + "'",
+			"localStorage.clear();",
+			"sessionStorage.clear();",
+			"localStorage.setItem(key, '" + session.storageID + "');",
+			"location.replace('/');",
+		} {
+			if !strings.Contains(html, fragment) {
+				t.Fatal("NapCat bootstrap HTML is missing a required script fragment")
+			}
+		}
+		if strings.Contains(html, session.secret) || strings.Contains(html, parsed.Query().Get("ticket")) {
+			t.Error("NapCat bootstrap HTML exposed a session credential")
+		}
+		if replay := request(ticket, nil, "", ""); replay.StatusCode != http.StatusForbidden {
+			t.Error("NapCat accepted a used bootstrap ticket")
+		}
+		return cookies, nonce
 	}
-	res := request(ticket, nil, "", "")
-	cookies := res.Cookies()
-	if res.StatusCode != http.StatusFound || res.Header.Get("Location") != "/" ||
-		res.Header.Get("Cache-Control") != "no-store" || len(cookies) != 1 ||
-		cookies[0].Name != napcatSessionCookie || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode ||
-		cookies[0].Path != "/" || cookies[0].Value == dashboard.secret {
-		t.Fatal("incorrect NapCat bootstrap response")
-	}
-	if res := request(ticket, nil, "", ""); res.StatusCode != http.StatusForbidden {
-		t.Error("NapCat accepted a used bootstrap ticket")
+	cookies, firstNonce := bootstrap()
+	if _, secondNonce := bootstrap(); firstNonce == secondNonce {
+		t.Error("NapCat reused a CSP nonce across bootstrap responses")
 	}
 	cookies = append(cookies, dashboardCookie, &http.Cookie{Name: "theme", Value: "light"})
 	if res := request(origin+"/", cookies, "http://"+dashboard.host, ""); res.StatusCode != http.StatusForbidden {
@@ -319,7 +360,7 @@ func TestNapCatProxy(t *testing.T) {
 			t.Fatalf("unexpected NapCat redirect: status %d, location %v", res.StatusCode, location)
 		}
 	}
-	for _, path := range []string{"/api/login", "/webui/session"} {
+	for _, path := range []string{"/api/login", "/webui/assets/main.js"} {
 		res := request(origin+path, cookies, origin, "same-origin")
 		if res.StatusCode != http.StatusOK || res.Header.Get(proxyAuth) != "" ||
 			!reflect.DeepEqual(res.Header.Values("Set-Cookie"), []string{"theme=light; Path=/"}) {
@@ -350,6 +391,13 @@ func TestNapCatTargetLifecycle(t *testing.T) {
 	}
 	first := b.currentNapCat()
 	origin := b.GetNapCatProxyOrigin()
+	oldSession := first.route.Load().session
+	if err := b.SetNapCatTarget(upstream.URL + "/webui"); err != nil {
+		t.Fatal(err)
+	}
+	if first.route.Load().session != oldSession {
+		t.Fatal("saving the same target replaced the NapCat session")
+	}
 	ticket, err := b.GetNapCatBootstrapURL()
 	if err != nil {
 		t.Fatal(err)
@@ -384,6 +432,9 @@ func TestNapCatTargetLifecycle(t *testing.T) {
 		t.Fatal("old session survived a target change")
 	}
 	newSession := first.route.Load().session
+	if newSession.storageID == oldSession.storageID {
+		t.Fatal("NapCat storage ID survived a target change")
+	}
 	req.Header.Del("Cookie")
 	req.AddCookie(&http.Cookie{Name: napcatSessionCookie, Value: newSession.secret})
 	res, err = client.Do(req)
@@ -413,6 +464,33 @@ func TestNapCatTargetLifecycle(t *testing.T) {
 	}
 	if current := b.currentNapCat(); current == nil || current == first || current.route.Load().session.secret == oldCookie.Value {
 		t.Fatal("NapCat proxy did not start a fresh session")
+	}
+}
+
+func TestSetNapCatTargetNormalizesWebUIPath(t *testing.T) {
+	b := newNapCatTestBridge(t, &http.Client{Transport: &http.Transport{}})
+	const host = "https://napcat.invalid:6099"
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"/webui", ""},
+		{"/webui/", ""},
+		{"/prefix/webui", "/prefix"},
+		{"/prefix/webui/", "/prefix"},
+		{"/space%20name/%77ebui/?mode=light#page", "/space%20name?mode=light#page"},
+		{"/prefix%2Fpart/webui/", "/prefix%2Fpart"},
+		{"/prefix%2Fwebui", "/prefix%2Fwebui"},
+		{"/next", "/next"},
+		{"/webui/next", "/webui/next"},
+	} {
+		if err := b.SetNapCatTarget(host + tc.input); err != nil {
+			t.Fatal(err)
+		}
+		target := b.currentNapCat().route.Load().session.config.Load().target
+		if got := target.String(); got != host+tc.want {
+			t.Errorf("target for %q = %q, want %q", tc.input, got, host+tc.want)
+		}
 	}
 }
 

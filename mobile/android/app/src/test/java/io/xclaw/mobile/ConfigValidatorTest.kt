@@ -67,11 +67,25 @@ class ConfigValidatorTest {
     }
 
     @Test
-    fun napcatTargetPreservesPortAndWebUiPath() {
-        val result = ConfigValidator.normalizeTargetUrl(" HTTPS://host.invalid:6099/webui/ ")
-        assertEquals("https://host.invalid:6099/webui", result.getOrThrow())
-        assertEquals("https://host.invalid:6099", ConfigValidator.normalizeTargetUrl("https://host.invalid:6099").getOrThrow())
-        assertTrue(ConfigValidator.normalizeTargetUrl("https://host.invalid:60999:1").isFailure)
+    fun napcatTargetStripsTrailingWebUiSegment() {
+        val base = "https://host.invalid:6099"
+        val cases = mapOf(
+            base to base,
+            "$base/webui" to base,
+            " HTTPS://host.invalid:6099/webui/ " to base,
+            "$base/prefix/webui" to "$base/prefix",
+            "$base/prefix/webui/" to "$base/prefix",
+            "$base/space%20name/%77ebui/?key=%2F#page" to "$base/space%20name?key=%2F#page",
+            "$base/prefix%2Fpart/webui/" to "$base/prefix%2Fpart",
+            "$base/prefix%2Fwebui" to "$base/prefix%2Fwebui",
+            "$base/next" to "$base/next",
+            "$base/webui/next" to "$base/webui/next",
+        )
+        cases.forEach { (input, expected) ->
+            assertEquals(input, expected, ConfigValidator.normalizeNapCatUrl(input).getOrThrow())
+        }
+        assertEquals("$base/webui", ConfigValidator.normalizeTargetUrl("$base/webui/").getOrThrow())
+        assertTrue(ConfigValidator.normalizeNapCatUrl("https://host.invalid:60999:1").isFailure)
     }
 
     @Test

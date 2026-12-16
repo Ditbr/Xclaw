@@ -11,12 +11,24 @@ object ConfigValidator {
             "请输入有效的 HTTP 或 HTTPS 看板地址"
         }
 
-        buildString {
-            append(scheme).append("://").append(uri.rawAuthority)
-            append(uri.rawPath.trimEnd('/'))
-            uri.rawQuery?.let { append('?').append(it) }
-            uri.rawFragment?.let { append('#').append(it) }
+        formatTargetUrl(uri, scheme, uri.rawPath.trimEnd('/'))
+    }
+
+    fun normalizeNapCatUrl(raw: String): Result<String> = normalizeTargetUrl(raw).map { normalized ->
+        val uri = URI(normalized)
+        val path = uri.rawPath
+        val segment = path.substringAfterLast('/')
+        if (URI("/$segment").path == "/webui") {
+            formatTargetUrl(uri, uri.scheme, path.substringBeforeLast('/'))
+        } else {
+            normalized
         }
+    }
+
+    private fun formatTargetUrl(uri: URI, scheme: String, path: String): String = buildString {
+        append(scheme).append("://").append(uri.rawAuthority).append(path)
+        uri.rawQuery?.let { append('?').append(it) }
+        uri.rawFragment?.let { append('#').append(it) }
     }
 
     private fun validHost(uri: URI): Boolean {
