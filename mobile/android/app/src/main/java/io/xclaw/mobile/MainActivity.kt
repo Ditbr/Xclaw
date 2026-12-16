@@ -1,0 +1,314 @@
+package io.xclaw.mobile
+
+import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.SystemClock
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricPrompt
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
+import androidx.core.view.isVisible
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import io.xclaw.mobile.databinding.ActivityMainBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var downloads: DashboardDownloads
+    private val app get() = application as XclawApplication
+    private val manager get() = app.bridgeManager
+
+    private var webView: WebView? = null
+    private var webOrigin = ""
+    private var webRevision = -1L
+    private var startupFailed = false
+    private var backPressedAt = -2_000L
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        applyLightSystemBars(binding.root)
+        downloads = DashboardDownloads(this, savedInstanceState)
+        binding.settingsButton.setOnClickListener { openSettings() }
+        binding.refreshButton.setOnClickListener {
+            val view = webView
+            if (view != null && !binding.stateCard.isVisible) {
+                view.reload()
+            } else {
+                hideDashboard()
+                val state = manager.state.value
+                if (state.state == "running") render(state) else loadConfig()
+            }
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val current = webView
+                if (current == null || !current.isVisible) {
+                    pressBackAgain()
+                } else {
+                    current.evaluateJavascript("window.__xclawBack ? window.__xclawBack() : false") {
+                        if (it != "true") pressBackAgain()
+                    }
+                }
+            }
+        })
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                manager.state.collect { if (app.unlocked && !startupFailed) render(it) }
+            }
+        }
+        loadConfig()
+    }
+
+    private fun loadConfig() {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { app.configStore.load() }
+            val config = result.getOrNull()
+            if (config == null) {
+                startupFailed = true
+                hideDashboard()
+                binding.topBar.isVisible = false
+                showCard("无法读取配置", "加密存储暂时不可用。", "重试", ::loadConfig)
+                return@launch
+            }
+            startupFailed = false
+            if (config.biometricLockEnabled && !app.unlocked) {
+                showCard("Xclaw 已锁定", "请验证生物识别后继续。", "解锁", { unlock(config) })
+                unlock(config)
+            } else {
+                enter(config)
+            }
+        }
+    }
+
+    private fun unlock(config: MobileConfig) {
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                enter(config)
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                showCard("Xclaw 已锁定", errString.toString(), "解锁", { unlock(config) })
+            }
+        })
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("解锁 Xclaw")
+                .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                .setNegativeButtonText("取消")
+                .build(),
+        )
+    }
+
+    private fun enter(config: MobileConfig) {
+        app.unlocked = true
+        binding.topBar.isVisible = true
+        render(manager.state.value)
+        lifecycleScope.launch { manager.applyConfig(config) }
+    }
+
+    private fun render(state: BridgeUiState) {
+        val (label, color) = when {
+            state.peerSummary.startsWith("直连") -> "直连" to R.color.xclaw_direct
+            state.peerSummary.startsWith("中继") -> "中继" to R.color.xclaw_relay
+            state.state == "running" -> "已连接" to R.color.xclaw_direct
+            state.state == "needs_login" -> "待授权" to R.color.xclaw_pending
+            state.state == "connecting" -> "连接中" to R.color.xclaw_pending
+            state.state == "unconfigured" -> "未配置" to R.color.xclaw_muted
+            else -> "未连接" to R.color.xclaw_muted
+        }
+        binding.statusLabel.text = label
+        binding.statusDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(ContextCompat.getColor(this@MainActivity, color))
+        }
+        if (state.state == "running" && state.proxyOrigin.isNotEmpty()) {
+            showDashboard(state)
+            return
+        }
+
+        hideDashboard()
+        when (state.state) {
+            "unconfigured" -> showCard("连接你的 Xclaw 看板", "填写看板地址后，通过 Tailscale 访问私网。", "前往配置", ::openSettings)
+            "needs_login" -> {
+                val action = if (state.authUrl.isNotBlank()) "打开 Tailscale 授权登录" else null
+                showCard("等待授权登录", state.message, action, { openAuthUrl(state.authUrl) }, showSettings = true)
+            }
+            "error", "stopped" -> showCard("未连接", state.message, "重试", ::loadConfig, showSettings = true)
+            else -> showCard("连接中", state.message, showSettings = true)
+        }
+    }
+
+    private fun showCard(
+        title: String,
+        message: String,
+        action: String? = null,
+        run: (() -> Unit)? = null,
+        showSettings: Boolean = false,
+    ) {
+        binding.stateCard.isVisible = true
+        binding.stateTitle.text = title
+        binding.stateMessage.text = message
+        binding.primaryButton.isVisible = action != null
+        binding.primaryButton.text = action
+        binding.primaryButton.setOnClickListener { run?.invoke() }
+        binding.secondaryButton.isVisible = showSettings
+        binding.secondaryButton.text = "设置"
+        binding.secondaryButton.setOnClickListener { openSettings() }
+    }
+
+    private fun showDashboard(state: BridgeUiState) {
+        if (webView != null && webOrigin == state.proxyOrigin && webRevision == state.dashboardRevision) return
+        val switching = webOrigin == state.proxyOrigin && webRevision != state.dashboardRevision
+        hideDashboard()
+        val view = makeWebView(state.proxyOrigin)
+        webView = view
+        webOrigin = state.proxyOrigin
+        webRevision = state.dashboardRevision
+        if (switching) view.clearCache(true)
+        binding.webContainer.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
+        showCard("正在打开看板", "正在建立本地会话。")
+        lifecycleScope.launch {
+            val bootstrap = manager.bootstrapUrl(state.proxyOrigin).getOrNull()
+            if (webView !== view) return@launch
+            if (ConfigValidator.isAllowedWebViewUrl(bootstrap, state.proxyOrigin)) {
+                view.loadUrl(requireNotNull(bootstrap))
+            } else {
+                hideDashboard()
+                showCard("无法打开看板", "本地会话未能建立。", "重试", { render(manager.state.value) }, true)
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun makeWebView(origin: String): WebView = WebView(this).apply {
+        settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            cacheMode = WebSettings.LOAD_DEFAULT
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            setSupportMultipleWindows(false)
+        }
+        downloads.attach(this, origin)
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val target = request.url.toString()
+                if (ConfigValidator.isAllowedWebViewUrl(target, origin)) return false
+                if (request.isForMainFrame) {
+                    if (target.startsWith("blob:")) downloads.download(view, origin, target)
+                    else openExternal(target)
+                }
+                return true
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (ConfigValidator.isAllowedWebViewUrl(request.url.toString(), origin)) return null
+                return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(byteArrayOf()))
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (!ConfigValidator.isAllowedWebViewUrl(url, origin)) {
+                    view.stopLoading()
+                    openExternal(url)
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (webView === view && ConfigValidator.isAllowedWebViewUrl(url, origin) &&
+                    requestIsDashboard(url)
+                ) {
+                    binding.stateCard.isVisible = false
+                    downloads.onPageFinished(view)
+                }
+            }
+        }
+    }
+
+    private fun requestIsDashboard(url: String): Boolean =
+        url.toUri().path != "/__xclaw_app/bootstrap"
+
+    private fun hideDashboard() {
+        val view = webView ?: return
+        webView = null
+        binding.webContainer.removeView(view)
+        view.stopLoading()
+        view.destroy()
+    }
+
+    private fun openSettings() {
+        if (app.unlocked) startActivity(Intent(this, SettingsActivity::class.java))
+    }
+
+    private fun openAuthUrl(url: String) {
+        if (ConfigValidator.normalizeTargetUrl(url).isFailure) return
+        val uri = url.toUri().normalizeScheme()
+        if (uri.scheme != "https") return
+        try {
+            CustomTabsIntent.Builder().build().launchUrl(this, uri)
+        } catch (_: ActivityNotFoundException) {
+            openExternal(url)
+        }
+    }
+
+    private fun openExternal(url: String) {
+        if (ConfigValidator.normalizeTargetUrl(url).isFailure) return
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, url.toUri().normalizeScheme()).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: ActivityNotFoundException) {
+            toast("未找到可打开链接的浏览器")
+        }
+    }
+
+    private fun pressBackAgain() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - backPressedAt < 2_000) {
+            finish()
+        } else {
+            backPressedAt = now
+            toast("再按一次退出 Xclaw")
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        webView?.resumeTimers()
+        webView?.onResume()
+    }
+
+    override fun onStop() {
+        webView?.onPause()
+        webView?.pauseTimers()
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        downloads.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        hideDashboard()
+        super.onDestroy()
+    }
+}

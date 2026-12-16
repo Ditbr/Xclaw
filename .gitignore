@@ -23,3 +23,14 @@ vault/
 .DS_Store
 .vscode/
 .idea/
+
+# Android
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/libs/*.aar
+mobile/android/app/libs/xclawts-sources.jar
+mobile/android/local.properties
+*.jks
+*.keystore

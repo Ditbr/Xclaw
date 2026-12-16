@@ -1148,6 +1148,16 @@ if (urlToken) {
 tokenBox.value = token;
 syncClearToken();
 
+let proxyAuth = false;
+const hasAuth = () => Boolean(token || proxyAuth);
+function paintProxyAuth() {
+  tokenBox.placeholder = proxyAuth && !token ? 'App 已托管' : '可选';
+}
+function syncProxyAuth(response) {
+  proxyAuth = response.headers.get('X-Xclaw-Proxy-Auth') === '1';
+  paintProxyAuth();
+}
+
 const blank = '—';
 const numberFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
 const usdFormat = new Intl.NumberFormat(undefined, {style:'currency', currency:'USD', maximumFractionDigits:6});
@@ -1334,6 +1344,7 @@ async function api(path) {
   const started = performance.now();
   try {
     const response = await fetch('/api/' + path, {headers, cache:'no-store'});
+    syncProxyAuth(response);
     if (!response.ok) throw new Error(response.status === 401 ?
       '请输入 Dashboard token 后连接。' : '请求失败 (' + response.status + ')。');
     return await response.json();
@@ -1344,6 +1355,7 @@ async function api(path) {
 async function apiPost(path) {
   const headers = token ? {Authorization:'Bearer ' + token} : {};
   const response = await fetch('/api/' + path, {method:'POST', headers, cache:'no-store'});
+  syncProxyAuth(response);
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const fallback = response.status === 401 ?
@@ -1375,6 +1387,7 @@ async function apiRequest(method, path, body) {
     method, headers, cache:'no-store',
     body: body === undefined ? undefined : JSON.stringify(body)
   });
+  syncProxyAuth(response);
   const payload = await response.json().catch(() => null);
   if (!response.ok) throw new Error(describeApiError(payload, response.status));
   return payload;
@@ -1702,7 +1715,7 @@ const splitTokens = text => String(text ?? '').split(/[\s,，、;；]+/).map(par
 const fetchControls = () => api('bot-controls').catch(() => null);
 
 function controlsBlockReason(controls) {
-  if (!token) return '请先在顶部输入 Dashboard token 并点击「连接」后再操作。';
+  if (!hasAuth()) return '请先在顶部输入 Dashboard token 并点击「连接」后再操作。';
   if (!controls) return '无法获取机器人控制状态。';
   if (!controls.available) return controls.disabled_reason || '服务端未启用机器人控制。';
   return '';
@@ -2432,7 +2445,7 @@ function renderActionsPanel(host, payload) {
   if (!payload?.available) {
     note('warn', '白名单动作当前不可执行', payload?.disabled_reason || '服务端未启用一键自愈与运维操作。');
   }
-  if (!token) {
+  if (!hasAuth()) {
     note('info', '需要 Dashboard token', '请先在顶部输入 Dashboard token 并点击「连接」后再执行动作。');
   }
   if (payload?.running_action) {
@@ -2457,7 +2470,7 @@ function renderActionsPanel(host, payload) {
       add(item, 'p', action.disabled_reason || '当前未启用该动作', 'detail-action-note');
       continue;
     }
-    if (!token) add(item, 'p', '请先在顶部输入 Dashboard token 并连接后再执行。', 'detail-action-note');
+    if (!hasAuth()) add(item, 'p', '请先在顶部输入 Dashboard token 并连接后再执行。', 'detail-action-note');
     const execute = async () => {
       const controls = [...grid.querySelectorAll('button')].filter(button => !button.disabled);
       for (const button of grid.querySelectorAll('button')) button.disabled = true;
@@ -2789,7 +2802,7 @@ function detailActions(parent, check, actions) {
       add(item, 'p', action.disabled_reason || '当前未启用一键修复', 'detail-action-note');
       continue;
     }
-    if (!token) add(item, 'p', '请先在顶部输入 Dashboard token 并连接后再执行修复。', 'detail-action-note');
+    if (!hasAuth()) add(item, 'p', '请先在顶部输入 Dashboard token 并连接后再执行修复。', 'detail-action-note');
     const execute = async () => {
       run.disabled = true;
       if (detailRefresh) detailRefresh.disabled = true;
@@ -3630,7 +3643,7 @@ function renderJobDetail(data, feedback) {
     const banner = add(zone,'div',undefined,'ctrl-banner warn');
     add(banner,'strong','当前不可编辑');
     add(banner,'p',controls.disabled_reason || '服务端未启用任务写操作。');
-  } else if (!token) {
+  } else if (!hasAuth()) {
     add(zone,'p','请在右上角输入 Dashboard token 并点击「连接」后再保存。','ctrl-hint');
   }
   const feedbackNode = add(zone,'div',undefined,'job-feedback');
@@ -3921,6 +3934,13 @@ function selectView(name) {
   if (Object.hasOwn(monitoring,name)) refreshMonitoring(name);
   else pages[name]();
 }
+window.__xclawBack = () => {
+  if (document.body.classList.contains('drawer-open')) { closeDrawer(); return true; }
+  if (detailDrawerOpen) { closeDiagnosticDrawer(); return true; }
+  if (detailOpen) { selectView(current); return true; }
+  if (current !== 'monitor') { selectView('monitor'); return true; }
+  return false;
+};
 function isEditing() {
   if (detailOpen || detailDrawerOpen) return true;
   const active = document.activeElement;

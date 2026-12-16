@@ -1,0 +1,114 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths: ['mobile/android/**', '.github/workflows/android-apk.yml']
+  pull_request:
+    paths: ['mobile/android/**', '.github/workflows/android-apk.yml']
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: Android gomobile targets
+        required: false
+        default: android/arm64
+        type: choice
+        options:
+          - android/arm64
+          - android/arm64,android/amd64
+
+permissions:
+  contents: read
+
+jobs:
+  android-apk:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      ABIS: ${{ inputs.abis || 'android/arm64' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: mobile/android/tsbridge/go.sum
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK and NDK
+        shell: bash
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager="$(command -v sdkmanager)"
+          fi
+          "$sdkmanager" --sdk_root="$sdk" "platforms;android-35" "build-tools;35.0.0"
+
+          ndk="${ANDROID_NDK_HOME:-}"
+          if [[ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+            ndk=""
+            shopt -s nullglob
+            mapfile -t candidates < <(printf '%s\n' "$sdk"/ndk/* | sort -Vr)
+            for candidate in "${candidates[@]}"; do
+              if [[ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+                ndk="$candidate"
+                break
+              fi
+            done
+          fi
+          if [[ -z "$ndk" ]]; then
+            version=28.2.13676358
+            (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null)
+            "$sdkmanager" --sdk_root="$sdk" "ndk;$version"
+            ndk="$sdk/ndk/$version"
+          fi
+          printf 'ANDROID_HOME=%s\nANDROID_NDK_HOME=%s\n' "$sdk" "$ndk" >> "$GITHUB_ENV"
+
+      - name: Test Go bridge
+        working-directory: mobile/android/tsbridge
+        run: |
+          go mod tidy
+          go test -v -race ./...
+
+      - name: Build gomobile AAR
+        working-directory: mobile/android/tsbridge
+        shell: bash
+        run: |
+          case "$ABIS" in
+            android/arm64|android/arm64,android/amd64) ;;
+            *) exit 2 ;;
+          esac
+          mobile_version="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
+          export GOBIN="$(go env GOPATH)/bin"
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile_version" "golang.org/x/mobile/cmd/gobind@$mobile_version"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+          export PATH="$GOBIN:$PATH"
+          go list golang.org/x/mobile/bind
+          mkdir -p ../app/libs
+          gomobile init
+          gomobile bind -target="$ABIS" -androidapi 26 \
+            -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o ../app/libs/xclawts.aar .
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Test and assemble debug APK
+        working-directory: mobile/android
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Name APK
+        run: cp mobile/android/app/build/outputs/apk/debug/app-debug.apk xclaw-android-arm64.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xclaw-android-apk
+          path: xclaw-android-arm64.apk
+          if-no-files-found: error
+          retention-days: 30

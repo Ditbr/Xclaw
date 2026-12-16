@@ -1,0 +1,168 @@
+package io.xclaw.mobile
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+
+internal data class BridgeUiState(
+    val state: String = "unconfigured",
+    val message: String = "",
+    val authUrl: String = "",
+    val tailscaleIp: String = "",
+    val peerSummary: String = "",
+    val proxyOrigin: String = "",
+    val dashboardRevision: Long = 0,
+)
+
+internal interface BridgeEvents {
+    fun onStateChanged(state: String, message: String)
+    fun onAuthURL(url: String)
+    fun onPeerInfo(tailscaleIP: String, peerSummary: String)
+}
+
+internal class BridgeManager(context: Context) {
+    private val ioLock = Mutex()
+    private val eventLock = Any()
+    private val stateDir = File(context.noBackupFilesDir, "tsnet")
+    private val mutableState = MutableStateFlow(BridgeUiState())
+    val state = mutableState.asStateFlow()
+
+    private var generation = 0L
+    private var bridge: NativeBridge? = null
+    private var activeConfig: MobileConfig? = null
+    private var network = NetworkSnapshot()
+    private var fallbackDns = ""
+    private val networkMonitor = NetworkDnsMonitor(context, ::updateDns).also { it.start() }
+
+    suspend fun applyConfig(config: MobileConfig): Result<Unit> = withContext(Dispatchers.IO) {
+        ioLock.withLock {
+            if (config.targetUrl.isBlank()) {
+                stopLocked(BridgeUiState())
+                return@withLock Result.success(Unit)
+            }
+            val current = synchronized(eventLock) { bridge }
+            val previous = activeConfig
+            if (current != null && previous != null && previous.hostname == config.hostname &&
+                previous.tailscaleAuthKey == config.tailscaleAuthKey
+            ) {
+                val changed = previous.targetUrl != config.targetUrl ||
+                    previous.dashboardToken != config.dashboardToken
+                return@withLock runCatching {
+                    if (changed) current.updateConfig(config.targetUrl, config.dashboardToken)
+                    activeConfig = config
+                    synchronized(eventLock) {
+                        fallbackDns = config.fallbackDnsServers
+                        current.updateDns(combinedDns())
+                        if (changed) {
+                            val ui = mutableState.value
+                            mutableState.value = ui.copy(dashboardRevision = ui.dashboardRevision + 1)
+                        }
+                    }
+                }
+            }
+
+            stopLocked(BridgeUiState("connecting", "正在启动 Tailscale"))
+            val result = runCatching {
+                val node = NativeBridge()
+                val id: Long
+                val dns: String
+                synchronized(eventLock) {
+                    id = generation
+                    fallbackDns = config.fallbackDnsServers
+                    dns = combinedDns()
+                    node.updateNetwork(network)
+                }
+                node.start(stateDir.absolutePath, config, dns, events(id))
+                synchronized(eventLock) {
+                    bridge = node
+                    node.updateDns(combinedDns())
+                    node.updateNetwork(network)
+                    mutableState.value = mutableState.value.copy(proxyOrigin = node.proxyOrigin())
+                }
+                activeConfig = config
+            }
+            if (result.isFailure) {
+                val message = if (NativeBridge.available) "无法启动 Tailscale，请重试"
+                else "此构建缺少 Tailscale 桥接库，请安装完整 APK"
+                stopLocked(BridgeUiState("error", message))
+            }
+            result
+        }
+    }
+
+    fun updateDns(snapshot: NetworkSnapshot) = synchronized(eventLock) {
+        if (network != snapshot) {
+            network = snapshot
+            bridge?.updateDns(combinedDns())
+            bridge?.updateNetwork(snapshot)
+        }
+    }
+
+    private fun combinedDns(): String = listOf(network.dns, fallbackDns).filter { it.isNotBlank() }.joinToString(",")
+
+    suspend fun bootstrapUrl(origin: String): Result<String> = withContext(Dispatchers.IO) {
+        ioLock.withLock {
+            runCatching {
+                val node = synchronized(eventLock) { bridge } ?: error("本地代理未就绪")
+                check(node.proxyOrigin() == origin) { "本地代理已切换" }
+                node.bootstrapUrl()
+            }
+        }
+    }
+
+    suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
+        val node = synchronized(eventLock) { bridge }
+        runCatching { (node ?: error("请先连接 Tailscale")).testConnection() }
+    }
+
+    suspend fun logout(): Result<Unit> = withContext(Dispatchers.IO) {
+        ioLock.withLock {
+            runCatching {
+                val node = synchronized(eventLock) { bridge } ?: error("连接尚未启动")
+                node.logout()
+                stopLocked(BridgeUiState("stopped", "已退出 Tailscale 登录"))
+            }
+        }
+    }
+
+    suspend fun stop() = withContext(Dispatchers.IO) {
+        ioLock.withLock { stopLocked(BridgeUiState("stopped", "连接已停止")) }
+    }
+
+    private fun stopLocked(next: BridgeUiState) {
+        val old = synchronized(eventLock) {
+            generation++
+            mutableState.value = next
+            bridge.also { bridge = null }
+        }
+        activeConfig = null
+        old?.stop()
+    }
+
+    private fun events(id: Long) = object : BridgeEvents {
+        override fun onStateChanged(state: String, message: String) = publish(id) { ui ->
+            ui.copy(
+                state = state,
+                message = message,
+                authUrl = if (state == "needs_login") ui.authUrl else "",
+                tailscaleIp = if (state == "running") ui.tailscaleIp else "",
+                peerSummary = if (state == "running") ui.peerSummary else "",
+            )
+        }
+
+        override fun onAuthURL(url: String) = publish(id) { it.copy(authUrl = url) }
+
+        override fun onPeerInfo(tailscaleIP: String, peerSummary: String) = publish(id) {
+            it.copy(tailscaleIp = tailscaleIP, peerSummary = peerSummary)
+        }
+    }
+
+    private fun publish(id: Long, transform: (BridgeUiState) -> BridgeUiState) = synchronized(eventLock) {
+        if (id == generation) mutableState.value = transform(mutableState.value)
+    }
+}
