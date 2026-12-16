@@ -31,7 +31,6 @@ mobile_version="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
 go install "golang.org/x/mobile/cmd/gomobile@$mobile_version" "golang.org/x/mobile/cmd/gobind@$mobile_version"
 export PATH="$(go env GOPATH)/bin:$PATH"
 mkdir -p ../app/libs
-gomobile init
 gomobile bind -target=android/arm64 -androidapi 26 \
   -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o ../app/libs/xclawts.aar .
 

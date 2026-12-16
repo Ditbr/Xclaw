@@ -89,9 +89,9 @@ jobs:
           go install "golang.org/x/mobile/cmd/gomobile@$mobile_version" "golang.org/x/mobile/cmd/gobind@$mobile_version"
           echo "$GOBIN" >> "$GITHUB_PATH"
           export PATH="$GOBIN:$PATH"
+          command -v gomobile gobind
           go list golang.org/x/mobile/bind
           mkdir -p ../app/libs
-          gomobile init
           gomobile bind -target="$ABIS" -androidapi 26 \
             -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -o ../app/libs/xclawts.aar .
 
