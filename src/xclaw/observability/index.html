@@ -875,6 +875,40 @@ body.detail-lock { overflow: hidden; }
   .storage-bar > span:hover, .storage-bar > span:focus-visible { transform: none; }
 }
 
+/* ---------- scheduled jobs ---------- */
+.chan-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; width: fit-content;
+  padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-2); font-size: 12px; white-space: nowrap;
+}
+.chan-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--channel, var(--faint)); }
+.chan-count { font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; }
+.own { display: grid; gap: 3px; min-width: 0; }
+.own-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.own-primary { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.own-sub, .cell-sub { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.cell-stack { display: grid; gap: 2px; min-width: 0; }
+.job-empty {
+  display: grid; gap: 8px; justify-items: center; padding: 28px 12px; text-align: center;
+  color: var(--muted); font-size: 13px;
+}
+.job-head-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.job-full-title { font-size: 15px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.job-controls {
+  display: grid; gap: 10px; min-width: 0; margin-top: 16px; padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.job-controls h4 { font-size: 13.5px; font-weight: 650; color: var(--text); }
+.job-controls .field input { width: 100%; min-width: 0; }
+.job-feedback {
+  display: grid; gap: 4px; padding: 9px 12px; border-radius: 9px; font-size: 12.5px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--neutral));
+  background: var(--tone-soft, var(--neutral-soft)); color: var(--text-2); overflow-wrap: anywhere;
+}
+.job-feedback:empty { display: none; }
+.job-content-label { margin: 16px 0 8px; font-size: 13px; font-weight: 650; color: var(--text); }
+.job-content { max-height: 320px; overflow: auto; }
+
 /* ---------- responsive (container queries follow the width left by the sidebar) ---------- */
 @container content (max-width: 1060px) {
   .gauge-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -1202,7 +1236,7 @@ function table(parent, rows, columns, open) {
   rows.forEach(row => {
     const tr = add(body, 'tr');
     columns.forEach(([key, , format], i) => {
-      const raw = row[key], value = format ? format(raw) : raw;
+      const raw = row[key], value = format ? format(raw, row) : raw;
       const cell = add(tr, key === 'metric' ? 'th' : 'td');
       if (key === 'metric') cell.scope = 'row';
       if (open && i === 0) {
@@ -3413,19 +3447,274 @@ function openDocument(row) {
 }
 const documentsState = {mode:'browse', doc_tier:'', include_inbox:false, offset:0, q:'', searchMode:'hybrid'};
 const docPageSize = 100;
+const jobStates = {
+  active:['运行中','good'], paused:['已暂停','neutral'], overdue:['已逾期','warn']
+};
+const jobFilters = [
+  ['channel','归属渠道',[['','全部'],['feishu','飞书机器人'],['qq','QQ 官方机器人'],['onebot','QQ 小号']]],
+  ['kind','任务类型',[['','全部'],['watch','情报监控'],['reminder','定时提醒']]],
+  ['status','运行状态',[['','全部'],['active','运行中'],['paused','已暂停'],['overdue','已逾期']]]
+];
+const jobsState = {channel:'', kind:'', status:''};
+const jobsFiltered = () => Boolean(jobsState.channel || jobsState.kind || jobsState.status);
+const jobState = row => jobStates[row?.status] ?? mutedState;
+function channelChip(parent, channel, label) {
+  const chip = add(parent,'span',undefined,'chan-chip');
+  chip.style.setProperty('--channel', channelColor(channel));
+  add(chip,'span',undefined,'chan-dot');
+  add(chip,'span',display(label || channelName(channel)));
+  return chip;
+}
+function jobButton(text, row, className) {
+  const button = add(document.createDocumentFragment(),'button',text,className);
+  button.type = 'button';
+  button.onclick = () => openJob(row);
+  return button;
+}
+function jobOwnershipCell(row) {
+  const box = add(document.createDocumentFragment(),'div',undefined,'own');
+  const head = add(box,'div',undefined,'own-head');
+  channelChip(head, row.channel, row.channel_label);
+  add(head,'span',row.owner_label || (row.chat_type_label + ' ' + display(row.chat_id_masked)),
+    'own-primary');
+  add(box,'div',display(row.owner_display),'own-sub');
+  return box;
+}
+function jobTitleCell(row) {
+  const button = jobButton(undefined, row, 'row-open');
+  if (row.title === '[redacted]') add(button,'span','隐私标题 · 点击查看详情','pill plain');
+  else button.textContent = display(row.title);
+  return button;
+}
+function jobScheduleCell(row) {
+  const box = add(document.createDocumentFragment(),'div',undefined,'cell-stack');
+  add(box,'span',display(row.schedule_summary));
+  add(box,'span',display(row.timezone),'cell-sub');
+  return box;
+}
+const jobColumns = [
+  ['id','ID',(raw,row) => jobButton('#' + raw, row, 'row-open')],
+  ['owner_display','日程归属',(raw,row) => jobOwnershipCell(row)],
+  ['kind_label','类型',(raw,row) => badge(row.kind_label, row.kind === 'reminder' ? 'neutral' : 'info')],
+  ['title','标题',(raw,row) => jobTitleCell(row)],
+  ['schedule_summary','调度计划',(raw,row) => jobScheduleCell(row)],
+  ['status','状态',(raw,row) => badge(...jobState(row))],
+  ['next_run_local','下次运行'],
+  ['last_run_at','上次运行',time],
+  ['detail','操作',(raw,row) => jobButton('查看详情 →', row, 'btn compact')]
+];
+function renderJobsOverview(host, rows) {
+  const counts = {active:0, paused:0, overdue:0};
+  const byChannel = {feishu:0, qq:0, onebot:0};
+  for (const row of rows) {
+    if (row.status in counts) counts[row.status] += 1;
+    if (row.channel in byChannel) byChannel[row.channel] += 1;
+  }
+  host.replaceChildren();
+  const block = panel(host,'任务概览','panel',
+    jobsFiltered() ? '统计基于当前筛选结果' : '统计基于全部已加载任务');
+  stats(block,[
+    ['总任务数',num(rows.length)],['运行中',num(counts.active)],
+    ['已暂停',num(counts.paused)],['已逾期',num(counts.overdue)]
+  ],'wide');
+  const strip = add(block,'div',undefined,'meta-strip');
+  for (const [key] of channels) add(channelChip(strip, key, channelName(key)),'b',num(byChannel[key]),'chan-count');
+}
+function openJob(row) {
+  details('jobs/' + encoded(row.id), data => renderJobDetail(data),
+    '定时任务 #' + row.id, 'detail:job:' + row.id);
+}
+function renderJobDetail(data, feedback) {
+  const job = data.job, own = data.ownership || {}, controls = data.controls || {};
+  const available = Boolean(controls.available);
+  const toggleLabel = job.enabled ? '暂停任务' : '恢复任务';
+  let quickToggle = null;
+  view.replaceChildren();
+
+  const heading = panel(view,'定时任务 #' + job.id,'panel');
+  const headActions = add(heading.head,'div',undefined,'detail-head-actions');
+  const back = add(headActions,'button','返回定时任务','btn');
+  back.type = 'button';
+  back.onclick = () => selectView('jobs');
+  if (available) {
+    quickToggle = add(headActions,'button',toggleLabel,'btn');
+    quickToggle.type = 'button';
+    quickToggle.id = 'job-toggle-head';
+  }
+  const meta = add(heading,'div',undefined,'job-head-meta');
+  const [stateLabel, stateTone] = jobState(job);
+  pill(meta, stateLabel, stateTone, true);
+  pill(meta, display(job.kind_label), job.kind === 'reminder' ? 'neutral' : 'info');
+  channelChip(meta, job.channel, job.channel_label);
+  if (job.title_redacted) pill(meta,'列表已脱敏','neutral');
+  add(heading,'p',display(job.title_full),'job-full-title');
+
+  const ownerCard = panel(view,'日程归属与会话上下文','panel','会话 ID 与创建人已脱敏');
+  stats(ownerCard,[
+    ['归属显示',own.owner_display],['所属渠道',own.channel_label],
+    ['会话类型',own.chat_type_label],['脱敏会话 ID',own.chat_id_masked],
+    ['创建人',own.created_by_masked || '未记录'],['自定义归属标签',own.owner_label || '未设置'],
+    ['会话累计消息',num(own.session_message_count)],['最近会话活跃',time(own.session_last_message_at)],
+    ['同会话任务数',num(own.sibling_jobs_count)]
+  ],'wide');
+
+  const zone = add(ownerCard,'div',undefined,'job-controls');
+  add(zone,'h4','归属标签与启停控制');
+  const field = add(zone,'label','自定义归属标签','field');
+  const input = add(field,'input');
+  input.type = 'text';
+  input.maxLength = 80;
+  input.placeholder = '例如：每日 AI 情报群 / 个人提醒';
+  input.value = own.owner_label || '';
+  input.id = 'job-owner-input';
+  const actions = add(zone,'div',undefined,'ctrl-actions');
+  const save = add(actions,'button','保存归属','btn primary');
+  save.type = 'button';
+  save.id = 'job-owner-save';
+  let clear = null;
+  if (own.owner_label) {
+    clear = add(actions,'button','清空标签','btn');
+    clear.type = 'button';
+    clear.id = 'job-owner-clear';
+  }
+  const toggle = add(actions,'button',toggleLabel,'btn');
+  toggle.type = 'button';
+  toggle.id = 'job-toggle';
+  if (!available) {
+    const banner = add(zone,'div',undefined,'ctrl-banner warn');
+    add(banner,'strong','当前不可编辑');
+    add(banner,'p',controls.disabled_reason || '服务端未启用任务写操作。');
+  } else if (!token) {
+    add(zone,'p','请在右上角输入 Dashboard token 并点击「连接」后再保存。','ctrl-hint');
+  }
+  const feedbackNode = add(zone,'div',undefined,'job-feedback');
+  const showFeedback = (tone, text) => {
+    feedbackNode.className = 'job-feedback ' + tone;
+    feedbackNode.replaceChildren();
+    if (text) add(feedbackNode,'p',text);
+  };
+  if (feedback) showFeedback(feedback.tone, feedback.text);
+
+  const writeButtons = [save, clear, toggle, quickToggle];
+  const setBusy = value => {
+    for (const button of writeButtons) if (button) button.disabled = value || !available;
+    save.textContent = value ? '保存中…' : '保存归属';
+  };
+  const rerender = (next, note) => {
+    const top = window.scrollY, focused = document.activeElement?.id || '';
+    saveRouteScroll();
+    renderJobDetail(next, note);
+    window.scrollTo({top, behavior:'instant'});
+    requestAnimationFrame(() => window.scrollTo({top, behavior:'instant'}));
+    if (focused) document.getElementById(focused)?.focus({preventScroll:true});
+  };
+  const submit = async payload => {
+    if (save.disabled) return;
+    setBusy(true);
+    try {
+      const result = await apiRequest('PATCH','jobs/' + encoded(job.id), payload);
+      rerender(result, {tone:'good', text: result.summary || '已更新定时任务。'});
+    } catch (error) {
+      setBusy(false);
+      showFeedback('bad', error.message);
+    }
+  };
+  input.disabled = !available;
+  setBusy(false);
+  save.onclick = () => submit({owner_label: input.value});
+  if (clear) clear.onclick = () => submit({owner_label: null});
+  toggle.onclick = () => submit({enabled: !job.enabled});
+  if (quickToggle) quickToggle.onclick = () => submit({enabled: !job.enabled});
+  input.onkeydown = event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    submit({owner_label: input.value});
+  };
+
+  const scheduleCard = panel(view,'调度计划与任务内容','panel','任务内容仅在详情页展示完整原文');
+  stats(scheduleCard,[
+    ['调度摘要',job.schedule_summary],['频率类型',job.schedule_kind],
+    ['原始计划值',job.schedule_value],['时区',job.timezone],
+    ['下次运行（本地时间）',job.next_run_local],['下次运行（UTC）',time(job.next_run_at)],
+    ['上次运行',time(job.last_run_at)],['创建时间',time(job.created_at)]
+  ],'wide');
+  add(scheduleCard,'h4',job.kind === 'reminder' ? '提醒正文' : '监控检索词','job-content-label');
+  add(scheduleCard,'pre',display(job.query_or_message),'job-content');
+
+  const traceCard = panel(view,'关联执行链路','panel','最近 15 条 LLM 摘要链路');
+  if (data.recent_traces?.length) {
+    table(traceCard, data.recent_traces, spanColumns);
+  } else {
+    add(traceCard,'p',job.kind === 'reminder' ?
+      '定时提醒任务直接推送消息，不调用 LLM 摘要链路。' :
+      '暂无关联的 LLM 摘要执行链路（可能尚未触发或命中结果为空）。','chart-empty');
+  }
+}
 const pages = {
   jobs() {
-    const results = add(view,'div');
-    load('jobs',rows => {
-      results.replaceChildren();
-      table(panel(results,'Scheduled Jobs','panel','共 ' + num(rows.length) + ' 条任务，会话 ID 已脱敏'),rows,[
-        ['id','ID'],['title','标题'],['kind','类型'],['schedule_kind','频率'],
-        ['schedule_value','计划'],['timezone','时区'],['enabled','已启用',yesNo],
-        ['next_run_at','下次运行',time],['last_run_at','上次运行',time],
-        ['chat_id_masked','会话'],['created_at','创建时间',time]
-      ]);
-      settleRoute();
-    });
+    const overviewHost = add(view,'div');
+    const list = panel(view,'Scheduled Jobs','panel','加载中…');
+    const noteNode = list.querySelector('.panel-sub');
+    const toolbar = add(list,'div',undefined,'filters');
+    const selects = {};
+    for (const [key, label, choices] of jobFilters) {
+      const field = add(toolbar,'label',label,'field');
+      const select = add(field,'select');
+      select.name = key;
+      for (const [value, text] of choices) add(select,'option',text).value = value;
+      select.value = jobsState[key];
+      select.onchange = () => {
+        jobsState[key] = select.value;
+        reset.disabled = !jobsFiltered();
+        refresh();
+      };
+      selects[key] = select;
+    }
+    const reset = add(toolbar,'button','重置筛选','btn');
+    reset.type = 'button';
+    reset.disabled = !jobsFiltered();
+    const resetFilters = () => {
+      for (const [key] of jobFilters) {
+        jobsState[key] = '';
+        selects[key].value = '';
+      }
+      reset.disabled = true;
+      refresh();
+    };
+    reset.onclick = resetFilters;
+    const results = add(list,'div');
+    const refresh = () => {
+      const params = new URLSearchParams();
+      if (jobsState.channel) params.set('channel', jobsState.channel);
+      if (jobsState.kind) params.set('kind', jobsState.kind);
+      if (jobsState.status === 'paused') params.set('enabled','false');
+      else if (jobsState.status) params.set('enabled','true');
+      const query = params.toString();
+      load(query ? 'jobs?' + query : 'jobs', rows => {
+        const visible = jobsState.status ?
+          rows.filter(row => row.status === jobsState.status) : rows;
+        renderJobsOverview(overviewHost, visible);
+        noteNode.textContent = ['共 ' + num(visible.length) + ' 条任务','会话 ID 与创建人已脱敏',
+          '点击 ID、标题或「查看详情」查看归属与执行链路'].join(' · ');
+        results.replaceChildren();
+        if (visible.length) {
+          table(results, visible, jobColumns);
+        } else {
+          const empty = add(results,'div',undefined,'job-empty');
+          if (jobsFiltered()) {
+            add(empty,'p','当前筛选条件下没有匹配的定时任务。');
+            const again = add(empty,'button','重置筛选','btn');
+            again.type = 'button';
+            again.onclick = resetFilters;
+          } else {
+            add(empty,'p','当前还没有任何定时任务。');
+            add(empty,'p','在机器人会话中创建情报监控或定时提醒后，任务会显示在这里。','cell-sub');
+          }
+        }
+        settleRoute();
+      });
+    };
+    refresh();
   },
   runs() {
     const results = add(view,'div');

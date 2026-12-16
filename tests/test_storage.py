@@ -58,6 +58,39 @@ def test_telemetry_indexes_and_connection_synchronous(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("missing", [
+    ("created_by", "owner_label"), ("created_by",), ("owner_label",),
+])
+def test_watch_job_ownership_migration_and_updates(tmp_path, missing):
+    db = Database(tmp_path / "legacy.db")
+    db.init_schema()
+    fields = {
+        "chat_id": "oc_room",
+        "kind": "watch",
+        "title": "Topic",
+        "query_or_message": "Updates",
+        "schedule_kind": "monthly",
+        "schedule_value": "LAST 09:00",
+        "next_run_at": "2027-01-31T01:00:00+00:00",
+    }
+    original = db.create_watch_job(**fields, created_by="  ou_creator ", owner_label=" 团队 ")
+    assert (original["created_by"], original["owner_label"]) == ("ou_creator", "团队")
+    with db.connect() as conn:
+        for column in missing:
+            conn.execute(f"ALTER TABLE watch_jobs DROP COLUMN {column}")
+
+    db.init_schema()
+    db.init_schema()
+    assert db.get_watch_job(original["id"]) == {**original, **dict.fromkeys(missing)}
+    assert db.update_watch_job_owner(original["id"], "  研究组  ")
+    assert db.get_watch_job(original["id"])["owner_label"] == "研究组"
+    assert db.update_watch_job_owner(original["id"], "   ")
+    assert db.get_watch_job(original["id"])["owner_label"] is None
+    assert not db.update_watch_job_owner(original["id"] + 1, None)
+    blank = db.create_watch_job(**fields, created_by="  ", owner_label="")
+    assert blank["created_by"] is blank["owner_label"] is None
+
+
 def test_prune_telemetry_preserves_active_and_latest_resumable_runs(tmp_path: Path) -> None:
     db = Database(tmp_path / "xclaw.db")
     db.init_schema()

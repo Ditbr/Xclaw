@@ -52,6 +52,34 @@ def workspace(settings):
     return db, MarkdownVault(settings.vault_dir)
 
 
+async def test_watch_commands_and_agent_store_the_actual_sender(workspace, settings):
+    db, _ = workspace
+    args = {
+        "kind": "watch", "title": "Release notes", "query_or_message": "Find new releases",
+        "schedule_kind": "daily", "schedule_value": "09:00",
+    }
+    router = ScriptedRouter([
+        call_chunks("create_watch_job", json.dumps(args), "job"),
+        [choice({"content": "已创建任务。"}, "stop")],
+    ])
+    service = AssistantService(db, settings, Messenger(), router=router)
+    chat_id = "oc_shared_group"
+    turns = (
+        ("/remind 09:00 检查邮件", "ou_reminder"),
+        ("/watch mon 09:00 关注项目更新", "ou_watch"),
+        ("每天查找新版本", "ou_agent"),
+        ("/remind 10:00 休息一下", ""),
+    )
+    for index, (message, sender) in enumerate(turns):
+        assert await service.handle_text_message(
+            chat_id=chat_id, message_id=str(index), sender_open_id=sender, text=message,
+        )
+    assert [(job["kind"], job["created_by"]) for job in db.list_watch_jobs(chat_id)] == [
+        ("reminder", "ou_reminder"), ("watch", "ou_watch"), ("watch", "ou_agent"),
+        ("reminder", None),
+    ]
+
+
 async def test_assistant_pause_and_chat_allowlists_apply_to_all_message_entries(
     workspace, settings, monkeypatch,
 ):

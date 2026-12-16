@@ -10,6 +10,7 @@ import re
 from dataclasses import asdict
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xclaw.config import has_api_key
@@ -270,13 +271,13 @@ class WatchScheduler:
             self._router is not None or has_api_key(self._settings.l1_api_key)
         ):
             try:
-                briefing = await self._summarize(query, local_hits, web_hits)
+                briefing = await self._summarize(job["id"], query, local_hits, web_hits)
             except Exception:
                 logger.warning("Watch job %s briefing failed", job["id"], exc_info=True)
         return build_watch_briefing_card(job, briefing, local_hits, web_hits)
 
     async def _summarize(
-        self, query: str, local_hits: list[RetrievalHit], web_hits: list[WebSearchHit]
+        self, job_id: int, query: str, local_hits: list[RetrievalHit], web_hits: list[WebSearchHit],
     ) -> str:
         from xclaw.llm.router import ModelRouter
 
@@ -309,11 +310,12 @@ class WatchScheduler:
                 ),
             },
         ]
+        run_id = f"watch-{job_id}-{uuid4().hex[:8]}"
         if self._router is not None:
-            result = await self._router.complete(messages, tier="fast")
+            result = await self._router.complete(messages, tier="fast", run_id=run_id)
         else:
             async with ModelRouter(self._settings, self._db) as router:
-                result = await router.complete(messages, tier="fast")
+                result = await router.complete(messages, tier="fast", run_id=run_id)
         return (result.choices[0].message.content or "").strip() if result.choices else ""
 
     async def tick(self, *, now: datetime | None = None) -> int:

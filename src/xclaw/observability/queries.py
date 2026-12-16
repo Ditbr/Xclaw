@@ -1,7 +1,8 @@
 """Dashboard projections over the pipeline database."""
 
 import json
-from collections.abc import Iterable
+import re
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from sqlite3 import Connection, Row
 from typing import Any
@@ -20,12 +21,29 @@ from xclaw.observability.runtime import (
     sanitize_error,
     utc_now,
 )
+from xclaw.pipeline.watchlist import format_local_time, parse_monthly_schedule
 from xclaw.storage.db import Database
 
 LATENCY_BASELINE_KEY = "dashboard_latency_baseline_at"
 
 _STUCK_AFTER = timedelta(minutes=30)
 _OVERDUE_AFTER = timedelta(minutes=15)
+_CHAT_CHANNEL = """
+    CASE WHEN chat_id GLOB 'qq:*' THEN 'qq'
+         WHEN chat_id GLOB 'onebot:*' THEN 'onebot' ELSE 'feishu' END
+"""
+# Chat commands can derive the title directly from the private payload.
+_WATCH_JOB_FIELDS = """
+    id, kind, chat_id,
+    CASE WHEN instr(query_or_message, title) = 1
+           OR (query_or_message != '' AND instr(title, query_or_message) > 0)
+           OR (chat_id != '' AND instr(title, chat_id) > 0)
+         THEN '[redacted]' ELSE title END AS title,
+    schedule_kind, schedule_value, timezone, enabled, next_run_at, last_run_at, created_at
+"""
+_WEEKDAY_LABELS = dict(zip(
+    ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"), "一二三四五六日", strict=True,
+))
 
 
 def _decode(row: Row, **fields: str) -> dict[str, Any]:
@@ -158,30 +176,196 @@ def overview(db: Database, model: str) -> dict[str, Any]:
     }
 
 
-def watch_jobs(db: Database, limit: int = 100) -> list[dict[str, Any]]:
+def _mask_id(value: str | None) -> str | None:
+    if not value:
+        return None
+    return "..." + value[-6:] if len(value) > 6 else "***"
+
+
+def _format_schedule_summary(schedule_kind: str, schedule_value: str) -> str:
+    if schedule_kind == "once":
+        return f"单次 {schedule_value}"
+    if schedule_kind == "daily":
+        return f"每天 {schedule_value}"
+    if schedule_kind == "weekly":
+        parts = schedule_value.upper().split()
+        if len(parts) == 2 and parts[0] in _WEEKDAY_LABELS:
+            return f"每周{_WEEKDAY_LABELS[parts[0]]} {parts[1]}"
+    if schedule_kind == "monthly":
+        try:
+            day, clock = parse_monthly_schedule(schedule_value)
+        except ValueError:
+            return schedule_value
+        return f"每月月末 {clock}" if day == "LAST" else f"每月 {day} 日 {clock}"
+    return schedule_value
+
+
+def _job_ownership(
+    chat_id: str, created_by: str | None, owner_label: str | None,
+) -> dict[str, Any]:
+    channel, chat_type = classify_channel(chat_id), classify_chat_type(chat_id)
+    channel_label = CHANNEL_LABELS[channel]
+    chat_type_label = {"group": "群聊", "private": "私聊", "feishu": "飞书会话"}[chat_type]
+    chat_id_masked = _mask_id(chat_id)
+    owner_label = (owner_label or "").strip() or None
+    if owner_label:
+        owner = owner_label
+    else:
+        session = "会话" if chat_type == "feishu" else chat_type_label
+        owner = f"{session} ({chat_id_masked})"
+    return {
+        "channel": channel,
+        "channel_label": channel_label,
+        "chat_type": chat_type,
+        "chat_type_label": chat_type_label,
+        "chat_id_masked": chat_id_masked,
+        "created_by_masked": _mask_id(created_by),
+        "owner_label": owner_label,
+        "owner_display": f"{channel_label} · {owner}",
+    }
+
+
+def _job_id_masker(chat_id: str, created_by: str | None) -> Callable[[str], str]:
+    identifiers = sorted({value for value in (chat_id, created_by) if value}, key=len, reverse=True)
+    if not identifiers:
+        return lambda text: text
+    pattern = re.compile("|".join(map(re.escape, identifiers)))
+    # Match both IDs in one pass so one replacement can't modify the other.
+    return lambda text: pattern.sub(lambda match: _mask_id(match[0]) or "", text)
+
+
+def _mask_trace_value(value: Any, mask: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return mask(value)
+    if isinstance(value, list):
+        return [_mask_trace_value(item, mask) for item in value]
+    if isinstance(value, dict):
+        return {mask(key): _mask_trace_value(item, mask) for key, item in value.items()}
+    return value
+
+
+def _watch_job_fields(columns: set[str]) -> str:
+    return ", ".join((
+        _WATCH_JOB_FIELDS, _optional(columns, "created_by"), _optional(columns, "owner_label"),
+    ))
+
+
+def _job_projection(
+    row: Row, now: datetime,
+) -> tuple[dict[str, Any], dict[str, Any], Callable[[str], str]]:
+    job = dict(row)
+    chat_id, created_by, owner_label = (job.pop(key) for key in (
+        "chat_id", "created_by", "owner_label",
+    ))
+    mask = _job_id_masker(chat_id, created_by)
+    ownership = _job_ownership(chat_id, created_by, mask(owner_label) if owner_label else None)
+    next_run = parse_timestamp(job["next_run_at"])
+    if not job["enabled"]:
+        status = "paused"
+    elif next_run is not None and next_run < now - _OVERDUE_AFTER:
+        status = "overdue"
+    else:
+        status = "active"
+    try:
+        next_run_local = format_local_time(job["next_run_at"], job["timezone"])
+    except (ValueError, OverflowError):
+        next_run_local = job["next_run_at"]
+    schedule_summary = _format_schedule_summary(job["schedule_kind"], job["schedule_value"])
+    if job["title"] != "[redacted]":
+        job["title"] = mask(job["title"])
+    for key in ("schedule_value", "timezone", "next_run_at", "last_run_at", "created_at"):
+        if job[key] is not None:
+            job[key] = mask(job[key])
+    if "title_full" in job:
+        job.update(
+            title_full=mask(row["title_full"]),
+            title_redacted=row["title"] != row["title_full"],
+            query_or_message=mask(row["query_or_message"]),
+            overdue=status == "overdue",
+        )
+    return {
+        **job,
+        **ownership,
+        "kind_label": "定时提醒" if job["kind"] == "reminder" else "情报监控",
+        "schedule_summary": mask(schedule_summary),
+        "next_run_local": mask(next_run_local),
+        "status": status,
+    }, ownership, mask
+
+
+def watch_jobs(
+    db: Database,
+    *,
+    limit: int = 100,
+    channel: str | None = None,
+    kind: str | None = None,
+    enabled: bool | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    current = utc_now(now)
     with db.connect() as conn:
         conn.execute("BEGIN")
-        if not _table_exists(conn, "watch_jobs"):
+        columns = _columns(conn, "watch_jobs")
+        if not columns:
             return []
-        # Feishu commands can derive the title directly from the private payload.
-        return [
-            dict(row)
-            for row in conn.execute(
-                """
-            SELECT id, kind,
-                   CASE WHEN instr(query_or_message, title) = 1
-                          OR (query_or_message != '' AND instr(title, query_or_message) > 0)
-                          OR (chat_id != '' AND instr(title, chat_id) > 0)
-                        THEN '[redacted]' ELSE title END AS title,
-                   schedule_kind, schedule_value, timezone, enabled, next_run_at, last_run_at,
-                   created_at,
-                   CASE WHEN length(chat_id) > 6 THEN '...' || substr(chat_id, -6)
-                        ELSE '***' END AS chat_id_masked
-            FROM watch_jobs ORDER BY enabled DESC, next_run_at ASC, id DESC LIMIT ?
-            """,
-                (limit,),
-            )
-        ]
+        rows = conn.execute(f"""
+            SELECT {_watch_job_fields(columns)} FROM watch_jobs
+            WHERE (? IS NULL OR ({_CHAT_CHANNEL}) = ?)
+              AND (? IS NULL OR kind = ?) AND (? IS NULL OR enabled = ?)
+            ORDER BY enabled DESC, next_run_at ASC, id DESC LIMIT ?
+        """, (channel, channel, kind, kind, enabled, enabled, limit))
+        return [_job_projection(row, current)[0] for row in rows]
+
+
+def watch_job_detail(
+    db: Database, job_id: int, *, now: datetime | None = None,
+) -> dict[str, Any] | None:
+    current = utc_now(now)
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        columns = _columns(conn, "watch_jobs")
+        if not columns:
+            return None
+        row = conn.execute(f"""
+            SELECT {_watch_job_fields(columns)}, title AS title_full, query_or_message
+            FROM watch_jobs WHERE id = ?
+        """, (str(job_id),)).fetchone()
+        if row is None:
+            return None
+
+        job, ownership, mask = _job_projection(row, current)
+        chat = (row["chat_id"],)
+        message_count, last_message_at = 0, None
+        if _table_exists(conn, "chat_messages"):
+            message_count, last_message_at = conn.execute(
+                "SELECT COUNT(*), MAX(created_at) FROM chat_messages WHERE chat_id = ?", chat,
+            ).fetchone()
+        sibling_jobs_count = conn.execute(
+            "SELECT COUNT(*) FROM watch_jobs WHERE chat_id = ?", chat,
+        ).fetchone()[0]
+        recent_traces = []
+        if _table_exists(conn, "traces"):
+            traces = conn.execute("""
+                SELECT * FROM traces WHERE run_id GLOB ?
+                ORDER BY created_at DESC, id DESC LIMIT 15
+            """, (f"watch-{job_id}-*",))
+            recent_traces = [
+                {
+                    key: _mask_trace_value(value, mask)
+                    for key, value in _decode(trace, meta_json="metadata").items()
+                }
+                for trace in traces
+            ]
+        return {
+            "job": job,
+            "ownership": {
+                **ownership,
+                "session_message_count": message_count,
+                "session_last_message_at": mask(last_message_at) if last_message_at else None,
+                "sibling_jobs_count": sibling_jobs_count,
+            },
+            "recent_traces": recent_traces,
+        }
 
 
 def recent_runs(db: Database, limit: int) -> list[dict[str, Any]]:
@@ -266,10 +450,6 @@ _TRACE_CHANNEL = (
     )
     + " END"
 )
-_CHAT_CHANNEL = """
-    CASE WHEN chat_id GLOB 'qq:*' THEN 'qq'
-         WHEN chat_id GLOB 'onebot:*' THEN 'onebot' ELSE 'feishu' END
-"""
 
 
 def _windows(now: datetime) -> dict[str, str]:

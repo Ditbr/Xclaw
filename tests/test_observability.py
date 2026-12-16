@@ -5,6 +5,7 @@ import runpy
 import shutil
 from base64 import b64encode
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +18,7 @@ from typer.testing import CliRunner
 from xclaw.cli import app
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig
+from xclaw.observability import actions, queries
 from xclaw.observability import app as dashboard_app
 from xclaw.observability.app import create_dashboard_app
 from xclaw.observability.hardware import collect_workspace_storage
@@ -321,6 +323,17 @@ def test_jobs_and_stage7_overview(workspace):
         "last_run_at",
         "created_at",
         "chat_id_masked",
+        "kind_label",
+        "channel",
+        "channel_label",
+        "chat_type",
+        "chat_type_label",
+        "owner_label",
+        "created_by_masked",
+        "owner_display",
+        "schedule_summary",
+        "next_run_local",
+        "status",
     }
     for job in jobs:
         assert job["chat_id"] not in response.text
@@ -339,6 +352,327 @@ def test_jobs_and_stage7_overview(workspace):
     }
     overview = client.get("/api/overview", headers=headers).json()
     assert {key: overview[key] for key in expected} == expected
+
+
+JOBS_NOW = datetime(2026, 12, 3, 1, tzinfo=UTC)
+
+
+def add_dashboard_job(db, **overrides):
+    return db.create_watch_job(**{
+        "chat_id": "oc_private-123456",
+        "kind": "reminder",
+        "title": "Daily check",
+        "query_or_message": "Check my notifications",
+        "schedule_kind": "daily",
+        "schedule_value": "09:00",
+        "next_run_at": JOBS_NOW.isoformat(),
+        **overrides,
+    })
+
+
+def test_job_list_ownership_status_and_filters(workspace, monkeypatch):
+    settings, db = workspace
+    monkeypatch.setattr(queries, "utc_now", lambda now=None: now or JOBS_NOW)
+    feishu = add_dashboard_job(
+        db, next_run_at=(JOBS_NOW - timedelta(minutes=15)).isoformat(),
+        schedule_kind="once", schedule_value="2026-12-03T08:45",
+    )
+    qq = add_dashboard_job(
+        db, chat_id="qq:group:987654321", kind="watch", created_by="qq-user-abcdef",
+        schedule_kind="weekly", schedule_value="mon 09:00", owner_label="研发组",
+        next_run_at=(JOBS_NOW - timedelta(minutes=15, seconds=1)).isoformat(),
+    )
+    onebot = add_dashboard_job(
+        db, chat_id="onebot:private:23456789", schedule_kind="monthly",
+        schedule_value="last 10:00", created_by="abc",
+        next_run_at=(JOBS_NOW - timedelta(days=1)).isoformat(),
+    )
+    db.set_watch_job_enabled(onebot["id"], False)
+    ninth = add_dashboard_job(
+        db, kind="watch", schedule_kind="monthly", schedule_value="19 10:00",
+        next_run_at=(JOBS_NOW + timedelta(days=16, hours=1)).isoformat(),
+    )
+    invalid = add_dashboard_job(db, timezone="Unknown/City")
+    with db.connect() as conn:
+        conn.execute("UPDATE watch_jobs SET next_run_at = 'invalid' WHERE id = ?", (invalid["id"],))
+
+    client = TestClient(create_dashboard_app(settings, db))
+    response = client.get("/api/jobs")
+    assert response.status_code == 200
+    rows = response.json()
+    assert [row["id"] for row in rows] == [
+        job["id"] for job in (qq, feishu, ninth, invalid, onebot)
+    ]
+    assert [row["schedule_summary"] for row in rows] == [
+        "每周一 09:00", "单次 2026-12-03T08:45", "每月 19 日 10:00", "每天 09:00", "每月月末 10:00",
+    ]
+    assert [row["status"] for row in rows] == ["overdue", "active", "active", "active", "paused"]
+    assert [row["kind_label"] for row in rows] == [
+        "情报监控", "定时提醒", "情报监控", "定时提醒", "定时提醒",
+    ]
+    assert rows[0]["next_run_local"] == "2026-12-03 08:44"
+    assert rows[3]["next_run_local"] == "invalid"
+    assert [row["owner_display"] for row in rows[:2] + rows[-1:]] == [
+        "QQ 官方机器人 · 研发组",
+        "飞书机器人 · 会话 (...123456)",
+        "QQ 小号 (OneBot) · 私聊 (...456789)",
+    ]
+    assert (rows[0]["channel"], rows[0]["channel_label"]) == ("qq", "QQ 官方机器人")
+    assert (rows[0]["chat_type"], rows[0]["chat_type_label"]) == ("group", "群聊")
+    assert (rows[1]["chat_type"], rows[1]["chat_type_label"]) == ("feishu", "飞书会话")
+    assert (rows[-1]["chat_type"], rows[-1]["chat_type_label"]) == ("private", "私聊")
+    assert [row["created_by_masked"] for row in rows] == ["...abcdef", None, None, None, "***"]
+    for row in rows:
+        assert not {"chat_id", "created_by", "query_or_message"} & row.keys()
+    for secret in (qq["chat_id"], qq["created_by"], qq["query_or_message"]):
+        assert secret not in response.text
+
+    for params, expected in (
+        ({"channel": "qq", "kind": "watch", "enabled": True, "limit": 1}, rows[:1]),
+        ({"channel": "feishu", "limit": 1}, rows[1:2]),
+        ({"channel": "onebot"}, rows[-1:]),
+        ({"kind": "watch"}, [rows[0], rows[2]]),
+        ({"enabled": False}, rows[-1:]),
+        ({"enabled": True}, rows[:-1]),
+        ({"channel": "qq", "enabled": False}, []),
+    ):
+        assert client.get("/api/jobs", params=params).json() == expected
+    for params in ({"channel": "email"}, {"kind": "digest"}, {"enabled": "sometimes"}):
+        assert client.get("/api/jobs", params=params).status_code == 422
+
+
+def test_job_detail_includes_session_metrics_and_recent_masked_traces(workspace, monkeypatch):
+    settings, db = workspace
+    monkeypatch.setattr(queries, "utc_now", lambda now=None: now or JOBS_NOW)
+    settings.dashboard_token = "test-token"
+    headers = {"Authorization": "Bearer test-token"}
+    chat, creator = "qq:group:private-123456", "qq-user-private-abcdef"
+    title = f"Job for {chat}"
+    job = add_dashboard_job(
+        db, chat_id=chat, created_by=creator, title=title,
+        query_or_message=f"{title} created by {creator}", owner_label=f"研究组 {creator} {chat}",
+        next_run_at=(JOBS_NOW - timedelta(hours=1)).isoformat(),
+    )
+    sibling = add_dashboard_job(db, chat_id=chat)
+    db.set_watch_job_enabled(sibling["id"], False)
+    other = add_dashboard_job(db)
+    db.append_chat_turn(chat, "Question", "Answer")
+    db.append_chat_message(other["chat_id"], "user", "Other session")
+    with db.connect() as conn:
+        conn.execute("UPDATE chat_messages SET created_at = ? WHERE chat_id = ?", (
+            JOBS_NOW.isoformat(), chat,
+        ))
+    prefix = f"watch-{job['id']}-"
+    for run_id in [f"{prefix}{index}" for index in range(17)] + [f"watch-{job['id']}0-other"]:
+        db.record_trace(
+            run_id=run_id, span_name="llm.complete", model="offline", latency_ms=10,
+            metadata={"values": [{chat: creator}]},
+        )
+    with db.connect() as conn:
+        conn.execute("UPDATE traces SET created_at = ? WHERE run_id GLOB ?", (
+            JOBS_NOW.isoformat(), f"{prefix}*",
+        ))
+
+    client = TestClient(create_dashboard_app(settings, db))
+    path = f"/api/jobs/{job['id']}"
+    assert client.get(path).status_code == 401
+    assert client.get("/api/jobs/999", headers=headers).status_code == 404
+    assert client.get("/api/jobs/0", headers=headers).status_code == 422
+    assert client.get("/api/jobs/9223372036854775808", headers=headers).status_code == 404
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200
+    assert chat not in response.text and creator not in response.text
+    detail = response.json()
+    row = next(row for row in client.get("/api/jobs", headers=headers).json()
+               if row["id"] == job["id"])
+    assert detail["job"] == {
+        **row,
+        "title_full": "Job for ...123456",
+        "title_redacted": True,
+        "query_or_message": "Job for ...123456 created by ...abcdef",
+        "overdue": True,
+    }
+    assert detail["job"]["title"] == "[redacted]"
+    assert detail["ownership"] == {
+        "channel": "qq", "channel_label": "QQ 官方机器人", "chat_type": "group",
+        "chat_type_label": "群聊", "chat_id_masked": "...123456", "created_by_masked": "...abcdef",
+        "owner_label": "研究组 ...abcdef ...123456",
+        "owner_display": "QQ 官方机器人 · 研究组 ...abcdef ...123456",
+        "session_message_count": 2, "session_last_message_at": JOBS_NOW.isoformat(),
+        "sibling_jobs_count": 2,
+    }
+    assert detail["controls"]["available"] is False
+    assert detail["controls"]["disabled_reason"]
+    spans = detail["recent_traces"]
+    assert [span["run_id"] for span in spans] == [f"{prefix}{index}" for index in range(16, 1, -1)]
+    trace = client.get("/api/traces", params={"run_id": f"{prefix}16"}, headers=headers).json()[0]
+    assert spans[0] == {**trace, "metadata": {"values": [{"...123456": "...abcdef"}]}}
+
+
+def test_job_detail_on_legacy_workspace_without_ownership_columns_or_optional_tables(workspace):
+    settings, db = workspace
+    job = add_dashboard_job(db, chat_id="qq:c2c:olduser")
+    with db.connect() as conn:
+        conn.execute("ALTER TABLE watch_jobs DROP COLUMN created_by")
+        conn.execute("ALTER TABLE watch_jobs DROP COLUMN owner_label")
+        conn.execute("DROP TABLE chat_messages")
+        conn.execute("DROP TABLE traces")
+    client = TestClient(create_dashboard_app(settings, db))
+    row, = client.get("/api/jobs").json()
+    assert row["owner_label"] is row["created_by_masked"] is None
+    assert row["owner_display"] == "QQ 官方机器人 · 私聊 (...lduser)"
+    detail = client.get(f"/api/jobs/{job['id']}").json()
+    assert detail["ownership"]["session_message_count"] == 0
+    assert detail["ownership"]["session_last_message_at"] is None
+    assert detail["ownership"]["sibling_jobs_count"] == 1
+    assert detail["recent_traces"] == []
+    assert detail["job"]["title_redacted"] is False
+    with db.connect() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(watch_jobs)")}
+    assert not {"created_by", "owner_label"} & columns
+
+    settings.dashboard_token = "test-token"
+    settings.dashboard_enable_actions = True
+    updated = client.patch(f"/api/jobs/{job['id']}", json={"owner_label": "项目群"}, headers={
+        "Authorization": "Bearer test-token",
+    })
+    assert updated.status_code == 200
+    assert updated.json()["ownership"]["owner_label"] == "项目群"
+    assert updated.json()["ownership"]["created_by_masked"] is None
+    assert updated.json()["recent_traces"] == []
+
+
+def test_job_patch_auth_and_validation(workspace):
+    settings, db = workspace
+    settings.dashboard_token = "test-token"
+    headers = {"Authorization": "Bearer test-token"}
+    job = add_dashboard_job(db)
+    path = f"/api/jobs/{job['id']}"
+    client = TestClient(create_dashboard_app(settings, db))
+    assert client.patch(path, json={"enabled": False}, headers=headers).status_code == 403
+    settings.dashboard_enable_actions = True
+    assert client.patch(path, json={"enabled": False}).status_code == 401
+    assert client.patch(path, json={"enabled": False}, headers={
+        "Authorization": "Basic test-token",
+    }).status_code == 401
+    assert client.patch(path, json={"enabled": False}, headers={
+        "Authorization": "Bearer  test-token",
+    }).status_code == 401
+    assert client.patch(f"{path}?token=test-token", json={"enabled": False}).status_code == 401
+    assert client.patch(f"{path}?token=test-token", json={"enabled": False},
+                        headers=headers).status_code == 401
+    assert client.patch(
+        "/api/jobs/999", json={"enabled": False}, headers=headers,
+    ).status_code == 404
+    assert client.patch("/api/jobs/0", json={"enabled": False}, headers=headers).status_code == 422
+    for invalid in (
+        {}, {"unexpected": True}, {"enabled": "sometimes"}, {"owner_label": 24},
+        {"owner_label": "x" * 81}, {"owner_label": "\nlabel"}, {"owner_label": "x\r\ny"},
+        {"owner_label": "x\x00y"}, {"owner_label": "\t"}, {"owner_label": "x\u2028y"},
+    ):
+        assert client.patch(path, json=invalid, headers=headers).status_code == 422
+    assert db.get_watch_job(job["id"]) == job
+    assert actions.ActionAuditLog(settings.data_dir).read_recent_audit() == []
+
+    settings.dashboard_token = ""
+    assert client.patch(path, json={"enabled": False}).status_code == 403
+    assert "XCLAW_DASHBOARD_TOKEN" in client.get(path).json()["controls"]["disabled_reason"]
+
+
+@pytest.mark.parametrize("stale_time", ["past", "invalid", "future"])
+def test_job_patch_updates_owner_and_enabled_and_audits_safely(workspace, monkeypatch, stale_time):
+    settings, db = workspace
+    settings.dashboard_token = "test-token"
+    settings.dashboard_enable_actions = True
+    monkeypatch.setattr(actions, "utc_now", lambda now=None: now or JOBS_NOW)
+    monkeypatch.setattr(queries, "utc_now", lambda now=None: now or JOBS_NOW)
+    interval = timedelta(hours=3) if stale_time == "future" else timedelta(days=-2)
+    planned = JOBS_NOW + interval
+    job = add_dashboard_job(db, created_by="ou_private-abcdef", next_run_at=planned.isoformat())
+    if stale_time == "invalid":
+        with db.connect() as conn:
+            conn.execute("UPDATE watch_jobs SET next_run_at = 'invalid' WHERE id = ?", (job["id"],))
+    client = TestClient(create_dashboard_app(settings, db))
+    path = f"/api/jobs/{job['id']}"
+    headers = {"Authorization": "Bearer test-token"}
+    label = "研究项目组" * 16
+    paused = client.patch(
+        path, json={"owner_label": f"  {label}  ", "enabled": False}, headers=headers,
+    )
+    assert paused.status_code == 200
+    result = paused.json()
+    assert result["ok"] and result["summary"]
+    assert result["controls"] == {"available": True, "disabled_reason": None}
+    assert result["job"]["status"] == "paused" and not result["job"]["enabled"]
+    previous = "invalid" if stale_time == "invalid" else planned.isoformat()
+    assert result["job"]["next_run_at"] == previous
+    assert result["job"]["owner_label"] == result["ownership"]["owner_label"] == label
+    assert db.get_watch_job(job["id"])["owner_label"] == label
+
+    resumed = client.patch(path, json={"enabled": True}, headers=headers)
+    assert resumed.status_code == 200
+    assert resumed.json()["job"]["status"] == "active" and resumed.json()["job"]["enabled"]
+    expected = planned if stale_time == "future" else JOBS_NOW + timedelta(days=1)
+    assert resumed.json()["job"]["next_run_at"] == expected.isoformat()
+    for cleared in ("   ", None):
+        response = client.patch(
+            path, json={"owner_label": cleared, "enabled": None}, headers=headers,
+        )
+        assert response.status_code == 200
+        assert response.json()["ownership"]["owner_label"] is None
+        assert response.json()["job"]["enabled"]
+    assert db.get_watch_job(job["id"])["owner_label"] is None
+
+    audit = actions.ActionAuditLog(settings.data_dir).read_recent_audit()
+    assert len(audit) == 4
+    assert all(entry["action_id"] == "update_watch_job" and entry["label"] == "更新定时任务"
+               and entry["status"] == "completed" for entry in audit)
+    assert audit[-2]["details"] == {
+        "job_id": job["id"], "owner_label_updated": False, "enabled": True,
+        "next_run_recomputed": stale_time != "future",
+    }
+    for secret in (job["chat_id"], job["created_by"], job["query_or_message"], job["title"], label):
+        assert secret not in json.dumps(audit, ensure_ascii=False)
+
+
+def test_job_patch_rejects_expired_once_without_changing_owner(workspace, monkeypatch):
+    settings, db = workspace
+    settings.dashboard_token = "test-token"
+    settings.dashboard_enable_actions = True
+    monkeypatch.setattr(actions, "utc_now", lambda now=None: now or JOBS_NOW)
+    job = add_dashboard_job(
+        db, schedule_kind="once", schedule_value="2026-12-02T09:00",
+        next_run_at=(JOBS_NOW - timedelta(days=1)).isoformat(), owner_label="原归属",
+    )
+    db.set_watch_job_enabled(job["id"], False)
+    client = TestClient(create_dashboard_app(settings, db))
+    response = client.patch(
+        f"/api/jobs/{job['id']}", json={"enabled": True, "owner_label": "新归属"},
+        headers={"Authorization": "Bearer test-token"},
+    )
+    assert response.status_code == 400
+    assert "一次性任务已过期" in response.json()["detail"]
+    assert db.get_watch_job(job["id"]) == {**job, "enabled": 0}
+    assert actions.ActionAuditLog(settings.data_dir).read_recent_audit() == []
+
+
+def test_job_patch_rolls_back_both_fields_if_audit_fails(workspace, monkeypatch):
+    settings, db = workspace
+    settings.dashboard_token = "test-token"
+    settings.dashboard_enable_actions = True
+    job = add_dashboard_job(db)
+
+    def fail_audit(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(actions.ActionAuditLog, "append", fail_audit)
+    client = TestClient(create_dashboard_app(settings, db), raise_server_exceptions=False)
+    response = client.patch(
+        f"/api/jobs/{job['id']}", json={"owner_label": "项目组", "enabled": False},
+        headers={"Authorization": "Bearer test-token"},
+    )
+    assert response.status_code == 500
+    assert db.get_watch_job(job["id"]) == job
 
 
 def test_stage7_views_on_older_workspace(workspace):
@@ -363,6 +697,12 @@ def test_stage7_views_on_older_workspace(workspace):
         assert overview[key] == 0
     response = client.get("/api/jobs")
     assert response.status_code == 200 and response.json() == []
+    assert client.get("/api/jobs/1").status_code == 404
+    settings.dashboard_token = "test-token"
+    settings.dashboard_enable_actions = True
+    assert client.patch("/api/jobs/1", json={"enabled": False}, headers={
+        "Authorization": "Bearer test-token",
+    }).status_code == 404
 
 
 def test_run_details_and_trace_filters(workspace):

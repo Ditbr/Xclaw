@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -25,12 +26,14 @@ from xclaw.observability.actions import (
     ActionPreconditionError,
     DashboardActionRunner,
     UnknownActionError,
+    WatchJobUpdateRequest,
     action_capability,
     list_actions,
     persist_bot_controls,
+    persist_watch_job_update,
 )
 from xclaw.observability.alerts import build_diagnostic_alert_tracker, run_diagnostic_alert_loop
-from xclaw.observability.controls import BotChannelControlRequest, BotControlsPolicy
+from xclaw.observability.controls import BotChannel, BotChannelControlRequest, BotControlsPolicy
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
     evaluate_diagnostics,
@@ -42,6 +45,7 @@ from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 
 Limit = Annotated[int, Query(ge=1, le=500)]
+WatchJobID = Annotated[int, PathParam(ge=1)]
 logger = logging.getLogger(__name__)
 
 
@@ -200,8 +204,33 @@ def create_dashboard_app(
         return queries.overview(db, settings.embed_model)
 
     @api.get("/jobs")
-    def jobs(limit: Limit = 100):
-        return queries.watch_jobs(db, limit=limit)
+    def jobs(
+        channel: BotChannel | None = None,
+        kind: Literal["reminder", "watch"] | None = None,
+        enabled: bool | None = None,
+        limit: Limit = 100,
+    ):
+        return queries.watch_jobs(db, channel=channel, kind=kind, enabled=enabled, limit=limit)
+
+    @api.get("/jobs/{job_id}")
+    def job_detail(job_id: WatchJobID):
+        detail = queries.watch_job_detail(db, job_id)
+        if detail is None:
+            raise HTTPException(404, "未找到定时任务。")
+        available, reason = action_capability(settings)
+        return {**detail, "controls": {"available": available, "disabled_reason": reason}}
+
+    @api.patch("/jobs/{job_id}", dependencies=[Depends(authorize_write)])
+    def update_job(job_id: WatchJobID, body: WatchJobUpdateRequest):
+        if not body.model_fields_set:
+            raise HTTPException(422, "至少提供一个要更新的字段。")
+        try:
+            summary = persist_watch_job_update(settings, job_id, body)
+        except ActionPreconditionError as error:
+            raise HTTPException(400, str(error)) from error
+        if summary is None:
+            raise HTTPException(404, "未找到定时任务。")
+        return {"ok": True, "summary": summary, **job_detail(job_id)}
 
     @api.get("/runs")
     def runs(limit: Limit = 50):

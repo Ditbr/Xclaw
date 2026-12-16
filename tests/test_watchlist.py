@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 from calendar import monthrange
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -10,8 +11,11 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
+from fastapi.testclient import TestClient
 
 from xclaw.config import Settings
+from xclaw.llm.router import ModelRouter
+from xclaw.observability.app import create_dashboard_app
 from xclaw.pipeline import watchlist
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_generated_artifact
 from xclaw.pipeline.watchlist import WatchScheduler, compute_next_run, format_local_time
@@ -252,7 +256,11 @@ def test_migrate_legacy_watch_jobs(tmp_path):
             """
         )
     daily = add_job(db)
-    weekly = add_job(db, schedule_kind="weekly", schedule_value="MON 09:00", timezone="UTC")
+    assert daily["created_by"] is daily["owner_label"] is None
+    weekly = add_job(
+        db, schedule_kind="weekly", schedule_value="MON 09:00", timezone="UTC",
+        created_by="ou_creator", owner_label="团队",
+    )
     db.mark_watch_job_ran(
         weekly["id"], last_run_at=NOW.isoformat(),
         next_run_at=(NOW + timedelta(days=7)).isoformat(), enabled=False,
@@ -279,7 +287,9 @@ def test_migrate_legacy_watch_jobs(tmp_path):
 async def test_tools_validate_and_manage_chat_owned_jobs(workspace):
     db, _ = workspace
     registry = ToolRegistry()
-    register_watchlist_tools(registry, db=db, chat_id="chat", default_timezone="UTC")
+    register_watchlist_tools(
+        registry, db=db, chat_id="chat", default_timezone="UTC", sender_open_id="  ou_user  ",
+    )
     args = {
         "title": "Topic", "kind": "watch", "query_or_message": "LangGraph",
         "schedule_kind": "weekly", "schedule_value": "mon 09:00",
@@ -287,6 +297,8 @@ async def test_tools_validate_and_manage_chat_owned_jobs(workspace):
     created = (await registry.call("create_watch_job", args))["result"]
     job_id = created["id"]
     assert db.get_watch_job(job_id)["timezone"] == "UTC"
+    assert db.get_watch_job(job_id)["created_by"] == "ou_user"
+    assert not (await registry.call("create_watch_job", {**args, "created_by": "spoofed"}))["ok"]
     assert created["next_run_local"].endswith("09:00")
     assert not (await registry.call("create_watch_job", {**args, "schedule_value": "bad"}))["ok"]
 
@@ -493,7 +505,9 @@ async def test_watch_search_concurrency_and_briefing_fallback(workspace, monkeyp
         complete.assert_not_awaited()
     else:
         messages, = complete.await_args.args
-        assert complete.await_args.kwargs == {"tier": "fast"}
+        assert complete.await_args.kwargs["tier"] == "fast"
+        run_id = complete.await_args.kwargs["run_id"]
+        assert re.fullmatch(rf"watch-{topic['id']}-[a-f0-9]{{8}}", run_id)
         sources = json.loads(messages[-1]["content"])
         assert bool(sources["local"]) == (failure != "local")
         assert bool(sources["web"]) == (failure != "web")
@@ -506,6 +520,44 @@ async def test_watch_search_concurrency_and_briefing_fallback(workspace, monkeyp
         assert "- 本地 [note-langgraph]" in body and web.url in body
     elif failure == "both":
         assert "未检索到" in body
+
+
+async def test_scheduler_watch_trace_is_returned_in_job_detail(workspace, monkeypatch):
+    db, settings = workspace
+    settings.dashboard_token = "dashboard-secret"
+    job = add_job(db, kind="watch", query_or_message="LangGraph")
+    hit = RetrievalHit("note-langgraph", 0, "Local note", "Local context", "", "", "note", 1)
+    monkeypatch.setattr(watchlist.HybridRetriever, "search", AsyncMock(return_value=[hit]))
+    monkeypatch.setattr(
+        watchlist, "web_search", AsyncMock(return_value=WebSearchResponse("offline", [])),
+    )
+    completion = SimpleNamespace(
+        model="offline-model", usage=None,
+        choices=[SimpleNamespace(message=SimpleNamespace(content="简报正文"))],
+    )
+    create = AsyncMock(return_value=completion)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(ModelRouter, "_client", AsyncMock(return_value=client))
+    sent = []
+    scheduler = WatchScheduler(
+        db, settings, SimpleNamespace(send_card=lambda chat_id, card: sent.append(card)),
+        router=ModelRouter(settings, db),
+    )
+    assert await scheduler.tick(now=NOW) == 1
+    assert await scheduler.tick(now=NOW + timedelta(days=1)) == 1
+    assert len(sent) == create.await_count == 2
+
+    response = TestClient(create_dashboard_app(settings, db)).get(
+        f"/api/jobs/{job['id']}", headers={"Authorization": "Bearer dashboard-secret"},
+    )
+    assert response.status_code == 200
+    spans = response.json()["recent_traces"]
+    assert len({span["run_id"] for span in spans}) == len(spans) == 2
+    for span in spans:
+        assert re.fullmatch(rf"watch-{job['id']}-[a-f0-9]{{8}}", span["run_id"])
+        assert span["span_name"] == "llm.complete"
+        assert span["model"] == "offline-model"
+        assert span["metadata"]["tier"] == "fast"
 
 
 async def test_poll_recovers_and_cancels(workspace, monkeypatch):

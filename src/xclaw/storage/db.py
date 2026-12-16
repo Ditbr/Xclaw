@@ -8,7 +8,7 @@ import sqlite3
 import struct
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from math import fsum, hypot, isfinite
 from pathlib import Path
@@ -60,12 +60,15 @@ CREATE TABLE IF NOT EXISTS watch_jobs (
     enabled INTEGER NOT NULL DEFAULT 1,
     next_run_at TEXT NOT NULL,
     last_run_at TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    created_by TEXT,
+    owner_label TEXT
 );
 """
 _WATCH_JOBS_DUE_INDEX = """
 CREATE INDEX IF NOT EXISTS idx_watch_jobs_due ON watch_jobs(enabled, next_run_at);
 """
+_WATCH_JOB_OWNERSHIP_COLUMNS = ("created_by", "owner_label")
 _APP_SETTINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
@@ -490,30 +493,45 @@ class Database:
         table = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_jobs'"
         ).fetchone()
-        if table is None or "monthly" in table["sql"].lower():
+        if table is None:
             return
 
-        conn.execute("ALTER TABLE watch_jobs RENAME TO watch_jobs_legacy")
-        conn.execute(_WATCH_JOBS_SCHEMA)
-        conn.execute(
-            """
-            INSERT INTO watch_jobs (
-                id, chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
-                timezone, enabled, next_run_at, last_run_at, created_at
+        if "monthly" not in table["sql"].lower():
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(watch_jobs)")}
+            ownership = ", ".join(
+                name if name in columns else "NULL" for name in _WATCH_JOB_OWNERSHIP_COLUMNS
             )
-            SELECT id, chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
-                   timezone, enabled, next_run_at, last_run_at, created_at
-            FROM watch_jobs_legacy
-            """
-        )
-        # Keep the original high-water mark even if the highest IDs were deleted.
-        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'watch_jobs'")
-        conn.execute(
-            "INSERT INTO sqlite_sequence (name, seq) "
-            "SELECT 'watch_jobs', seq FROM sqlite_sequence WHERE name = 'watch_jobs_legacy'"
-        )
-        conn.execute("DROP TABLE watch_jobs_legacy")
-        conn.execute(_WATCH_JOBS_DUE_INDEX)
+            conn.execute("ALTER TABLE watch_jobs RENAME TO watch_jobs_legacy")
+            conn.execute(_WATCH_JOBS_SCHEMA)
+            conn.execute(f"""
+                INSERT INTO watch_jobs (
+                    id, chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
+                    timezone, enabled, next_run_at, last_run_at, created_at, created_by, owner_label
+                )
+                SELECT id, chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
+                       timezone, enabled, next_run_at, last_run_at, created_at, {ownership}
+                FROM watch_jobs_legacy
+            """)
+            # Keep the original high-water mark even if the highest IDs were deleted.
+            conn.execute("DELETE FROM sqlite_sequence WHERE name = 'watch_jobs'")
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) "
+                "SELECT 'watch_jobs', seq FROM sqlite_sequence WHERE name = 'watch_jobs_legacy'"
+            )
+            conn.execute("DROP TABLE watch_jobs_legacy")
+            conn.execute(_WATCH_JOBS_DUE_INDEX)
+        Database._ensure_watch_job_ownership_columns(conn)
+
+    @staticmethod
+    def _ensure_watch_job_ownership_columns(conn: sqlite3.Connection) -> bool:
+        """Add ownership columns even when a legacy workspace is opened without init_schema."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(watch_jobs)")}
+        if not columns:
+            return False
+        for name in _WATCH_JOB_OWNERSHIP_COLUMNS:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE watch_jobs ADD COLUMN {name} TEXT")
+        return True
 
     @staticmethod
     def _rebuild_fts(conn: sqlite3.Connection) -> None:
@@ -1814,18 +1832,23 @@ class Database:
         schedule_value: str,
         next_run_at: str,
         timezone: str = "Asia/Shanghai",
+        created_by: str | None = None,
+        owner_label: str | None = None,
     ) -> dict[str, Any]:
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ensure_watch_job_ownership_columns(conn)
             row = conn.execute(
                 """
                 INSERT INTO watch_jobs (
                     chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
-                    timezone, next_run_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+                    timezone, next_run_at, created_at, created_by, owner_label
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
                 """,
                 (
                     chat_id, kind, title, query_or_message, schedule_kind, schedule_value,
                     timezone, _iso(datetime.fromisoformat(next_run_at)), _iso(datetime.now(UTC)),
+                    (created_by or "").strip() or None, (owner_label or "").strip() or None,
                 ),
             ).fetchone()
             return dict(row)
@@ -1843,10 +1866,27 @@ class Database:
         with self.connect() as conn:
             return [dict(row) for row in conn.execute(sql + " ORDER BY id", params)]
 
-    def get_watch_job(self, job_id: int) -> dict[str, Any] | None:
-        with self.connect() as conn:
-            row = conn.execute("SELECT * FROM watch_jobs WHERE id = ?", (job_id,)).fetchone()
+    def get_watch_job(
+        self, job_id: int, *, conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        with nullcontext(conn) if conn is not None else self.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM watch_jobs WHERE id = ?", (str(job_id),)
+            ).fetchone()
             return dict(row) if row else None
+
+    def update_watch_job_owner(
+        self, job_id: int, owner_label: str | None, *, conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        with nullcontext(conn) if conn is not None else self.connect(timeout=0.5) as connection:
+            if conn is None:
+                connection.execute("BEGIN IMMEDIATE")
+            if not self._ensure_watch_job_ownership_columns(connection):
+                return False
+            return connection.execute(
+                "UPDATE watch_jobs SET owner_label = ? WHERE id = ?",
+                ((owner_label or "").strip() or None, job_id),
+            ).rowcount > 0
 
     def set_watch_job_enabled(
         self,
@@ -1855,10 +1895,11 @@ class Database:
         *,
         chat_id: str | None = None,
         next_run_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> bool:
         next_run = _iso(datetime.fromisoformat(next_run_at)) if next_run_at else None
-        with self.connect(timeout=0.5) as conn:
-            cursor = conn.execute(
+        with nullcontext(conn) if conn is not None else self.connect(timeout=0.5) as connection:
+            cursor = connection.execute(
                 """
                 UPDATE watch_jobs SET enabled = ?, next_run_at = COALESCE(?, next_run_at)
                 WHERE id = ? AND (? IS NULL OR chat_id = ?)

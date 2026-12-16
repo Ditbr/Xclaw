@@ -63,6 +63,8 @@ def create_watch_job(
     schedule_kind: ScheduleKind,
     schedule_value: str,
     timezone: str = DEFAULT_TIMEZONE,
+    created_by: str | None = None,
+    owner_label: str | None = None,
 ) -> dict[str, Any]:
     owner = _require_chat(chat_id)
     title = title.strip()
@@ -81,6 +83,7 @@ def create_watch_job(
         chat_id=owner, kind=kind, title=title, query_or_message=query_or_message,
         schedule_kind=schedule_kind, schedule_value=schedule_value,
         next_run_at=next_run.isoformat(), timezone=timezone,
+        created_by=created_by, owner_label=owner_label,
     )
     return _job_summary(job)
 
@@ -118,6 +121,7 @@ def register_watchlist_tools(
     db: Database,
     chat_id: str | None,
     default_timezone: str = DEFAULT_TIMEZONE,
+    sender_open_id: str = "",
 ) -> None:
     class CreateJobArguments(ToolArguments):
         kind: JobKind
@@ -128,7 +132,9 @@ def register_watchlist_tools(
         timezone: str = default_timezone
 
     async def create(args: CreateJobArguments) -> dict[str, Any]:
-        return await asyncio.to_thread(create_watch_job, db, chat_id, **args.model_dump())
+        return await asyncio.to_thread(
+            create_watch_job, db, chat_id, created_by=sender_open_id, **args.model_dump()
+        )
 
     async def list_jobs(args: ListJobsArguments) -> list[dict[str, Any]]:
         owner = _require_chat(chat_id)

@@ -15,10 +15,12 @@ from pathlib import Path
 from stat import S_ISREG
 from time import perf_counter
 from typing import Any, BinaryIO, Literal
+from unicodedata import category
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_effective_sources
@@ -27,8 +29,9 @@ from xclaw.models import SourceConfig
 from xclaw.observability.alerts import BEIJING_TIME, PushPlusNotifier
 from xclaw.observability.controls import BotControlsPolicy, update_bot_controls
 from xclaw.observability.queries import LATENCY_BASELINE_KEY, pipeline_health
-from xclaw.observability.runtime import sanitize_error, utc_now
+from xclaw.observability.runtime import parse_timestamp, sanitize_error, utc_now
 from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
+from xclaw.pipeline.watchlist import compute_next_run
 from xclaw.storage.backup import OFFSITE_STATUS_FILENAME, create_workspace_backup
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import index_document_chunks
@@ -153,6 +156,25 @@ class ActionConflictError(RuntimeError):
 
 class ActionExecutionError(RuntimeError):
     """The action could not be completed."""
+
+
+class WatchJobUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    owner_label: str | None = None
+    enabled: bool | None = None
+
+    @field_validator("owner_label")
+    @classmethod
+    def normalize_owner_label(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value):
+            raise ValueError("归属标签不能包含换行或控制字符。")
+        label = value.strip()
+        if len(label) > 80:
+            raise ValueError("归属标签不能超过 80 个字符。")
+        return label or None
 
 
 @dataclass(frozen=True)
@@ -464,6 +486,55 @@ def persist_bot_controls(
         return policy
 
     update_bot_controls(Database(settings.db_path), audited_update)
+    return summary
+
+
+def persist_watch_job_update(
+    settings: Settings, job_id: int, body: WatchJobUpdateRequest,
+) -> str | None:
+    db = Database(settings.db_path)
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("PRAGMA table_info(watch_jobs)").fetchone():
+            return None
+        job = db.get_watch_job(job_id, conn=conn)
+        if job is None:
+            return None
+
+        next_run_at = None
+        if body.enabled is True:
+            current = utc_now()
+            previous = parse_timestamp(job["next_run_at"])
+            if previous is None or previous < current:
+                try:
+                    next_run_at = compute_next_run(
+                        job["schedule_kind"], job["schedule_value"], job["timezone"], after=current,
+                    ).isoformat()
+                except (ValueError, OverflowError) as error:
+                    message = (
+                        "一次性任务已过期或时间无效，无法恢复。"
+                        if job["schedule_kind"] == "once"
+                        else "无法计算下一次运行时间，请检查任务的日程和时区。"
+                    )
+                    raise ActionPreconditionError(message) from error
+
+        owner_updated = "owner_label" in body.model_fields_set
+        if owner_updated:
+            db.update_watch_job_owner(job_id, body.owner_label, conn=conn)
+        if body.enabled is not None:
+            db.set_watch_job_enabled(job_id, body.enabled, next_run_at=next_run_at, conn=conn)
+
+        updated = owner_updated or body.enabled is not None
+        summary = f"已更新定时任务 #{job_id}。" if updated else f"定时任务 #{job_id} 无需更新。"
+        outcome = ActionOutcome("completed" if updated else "noop", summary, {
+            "job_id": job_id,
+            "owner_label_updated": owner_updated,
+            "enabled": body.enabled,
+            "next_run_recomputed": next_run_at is not None,
+        })
+        ActionAuditLog(settings.data_dir).append(
+            "update_watch_job", uuid4().hex, outcome, label="更新定时任务",
+        )
     return summary
 
 

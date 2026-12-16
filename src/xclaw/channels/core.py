@@ -1524,7 +1524,7 @@ class AssistantService:
                 await self._send_text(message_id, "正在抓取并研读该链接，完成后自动推送知识卡片...")
                 self._schedule(self._ingest(chat_id, message_id, url))
         elif self._behavior.enable_watchlist and cmd in _JOB_COMMANDS:
-            await self._handle_watch_command(chat_id, message_id, cmd, argument)
+            await self._handle_watch_command(chat_id, message_id, cmd, argument, sender_open_id)
         elif cmd == "/help":
             await self._reply_help(message_id)
         else:
@@ -1537,7 +1537,7 @@ class AssistantService:
         return True
 
     async def _handle_watch_command(
-        self, chat_id: str, message_id: str, cmd: str, argument: str
+        self, chat_id: str, message_id: str, cmd: str, argument: str, sender_open_id: str,
     ) -> None:
         if not chat_id:
             await self._send_text(message_id, "缺少会话 chat_id，无法管理任务。")
@@ -1561,6 +1561,7 @@ class AssistantService:
                     kind="reminder" if cmd == "/remind" else "watch",
                     title=message[:100], query_or_message=message,
                     schedule_kind=schedule_kind, schedule_value=schedule_value,
+                    created_by=sender_open_id,
                 )
                 reply = (
                     f"已创建任务 #{result['id']}，"
@@ -2196,7 +2197,9 @@ class AssistantService:
                         allow_ingest=is_admin,
                     )
                 if behavior.enable_watchlist:
-                    register_watchlist_tools(registry, db=self._db, chat_id=chat_id)
+                    register_watchlist_tools(
+                        registry, db=self._db, chat_id=chat_id, sender_open_id=sender_open_id,
+                    )
                 media_allowed = not policy.media_admin_only or self._is_controls_admin(
                     sender_open_id,
                 )
