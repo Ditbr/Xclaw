@@ -130,7 +130,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 8000:127.0.0.1:8000 user@ecs-host
    - 在阿里云控制台 → ECS 安全组 → 入方向添加规则：**协议 `UDP`、端口范围 `41641/41641`、授权对象 `0.0.0.0/0`**。Tailscale 底层基于 WireGuard 公钥认证，未授权 UDP 包会被直接静默丢弃，不会暴露任何明文服务。
    - 放行后可在 ECS 上执行 `tailscale ping <手机主机名>` 验证已切换为 `via <IP>:<port>` 直连而非 `via DERP(...)`。
 2. **看板内置 HTTP 传输加速**：
-   - 看板服务端已默认开启全量 GZip 压缩（首页 HTML 压缩约 74%，`/api/snapshot` 等 JSON 接口压缩约 75%–82%）、静态首页 `ETag` + `304 Not Modified` 条件协商（`/api/*` 仍严格保持 `Cache-Control: no-store`），以及首屏单请求合并与前端视图内存缓存，即使在弱网或中继环境下也能显著缩短首屏与切页等待时间。
+   - 看板服务端已默认开启全量 GZip 压缩（首页 HTML 压缩约 74%，`/api/snapshot` 等 JSON 接口压缩约 75%–82%）、静态首页 `ETag` + `304 Not Modified` 条件协商（`/api/*` 仍严格保持 `Cache-Control: no-store`），以及首屏单请求合并与前端纯内存 SWR 视图缓存，即使在弱网或中继环境下也能显著缩短首屏与切页等待时间。
+3. **Android 独立原生客户端（免系统 VPN）**：
+   - 如希望在手机上彻底免开系统 Tailscale 客户端并与手机其他代理/VPN App 共存，可直接安装本仓库自带的 [Xclaw Android 客户端](../mobile/android/README.md)（进程内嵌 Go `tsnet v1.106.6` 用户态节点、Android Keystore 加密托管 Token、自动折叠网页冗余控件并联动实体/手势返回键，可从 GitHub Actions `Android APK` 直接下载安装包）。
 
 ### 使用宝塔 Nginx 与 Basic Auth 暴露 HTTPS
 

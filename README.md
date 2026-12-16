@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-1185%20passed-2ea44f)
+![Tests](https://img.shields.io/badge/tests-1360%20passed-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 Xclaw 是一个**本地优先（Local-First）**的 Python AI Agent 系统：将定时采集的技术情报自动沉淀为可检索知识库，提供多通道机器人助手（飞书、QQ 官方机器人 v2、个人 QQ / OneBot v11 与交互式 CLI），并内置零外部依赖的生产级可观测看板、白名单自愈闭环与可复现的三轨评测体系。
@@ -13,7 +13,8 @@ Xclaw 是一个**本地优先（Local-First）**的 Python AI Agent 系统：将
 - **本地知识库与 Agentic 多跳 RAG**：Obsidian 兼容 Markdown Vault 与 SQLite WAL（FTS5 BM25 + `sqlite-vec` 向量索引）共享文档 ID，采用 RRF 融合 + 时间衰减 + 反馈加权检索，驱动有界多跳 RAG 与自动引用校验修复。
 - **单进程多通道异步运行时与并发加固**：无外部 Agent 框架，手写 `asyncio` `AgentLoop` 统一支撑飞书 WebSocket、QQ 官方 WebSocket v2、OneBot v11（`casual` / `full` 模式）与 CLI 对话；支持 `xclaw serve-all` 单进程三通道共享事件循环、共享 `EmbeddingProvider` 与 `ModelRouter` 连接池、全局对话并发信号量（`XCLAW_CHAT_CONCURRENCY`）、可配 I/O 线程池（`XCLAW_BOT_THREAD_POOL_WORKERS`）、全通道入站任务上限背压（`128`）、流式工具聚合、长结果折叠分页、跨会话用户记忆（`user_memories`）、MCP stdio 动态工具发现与管理员白名单权限隔离（含入库操作门禁）。
 - **多模态入库、内容生成与实时研究**：支持公网 URL / arXiv / GitHub 逐跳 DNS 固定防 SSRF 抓取入库、PDF（含视觉 OCR 兜底）、Office（`.docx`/`.pptx`/`.xlsx` 纯 Python 防压缩炸弹解析）与文本文件去重入库；内置流式视觉问答、AI 生图/改图（`generate_image` / `edit_image`）、原生多格式文件导出（`.pdf`/`.docx`/`.xlsx`/`.pptx`/`.md`/`.csv`/`.json`）、OneBot 实时群成员查询（`get_group_members`，60s 缓存与当前群隔离）及多源联网检索（Tavily 多 Key 轮询 → Bocha → 零 Key arXiv/GitHub/HN 兜底）。
-- **零依赖离线看板、自愈闭环与异地加密灾备**：100% 离线单文件浅色控制台（[index.html](src/xclaw/observability/index.html)，零外链、零 `innerHTML`、严格离线 CSP 响应头），集成无锁原子 JSON 运行态快照、`/proc` + cgroup 硬件遥测、**28 项自动健康检查**（0–100 评分、实时对话 / 后台流水线 / 周报批处理延迟三维度拆分、详情下钻抽屉）、**6 项白名单自愈动作与脱敏审计日志**、交互式 SVG 图表动效、PushPlus 故障/告警/恢复通知，以及在线 WAL 热备 + **AES-256-CBC（PBKDF2-SHA256）孤儿分支异地加密同步**。
+- **零依赖离线看板、移动端原生体验与异地加密灾备**：100% 离线单文件浅色控制台（[index.html](src/xclaw/observability/index.html)，零外链、零 `innerHTML`、SHA-256 严格脚本 CSP），集成无锁原子 JSON 运行态快照、`/proc` + cgroup 硬件环形图与自适应趋势图、**28 项自动健康检查**（0–100 评分、实时对话 / 后台流水线 / 周报批处理延迟三维度拆分、详情下钻抽屉）、**白名单自愈与三机器人实时控制/白名单/限额面板**、**Scheduled Jobs 日程归属筛选与二级详情管理**、全量 GZip + 首页 `ETag`/`304` + 纯内存 SWR 切页加速、移动端 52px 单行顶栏与底部 5 Tab 导航、PushPlus 故障/告警/恢复通知，以及在线 WAL 热备 + **AES-256-CBC（PBKDF2-SHA256）孤儿分支异地加密同步**。
+- **Android 原生客户端（内嵌 Go `tsnet` 免系统 VPN）**：独立轻量 Android 壳（[mobile/android/](mobile/android/README.md)）进程内嵌最新 **Tailscale `v1.106.6`（`Go 1.27.5`）** 用户态 WireGuard 节点，无需手机单独开启 Tailscale App 且不占用 Android 系统 VPN 槽位（可与其他代理 App 共存）；本地回环一次性票据 Cookie 隔离、Android Keystore 加密托管 Dashboard Token、生物识别锁、实体/手势返回键逐级联动，并由 GitHub Actions 自动编译 16 KiB 页对齐的 ARM64 APK。
 
 ## 可观测看板预览
 
@@ -192,15 +193,18 @@ uv run --no-sync xclaw eval rag --mode live --db data/xclaw.db --questions quest
 | 文档 | 内容说明 |
 | --- | --- |
 | [架构与演进计划](docs/plan.md) | 架构设计、ADR 决策、阶段里程碑与验收证据 |
-| [故障与修复记录](docs/fix.md) | 41 份生产与评测事故复盘（`FIX-001`–`FIX-041`） |
+| [故障与修复记录](docs/fix.md) | 44 份生产与评测事故复盘（`FIX-001`–`FIX-044`） |
 | [源码导读与学习指南](docs/learn.md) | 核心源码导览、工程亮点与高频排障案例 |
 | [评测基准报告](docs/benchmark.md) | 三轨评测方法、消融实验、指标定义与坏例分析 |
-| [部署与运维手册](docs/deploy.md) | Docker Compose、单机 ECS、鉴权、加密异地灾备与日常巡检 |
+| [部署与运维手册](docs/deploy.md) | Docker Compose、单机 ECS、Tailscale 远程访问、鉴权、加密异地灾备与日常巡检 |
 | [部署脚本说明](deploy/README.md) | 脱敏 Compose 覆盖、3 层零网络热构、systemd 与同步脚本 |
+| [Android 原生客户端说明](mobile/android/README.md) | 内嵌 Go `tsnet v1.106.6` 免系统 VPN 架构、APK 下载与本地构建指南 |
 
 ## 开发与校验
 
-每次推送至 `main` 时，GitHub Actions CI 自动执行 Ruff 静态检查、全量离线单测（**1,185 passed**）与确定性三轨离线评测：
+每次推送至 `main` 时，GitHub Actions 自动执行：
+- **CI（`.github/workflows/ci.yml`）**：Ruff 静态检查、前端离线安全门禁（`check-dashboard-frontend.py`）、全量离线单测（**1,360 passed**）与确定性三轨离线评测；
+- **Android APK（`.github/workflows/android-apk.yml`）**：当 `mobile/android/**` 变更或手动触发时，自动执行 Go 竞态单测、`gomobile bind` 编译 `xclawts.aar`、Gradle Kotlin 单测并上传 `xclaw-android-arm64.apk`。
 
 ```bash
 uv run ruff check src tests

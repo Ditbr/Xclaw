@@ -765,6 +765,22 @@
 
 ---
 
+### FIX-044: Scheduled Jobs 日程归属与详情查询、移动端 Tailscale 慢速全链路加速与 Android 内嵌 `tsnet` 客户端
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-16
+* **影响位置**：`src/xclaw/storage/db.py`、`src/xclaw/channels/core.py`、`src/xclaw/tools/watchlist.py`、`src/xclaw/pipeline/watchlist.py`、`src/xclaw/observability/queries.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/actions.py`、`src/xclaw/observability/index.html`、`mobile/android/**`、`.github/workflows/android-apk.yml`、`docs/deploy.md`、`docs/benchmark.md`、`deploy/README.md`
+* **现象与复现**：
+  * `watch_jobs` 仅有脱敏 `chat_id_masked`，缺少明确通道/会话类型/自定义归属标签展示、筛选能力与单任务详情/关联链路查询及启停管理。
+  * 手机通过 Tailscale 访问看板缓慢：实测手机端在运营商对称 NAT 且 ECS 安全组未放行 `UDP 41641` 时回退至海外 `DERP(lax)` 中继（330ms–2,316ms RTT），叠加看板未开 GZip（首页 `188 KB`、`/api/snapshot` `27.8 KB`）、静态壳强制 `no-store` 无 `ETag`/`304` 及首屏双请求，导致移动端打开与切页迟缓。
+  * 看板在 390px 手机屏（尤其是 Android WebView）上顶栏折成 3–4 行霸屏、缺少底部导航且与原生顶栏控件重复；初版 Android `tsbridge` 固定在 `tailscale.com v1.86.5`（Go 1.24），Tailscale 后台提示版本过旧。
+* **修复方案**：
+  1. **Scheduled Jobs 归属与详情**：`watch_jobs` 幂等迁移新增 `created_by`/`owner_label`；`WatchScheduler._summarize()` 注入 `watch-{job_id}-*` Run ID；升级 `GET /api/jobs`（归属字段 + 渠道/类型/状态筛选）、新增 `GET /api/jobs/{job_id}`（完整详情、会话上下文与关联链路，全字段脱敏掩码）与 `PATCH /api/jobs/{job_id}`（严格写鉴权 + 审计日志 + 逾期恢复重算下次运行时间）；前端新增任务概览、持久化筛选与二级详情页（接入路由滚动记忆）。
+  2. **HTTP 传输与前端提速**：`app.py` 为 `GET /` 启用启动期预压缩 GZip（`188 KB → 49 KB`，-74%）+ `ETag`/`304`（`private, no-cache`，`/api/*` 仍严格 `no-store`），全量 `/api/*` 挂载 GZip（`/api/snapshot` `27.8 KB → 6.5 KB`，-77%）并内联 `bot_controls` 合并首屏单请求；前端新增纯内存 SWR 视图缓存与窄屏/高延迟自适应轮询退避。
+  3. **移动端与 App 内嵌界面重构**：手机端（`<= 640px`）改为 52px 单行极简顶栏 + 可折叠工具面板 + 毛玻璃底部 5 Tab 导航 + 2 列紧凑网格；识别 `X-Xclaw-Proxy-Auth: 1` 自动收起冗余 Token 输入框与重复刷新按钮，暴露 `window.__xclawBack()` 响应 Android 逐级返回。
+  4. **Android 原生壳（内嵌 Go `tsnet v1.106.6`）与中文文档同步**：新增 `mobile/android/`（`Go 1.27.5` + `tailscale.com v1.106.6` 用户态节点免系统 VPN、一次性票据回环代理、Android Keystore 托管 Token、生物识别锁、GitHub Actions 自动构建 16 KiB 页对齐 ARM64 APK），并将 `deploy/README.md`、`docs/deploy.md`、`docs/benchmark.md` 全部中文化。
+* **修复结果**：Python 全量测试 **1,360 passed**、Go 竞态单测 8/8 通过、Kotlin 单测通过、`check-dashboard-frontend.py` / `ruff` / 三轨离线评测（Track C 34/34）与 GitHub Actions `CI` & `Android APK` 双工作流全绿；ECS 生产看板健康分 `100 / 100`，三机器人全部 `online`。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown
