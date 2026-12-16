@@ -63,7 +63,7 @@ Tailscale 新 Tailnet 默认使用 180 天的节点密钥有效期。若需要�
 3. 点看板顶栏的「QQ 登录」。需要登录 WebUI 时，可点「填 Token」。页面未找到输入框时，应用会将 Token 复制到剪贴板，供手动粘贴。
 4. 在 NapCat 页面打开扫码登录后，点「存二维码」。Android 10 及以上保存到相册的 `Pictures/Xclaw`，可用 QQ 扫一扫从相册选取。Android 8–9 会打开系统分享面板，可选支持保存图片的应用。
 
-NapCat 和看板通过同一个 Tailscale 节点访问，各自使用独立的回环端口和会话。清空 NapCat 地址并保存即可关闭入口。
+NapCat 和看板通过同一个 Tailscale 节点访问，各自使用独立的回环端口和会话。内置移动端适配层（`res/raw/napcat_mobile.js`）会自动处理日志工具栏换行、固定宽组件限宽、二维码白色静区与 React Token 填入。清空 NapCat 地址并保存即可关闭入口。
 
 ## 本地构建
 
