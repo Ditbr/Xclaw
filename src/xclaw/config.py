@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     mcp_config: Path | None = None
     dashboard_token: str = ""
     dashboard_enable_actions: bool = False
+    dashboard_napcat_url: str = ""
+    dashboard_napcat_token: str = Field(default="", repr=False)
+    dashboard_napcat_timeout_seconds: float = Field(
+        default=10.0, gt=0, le=60.0, allow_inf_nan=False,
+    )
     dashboard_offsite_backup_mode: Literal["disabled", "trigger", "script"] = "disabled"
     dashboard_offsite_backup_script: Path | None = None
     dashboard_offsite_backup_timeout_seconds: float = Field(

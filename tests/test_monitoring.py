@@ -1498,6 +1498,7 @@ def test_offline_dashboard_markup(db, settings):
         "traces",
         "documents",
         "jobs",
+        "napcat",
     ]
     assert {"health-pill", "interval", "refresh", "updated", "export", "auth", "token"} <= shell.ids
     assert "sidebar-collapse" in shell.ids

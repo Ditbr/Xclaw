@@ -6,19 +6,29 @@ import logging
 import os
 import re
 from base64 import b64encode
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from hashlib import sha256
 from hmac import compare_digest
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette._utils import get_route_path
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
@@ -29,8 +39,10 @@ from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
 from xclaw.observability.actions import (
+    ActionAuditLog,
     ActionConflictError,
     ActionExecutionError,
+    ActionOutcome,
     ActionPreconditionError,
     DashboardActionRunner,
     UnknownActionError,
@@ -53,6 +65,7 @@ from xclaw.observability.diagnostics import (
     probe_configured_endpoints,
 )
 from xclaw.observability.hardware import HardwareMonitor
+from xclaw.observability.napcat import NapCatClient, NapCatError
 from xclaw.observability.runtime import CHANNELS, utc_now
 from xclaw.observability.updates import (
     SHA256_PATTERN,
@@ -66,6 +79,9 @@ from xclaw.storage.retrieval import HybridRetriever
 Limit = Annotated[int, Query(ge=1, le=500)]
 WatchJobID = Annotated[int, PathParam(ge=1)]
 _APK_MEDIA_TYPE = "application/vnd.android.package-archive"
+_UNCOMPRESSED_API_PATHS = {"/api/app-update/apk", "/api/napcat/logs/stream"}
+_UIN_PATTERN = r"[1-9][0-9]{4,19}"
+_T = TypeVar("_T")
 logger = logging.getLogger(__name__)
 
 
@@ -94,7 +110,7 @@ def _api_gzip(app: ASGIApp) -> ASGIApp:
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         path = get_route_path(scope) if scope["type"] == "http" else ""
-        if path.startswith("/api/") and path != "/api/app-update/apk":
+        if path.startswith("/api/") and path not in _UNCOMPRESSED_API_PATHS:
             headers = Headers(scope=scope)
             if _accepts_gzip(headers):
                 # Starlette checks for a literal gzip token without parsing weights.
@@ -141,6 +157,44 @@ class _ResetBotControls(BaseModel):
         return value
 
 
+class _NapCatAuth(BaseModel):
+    token: str = Field(default="", repr=False)
+    totp_code: str = Field(default="", repr=False)
+
+
+class _NapCatQuickLogin(BaseModel):
+    uin: str = Field(pattern=rf"^{_UIN_PATTERN}$")
+
+
+class _NapCatAutoLogin(BaseModel):
+    uin: str = Field(default="", pattern=rf"^(?:{_UIN_PATTERN})?$")
+
+
+class _NapCatOb11Toggle(BaseModel):
+    bucket: str
+    index: int = Field(ge=0, strict=True)
+    enabled: bool = Field(strict=True)
+
+
+class _NapCatConfig(BaseModel):
+    file_log: bool = Field(strict=True)
+    console_log_level: Literal["debug", "info", "error"]
+
+
+class _NapCatLogResponse(StreamingResponse):
+    def __init__(self, frames: AsyncIterator[str], upstream: AsyncExitStack) -> None:
+        self._upstream = upstream
+        super().__init__(
+            frames, media_type="text/event-stream", headers={"X-Accel-Buffering": "no"},
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._upstream.aclose()
+
+
 class _UpdateApkResponse(FileResponse):
     def __init__(self, path: Path, filename: str) -> None:
         self._snapshot = TemporaryDirectory(prefix=".serving-", dir=path.parent)
@@ -172,6 +226,8 @@ def create_dashboard_app(
     hardware_monitor = HardwareMonitor()
     runner = DashboardActionRunner(settings)
     update_relay = AndroidUpdateRelay(settings)
+    napcat = NapCatClient(settings)
+    napcat_audit = ActionAuditLog(settings.data_dir)
 
     async def evaluate_for_alerts():
         probes = (
@@ -202,7 +258,10 @@ def create_dashboard_app(
                 try:
                     await runner.aclose()
                 finally:
-                    await update_relay.aclose()
+                    try:
+                        await update_relay.aclose()
+                    finally:
+                        await napcat.close()
 
     app = FastAPI(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
@@ -276,6 +335,16 @@ def create_dashboard_app(
         response = PlainTextResponse("Internal Server Error", status_code=500)
         return protect_response(request, response)
 
+    @app.exception_handler(NapCatError)
+    async def napcat_error(_request: Request, error: NapCatError) -> Response:
+        return JSONResponse({"detail": str(error)}, status_code=error.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error(request: Request, error: RequestValidationError) -> Response:
+        if get_route_path(request.scope) == "/api/napcat/auth":
+            return JSONResponse({"detail": "NapCat 登录请求格式无效"}, status_code=422)
+        return await request_validation_exception_handler(request, error)
+
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
         validators = ",".join(request.headers.getlist("if-none-match"))
@@ -319,6 +388,97 @@ def create_dashboard_app(
             raise HTTPException(502, str(error)) from error
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
+
+    napcat_writes = APIRouter(prefix="/napcat", dependencies=[Depends(authorize_write)])
+
+    async def audit_napcat(action: str, label: str, operation: Awaitable[_T]) -> _T:
+        status: Literal["completed", "failed"] = "failed"
+        try:
+            result = await operation
+            if not isinstance(result, dict) or result.get("ok", True):
+                status = "completed"
+            return result
+        finally:
+            await run_in_threadpool(
+                napcat_audit.append, f"napcat_{action}", uuid4().hex,
+                ActionOutcome(status, label, {}), label=label,
+            )
+
+    @api.get("/napcat/overview")
+    async def napcat_overview():
+        available, reason = action_capability(settings)
+        return {
+            **await napcat.overview(),
+            "write_available": available,
+            "write_disabled_reason": reason,
+        }
+
+    @napcat_writes.post("/auth")
+    async def napcat_auth(body: _NapCatAuth):
+        return await audit_napcat(
+            "auth", "NapCat WebUI 登录", napcat.authenticate(body.token, body.totp_code),
+        )
+
+    @napcat_writes.post("/logout")
+    async def napcat_logout():
+        await audit_napcat("logout", "NapCat WebUI 退出登录", napcat.logout())
+        return {"ok": True}
+
+    @api.get("/napcat/contacts")
+    async def napcat_contacts(kind: Literal["friends", "groups"]):
+        return {"kind": kind, "items": await napcat.contacts(kind)}
+
+    @napcat_writes.post("/qr/refresh")
+    async def napcat_qr_refresh():
+        refresh = await audit_napcat("qr_refresh", "刷新 NapCat 二维码", napcat.refresh_qr())
+        return {"ok": True, **refresh}
+
+    @napcat_writes.post("/quick-login")
+    async def napcat_quick_login(body: _NapCatQuickLogin):
+        await audit_napcat("quick_login", "QQ 快速登录", napcat.quick_login(body.uin))
+        return {"ok": True}
+
+    @napcat_writes.post("/auto-login")
+    async def napcat_auto_login(body: _NapCatAutoLogin):
+        await audit_napcat("auto_login", "更新 QQ 自动登录", napcat.set_auto_login_uin(body.uin))
+        return {"ok": True}
+
+    @napcat_writes.post("/restart")
+    async def napcat_restart():
+        await audit_napcat("restart", "NapCat 重启", napcat.restart())
+        return {"ok": True, "summary": "已发送 NapCat 重启指令"}
+
+    @napcat_writes.post("/ob11/toggle")
+    async def napcat_toggle_ob11(body: _NapCatOb11Toggle):
+        endpoints = await audit_napcat(
+            "ob11_toggle", "更新 NapCat OneBot 连接",
+            napcat.toggle_ob11(body.bucket, body.index, body.enabled),
+        )
+        return {"ok": True, "ob11_endpoints": endpoints}
+
+    @napcat_writes.post("/config")
+    async def napcat_config(body: _NapCatConfig):
+        config = await audit_napcat(
+            "config", "更新 NapCat 运行配置",
+            napcat.update_config(body.file_log, body.console_log_level),
+        )
+        return {"ok": True, "runtime_config": config}
+
+    @api.get("/napcat/logs/list")
+    async def napcat_log_files():
+        return {"files": await napcat.log_files()}
+
+    @api.get("/napcat/logs/content")
+    async def napcat_log_content(id: str):
+        return {"id": id, "lines": await napcat.log_content(id)}
+
+    @api.get("/napcat/logs/stream")
+    async def napcat_log_stream():
+        upstream = AsyncExitStack()
+        frames = await upstream.enter_async_context(napcat.log_stream())
+        return _NapCatLogResponse(frames, upstream)
+
+    api.include_router(napcat_writes)
 
     @api.get("/actions")
     async def actions():

@@ -834,6 +834,22 @@
 
 ---
 
+### FIX-048: 看板同步安卓端 NapCatQQ 管理能力与免 VPN 客户端更新下载
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-17
+* **影响位置**：`src/xclaw/config.py`、`.env.example`、`src/xclaw/observability/napcat.py`、`src/xclaw/observability/qr.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/index.html`、`tests/test_napcat_dashboard.py`、`tests/test_monitoring.py`
+* **现象与复现**：
+  * 安卓端 `v0.1.7` / `v0.1.8` 新增的 NapCatQQ 原生管理功能（扫码/快捷/自动登录、版本信息、好友群聊检索、重启、OneBot 11 通道开关、Bypass 与日志参数、实时/历史日志）仅能在手机 App 内使用，桌面浏览器看板无对应入口；看板也无法直接下载最新安卓安装包。
+* **根因分析**：
+  * 看板后端此前未接入 NapCat WebUI REST 接口，前端也缺少对应视图；严格 CSP 下无法加载外部二维码库或图片。
+* **修复方案**：
+  1. **后端 NapCat 代理**：新增 `NapCatClient`（懒加载 `httpx.AsyncClient`、`SHA-256(token + ".napcat")` 鉴权、2FA、服务端 Token 自动登录与 401 单次重登、凭证仅驻留内存、错误与日志统一脱敏、OB11 Token 以 `***` 掩码且仅暴露 `has_token`、日志 ID 防路径穿越与 ANSI 清洗）；上游地址仅取自 `XCLAW_DASHBOARD_NAPCAT_URL` 或由内网 `XCLAW_ONEBOT_WS_URL` 主机推导 `:6099`，请求方无法指定上游。
+  2. **纯标准库二维码**：`qr.py` 实现 QR 版本 1–10 / 字节模式 / M 级纠错 / 8 掩码评分并输出 `data:image/png;base64` PNG，兼容 `img-src 'self' data:` 严格 CSP，零新增依赖。
+  3. **API 路由**：新增 `/api/napcat/{overview,auth,logout,contacts,qr/refresh,quick-login,auto-login,restart,ob11/toggle,config,logs/list,logs/content,logs/stream}`，写操作统一走 `authorize_write` 并记录脱敏审计；SSE 日志流与 APK 下载均排除 Gzip 以保证即时推送。
+  4. **看板 NapCatQQ 视图**：侧栏「工作区与运维 → NapCatQQ」新增完整管理页（账号状态、可搜索好友/群聊抽屉、扫码二维码 3s 智能轮询、快捷与自动登录、OB11 开关、Bypass/日志配置防覆盖、日志级别筛选/搜索/暂停/复制），并附「Android 客户端免 VPN 更新与下载」卡片（Bearer 鉴权下载 `/api/app-update/apk`）；离开视图即中止 SSE 与轮询；保留安卓 App 内原生 QQ 登录桥接。
+* **修复结果**：Python 全量 `pytest` **1,487 passed**（新增 NapCat/二维码测试 57 项）、`ruff check` / `check-dashboard-frontend.py` / `git diff --check` 全绿；桌面端实测零控制台错误、零横向溢出。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

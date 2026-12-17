@@ -1223,6 +1223,137 @@ body.tools-open .tools-scrim { display: block; }
   .content .kpis, .content .gauge-grid { grid-template-columns: minmax(0, 1fr); }
   .health { grid-template-columns: minmax(0, 1fr); justify-items: center; }
 }
+
+/* ---------- NapCatQQ ---------- */
+.nap-host { display: grid; gap: 16px; min-width: 0; max-width: 100%; }
+.nap-host:empty { display: none; }
+.nap-stack { display: grid; gap: 14px; min-width: 0; }
+.nap-block { display: grid; gap: 8px; min-width: 0; }
+.nap-block-title { font-size: 13px; font-weight: 650; color: var(--text); }
+.nap-note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.nap-empty { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.nap-error { font-size: 12.5px; color: var(--bad); overflow-wrap: anywhere; }
+.nap-code {
+  display: block; padding: 2px 7px; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--surface-3); border: 1px solid var(--border); color: var(--text-2);
+}
+.nap-banner {
+  display: grid; gap: 3px; padding: 10px 12px; border-radius: 9px; font-size: 12.5px;
+  border: 1px solid var(--border); border-left: 3px solid var(--tone, var(--info));
+  background: var(--tone-soft, var(--info-soft)); color: var(--text-2); overflow-wrap: anywhere;
+}
+.nap-banner strong { font-size: 13px; font-weight: 650; color: var(--tone, var(--info)); }
+.nap-banner p { overflow-wrap: anywhere; }
+.nap-identity { display: grid; gap: 6px; min-width: 0; }
+.nap-name { font-size: 17px; font-weight: 650; color: var(--text); letter-spacing: -.01em;
+  overflow-wrap: anywhere; }
+.nap-uin { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.nap-uin-text { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; }
+.nap-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.nap-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.nap-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.nap-tile {
+  display: grid; gap: 3px; justify-items: start; min-width: 0; max-width: 100%;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface-2); text-align: left;
+  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease;
+}
+button.nap-tile:hover:not(:disabled), button.nap-tile:focus-visible {
+  border-color: var(--brand); background: var(--surface); box-shadow: var(--shadow-md);
+}
+button.nap-tile[aria-pressed=true] {
+  border-color: var(--brand); background: var(--brand-soft); box-shadow: inset 0 0 0 1px var(--brand);
+}
+.nap-tile-label { font-size: 12px; color: var(--muted); }
+.nap-tile-value { font-size: 22px; font-weight: 700; color: var(--text); line-height: 1.2;
+  font-variant-numeric: tabular-nums; }
+.nap-tile-hint { font-size: 11.5px; color: var(--faint); }
+.nap-qr {
+  display: grid; gap: 12px; justify-items: center; min-width: 0; max-width: 100%;
+  padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2);
+}
+.nap-qr img {
+  display: block; width: 100%; max-width: 220px; height: auto; padding: 10px;
+  background: #FFFFFF; border: 1px solid var(--border); border-radius: 10px;
+  image-rendering: pixelated;
+}
+.nap-qr-hint { font-size: 12.5px; color: var(--text-2); text-align: center; overflow-wrap: anywhere; }
+.nap-rows { display: grid; gap: 8px; min-width: 0; }
+.nap-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
+  min-width: 0; max-width: 100%; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
+}
+.nap-row-main { display: grid; gap: 3px; min-width: 0; }
+.nap-row-title { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.nap-row-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums; }
+.nap-row-side { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.nap-toggle { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.nap-toggle-text { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.nap-switch {
+  position: relative; flex: none; width: 42px; height: 24px; padding: 0;
+  border: 1px solid var(--border-strong); border-radius: 999px; background: var(--track);
+  transition: background .16s ease, border-color .16s ease;
+}
+.nap-switch::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
+  border-radius: 50%; background: #FFFFFF; box-shadow: 0 1px 2px rgba(15, 23, 42, .2);
+  transition: transform .16s cubic-bezier(.2, 0, 0, 1);
+}
+.nap-switch[aria-checked=true] { background: var(--brand); border-color: var(--brand); }
+.nap-switch[aria-checked=true]::after { transform: translateX(18px); }
+.nap-switch:disabled { opacity: .5; cursor: default; }
+.nap-form { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.nap-field { display: grid; gap: 4px; min-width: 0; font-size: 12px; color: var(--muted); }
+.nap-field input, .nap-field select {
+  width: 100%; min-width: 0; max-width: 100%; height: 32px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-2); font-size: 13px;
+}
+.nap-field input[aria-invalid=true] { border-color: var(--bad); }
+.nap-bypass { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.nap-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; margin-bottom: 10px;
+}
+.nap-toolbar .nap-field { flex: 1 1 12rem; }
+.nap-console {
+  max-height: 360px; min-height: 120px; overflow: auto; padding: 12px 14px; border-radius: 10px;
+  background: #0F172A; border: 1px solid #1E293B; color: #E2E8F0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.nap-log-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.nap-log-line.is-info { color: #BFDBFE; }
+.nap-log-line.is-warn { color: #FCD34D; }
+.nap-log-line.is-error { color: #FCA5A5; }
+.nap-console-empty { color: #94A3B8; }
+.nap-kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 0; }
+.nap-kv > div { display: grid; gap: 2px; min-width: 0; }
+.nap-kv dt { font-size: 11.5px; color: var(--muted); }
+.nap-kv dd { margin: 0; font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; }
+.nap-notes { white-space: pre-wrap; }
+.nap-skeleton { display: grid; gap: 8px; padding: 6px 0; }
+.nap-skeleton span {
+  display: block; height: 10px; border-radius: 6px;
+  background: linear-gradient(90deg, var(--surface-3) 25%, var(--track) 37%, var(--surface-3) 63%);
+  background-size: 400% 100%; animation: detail-shimmer 1.4s ease infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .nap-switch, .nap-switch::after, button.nap-tile { transition: none; }
+  .nap-skeleton span { animation: none; }
+}
+@container content (max-width: 620px) {
+  .nap-tiles, .nap-kv { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .nap-console { max-height: 300px; font-size: 11.5px; }
+  .nap-form .btn { flex: 1 1 auto; justify-content: center; }
+  .nap-field { flex: 1 1 100%; }
+}
 </style>
 </head>
 <body>
@@ -1286,6 +1417,10 @@ body.tools-open .tools-scrim { display: block; }
         <button class="menu-item" type="button" data-view="jobs" title="Scheduled Jobs">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7v5l3 2"/></svg>
           <span class="menu-text">Scheduled Jobs</span>
+        </button>
+        <button class="menu-item" type="button" data-view="napcat" title="NapCatQQ">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4v4H5zM13 4h2v2h-2zM18 4h1v2h-1zM13 9h2v2h-2zM18 9h1v2h-1zM5 13h4v4H5z"/><path d="M13 15h2v2h-2zM18 15h1v2h-1zM13 19h2v1h-2zM18 19h1v1h-1z"/></svg>
+          <span class="menu-text">NapCatQQ</span>
         </button>
       </div>
       <div class="menu-group" id="app-tools-group" hidden>
@@ -3584,13 +3719,13 @@ function detailTable(parent, section) {
     for (const column of section.columns) detailCell(add(line, 'td'), row[column.key], column);
   }
 }
-function copyText(text, button) {
+function copyText(text, button, label = '复制') {
   const finish = ok => {
     button.textContent = ok ? '已复制' : '复制失败';
     button.classList.toggle('copied', ok);
     clearTimeout(button.copyTimer);
     button.copyTimer = setTimeout(() => {
-      button.textContent = '复制';
+      button.textContent = label;
       button.classList.remove('copied');
     }, 1600);
   };
@@ -4339,7 +4474,8 @@ const viewMeta = {
   monitor:['监控中心','实时监控'], bots:['三机器人','实时监控'], diagnostics:['问题检测','实时监控'],
   hardware:['硬件与存储','实时监控'], analytics:['模型与成本','智能分析'], overview:['工作区','工作区与运维'],
   runs:['流水线','工作区与运维'], traces:['链路追踪','工作区与运维'], documents:['知识库','工作区与运维'],
-  jobs:['Scheduled Jobs','工作区与运维']
+  jobs:['Scheduled Jobs','工作区与运维'],
+  napcat:['NapCatQQ','工作区与运维']
 };
 /* ---------- route scroll memory ---------- */
 const routeScroll = new Map();
@@ -4899,6 +5035,7 @@ function closeDrawer() {
   document.querySelector('#menu-toggle').setAttribute('aria-expanded','false');
 }
 function selectView(name) {
+  napcatTeardown();
   enterRoute('view:' + name);
   closeDiagnosticDrawer({focus: false});
   closeToolsPanel();
@@ -5058,6 +5195,1295 @@ document.querySelector('#export').onclick = async event => {
     button.disabled = false;
   }
 };
+/* ---------- NapCatQQ ---------- */
+const napcatLogLimit = 800;
+const napcatDisplayLimit = 1024;
+const napcatColorEscape = /\u001b\[[0-9;]*m/g;
+const napcatLevelPrefix =
+  /^\s*(?:\[?\d{2,4}[-/:T0-9 .+Z]+\]?\s*)?(?:\[[^[\]\s]+\]\s*)*?\[?(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)(?=[\]\s:|]|$)/i;
+const napcatLevels = [['', '全部'], ['INFO', 'INFO'], ['WARN', 'WARN'], ['ERROR', 'ERROR']];
+const napcatConfigLevels = [['debug', 'debug'], ['info', 'info'], ['error', 'error']];
+const napcatBypassFlags = [
+  ['hook', 'Hook'], ['window', 'Window'], ['module', 'Module'],
+  ['process', 'Process'], ['container', 'Container'], ['js', 'JS']
+];
+const napcatState = {
+  active: false,
+  data: null,
+  loading: false,
+  error: '',
+  requires2fa: false,
+  pollTimer: 0,
+  pokeTimer: 0,
+  streamAbort: null,
+  streamTimer: 0,
+  streamAttempt: 0,
+  streaming: false,
+  streamError: '',
+  paused: false,
+  mode: 'live',
+  logFile: '',
+  logFiles: [],
+  level: '',
+  keyword: '',
+  lines: [],
+  held: [],
+  logTimer: 0,
+  autoScroll: true,
+  contacts: null,
+  contactsKind: '',
+  contactsOpen: false,
+  contactsQuery: '',
+  contactsLoading: false,
+  contactsError: '',
+  confirmRestart: false,
+  autoDraft: null,
+  configDraft: null,
+  configDirty: false,
+  feedback: {},
+  busy: {},
+  update: null,
+  updateError: '',
+  updateLoading: false,
+  updateDownloading: false,
+  nodes: {}
+};
+function napcatHeaders() {
+  return token ? {Authorization: 'Bearer ' + token} : {};
+}
+function napcatWriteReason(data) {
+  return data?.write_disabled_reason || '服务端未启用写操作。';
+}
+function napcatDisplayLine(raw) {
+  const line = String(raw).replace(napcatColorEscape, '');
+  return line.length > napcatDisplayLimit ? line.slice(0, napcatDisplayLimit) + '…' : line;
+}
+function napcatLineLevel(line) {
+  const match = napcatLevelPrefix.exec(line);
+  return match ? match[1].toUpperCase() : '';
+}
+function napcatVisibleLines() {
+  const query = napcatState.keyword.trim().toLowerCase();
+  return napcatState.lines.filter(line => {
+    if (napcatState.level && napcatLineLevel(line) !== napcatState.level) return false;
+    return !query || line.toLowerCase().includes(query);
+  });
+}
+function napcatStatusInfo(data) {
+  const status = data.login_status || {};
+  if (status.is_login) {
+    return data.account && data.account.online === false ? ['登录中', 'warn'] : ['在线', 'good'];
+  }
+  if (status.is_offline) return ['离线', 'bad'];
+  return ['待登录', 'warn'];
+}
+function napcatPhaseText(status) {
+  if (status.login_error) return '登录失败：' + status.login_error;
+  if (status.qr_login_accepted) return '已扫码，请在手机 QQ 上确认登录。';
+  const hints = {
+    qrcode_scanned: '已扫码，等待手机 QQ 确认…',
+    initializing: '正在初始化登录…',
+    reconnecting: '正在重新连接…'
+  };
+  if (status.login_phase && hints[status.login_phase]) return hints[status.login_phase];
+  return status.login_phase ? '当前阶段：' + status.login_phase : '请使用手机 QQ 扫描二维码。';
+}
+function napcatBannerHost(parent, area) {
+  const host = add(parent, 'div');
+  napcatState.nodes[area + 'Banner'] = host;
+  napcatPaintFeedback(area);
+}
+function napcatPaintFeedback(area) {
+  const host = napcatState.nodes[area + 'Banner'];
+  if (!host) return;
+  host.replaceChildren();
+  const item = napcatState.feedback[area];
+  if (!item) return;
+  const banner = add(host, 'div', undefined, 'nap-banner ' + item.tone);
+  banner.setAttribute('role', item.tone === 'bad' ? 'alert' : 'status');
+  if (item.title) add(banner, 'strong', item.title);
+  add(banner, 'p', item.text);
+}
+function napcatSetFeedback(area, tone, text, title) {
+  napcatState.feedback[area] = text ? {tone, text, title: title || ''} : null;
+  napcatPaintFeedback(area);
+}
+function napcatStopStream() {
+  if (napcatState.streamTimer) {
+    clearTimeout(napcatState.streamTimer);
+    napcatState.streamTimer = 0;
+  }
+  if (napcatState.streamAbort) {
+    napcatState.streamAbort.abort();
+    napcatState.streamAbort = null;
+  }
+  napcatState.streaming = false;
+}
+function napcatScheduleReconnect() {
+  if (napcatState.streamTimer || !napcatState.active) return;
+  const delay = Math.min(30000, 2000 * 2 ** Math.min(4, napcatState.streamAttempt));
+  napcatState.streamAttempt += 1;
+  napcatState.streamTimer = setTimeout(() => {
+    napcatState.streamTimer = 0;
+    if (napcatState.active && napcatState.mode === 'live' && !napcatState.streamAbort) {
+      napcatStartStream();
+    }
+  }, delay);
+}
+function napcatTeardown() {
+  napcatState.active = false;
+  if (napcatState.pollTimer) {
+    clearInterval(napcatState.pollTimer);
+    napcatState.pollTimer = 0;
+  }
+  if (napcatState.pokeTimer) {
+    clearTimeout(napcatState.pokeTimer);
+    napcatState.pokeTimer = 0;
+  }
+  if (napcatState.logTimer) {
+    clearTimeout(napcatState.logTimer);
+    napcatState.logTimer = 0;
+  }
+  napcatStopStream();
+  napcatState.streamAttempt = 0;
+  napcatState.nodes = {};
+  napcatState.data = null;
+  napcatState.error = '';
+  napcatState.requires2fa = false;
+  napcatState.confirmRestart = false;
+  napcatState.autoDraft = null;
+  napcatState.configDraft = null;
+  napcatState.configDirty = false;
+  napcatState.feedback = {};
+  napcatState.busy = {};
+  napcatState.contacts = null;
+  napcatState.contactsKind = '';
+  napcatState.contactsOpen = false;
+  napcatState.contactsQuery = '';
+  napcatState.contactsLoading = false;
+  napcatState.contactsError = '';
+  napcatState.lines = [];
+  napcatState.held = [];
+  napcatState.paused = false;
+  napcatState.autoScroll = true;
+  napcatState.streamError = '';
+  napcatState.update = null;
+  napcatState.updateError = '';
+  napcatState.updateLoading = false;
+  napcatState.updateDownloading = false;
+}
+function napcatPoke(delay) {
+  clearTimeout(napcatState.pokeTimer);
+  napcatState.pokeTimer = setTimeout(() => {
+    napcatState.pokeTimer = 0;
+    if (napcatState.active) napcatLoadOverview({silent: true});
+  }, delay);
+}
+function napcatSyncPolling() {
+  const data = napcatState.data;
+  const needed = Boolean(napcatState.active && data && data.authenticated &&
+    !(data.login_status && data.login_status.is_login));
+  if (needed && !napcatState.pollTimer) {
+    napcatState.pollTimer = setInterval(() => {
+      if (!napcatState.active) {
+        napcatTeardown();
+        return;
+      }
+      if (document.hidden || isEditing()) return;
+      napcatLoadOverview({silent: true});
+    }, 3000);
+  } else if (!needed && napcatState.pollTimer) {
+    clearInterval(napcatState.pollTimer);
+    napcatState.pollTimer = 0;
+  }
+}
+function napcatSyncStream() {
+  const data = napcatState.data;
+  const needed = Boolean(napcatState.active && data && data.authenticated &&
+    napcatState.mode === 'live');
+  if (needed && !napcatState.streaming && !napcatState.streamAbort && !napcatState.streamTimer) {
+    napcatStartStream();
+  } else if (!needed) {
+    napcatStopStream();
+  }
+}
+async function napcatLoadOverview({silent = false} = {}) {
+  if (!napcatState.active || napcatState.busy.overview) return;
+  napcatState.busy.overview = true;
+  if (!silent) {
+    napcatState.loading = true;
+    napcatPaintStatus();
+  }
+  try {
+    const data = await apiRequest('GET', 'napcat/overview');
+    if (!napcatState.active) return;
+    const previous = napcatState.data;
+    napcatState.data = data;
+    napcatState.error = data.error || '';
+    napcatState.loading = false;
+    napcatState.requires2fa = Boolean(data.requires_2fa);
+    if (Array.isArray(data.log_files)) napcatState.logFiles = data.log_files;
+    const structural = !previous || previous.configured !== data.configured ||
+      previous.authenticated !== data.authenticated ||
+      Boolean(previous.login_status?.is_login) !== Boolean(data.login_status?.is_login);
+    if (structural) napcatRender();
+    else {
+      napcatPaintStatus();
+      napcatPaintLogin();
+    }
+    napcatSyncPolling();
+    napcatSyncStream();
+  } catch (error) {
+    if (!napcatState.active) return;
+    napcatState.loading = false;
+    napcatState.error = error.message;
+    napcatPaintStatus();
+  } finally {
+    napcatState.busy.overview = false;
+  }
+}
+async function napcatReload() {
+  napcatState.feedback = {};
+  await napcatLoadOverview();
+  if (napcatState.active) napcatRender();
+}
+function napcatRender() {
+  napcatPaintStatus();
+  napcatPaintContacts();
+  napcatPaintLogin();
+  napcatPaintAuto();
+  napcatPaintOb11();
+  napcatPaintConfig();
+  napcatPaintLogs();
+  napcatPaintUpdate();
+}
+function napcatPaintStatus() {
+  const host = napcatState.nodes.statusHost;
+  if (!host) return;
+  host.replaceChildren();
+  const data = napcatState.data;
+  if (!data) {
+    const card = panel(host, 'NapCatQQ', 'panel', napcatState.error ? '读取失败' : '加载中…');
+    if (napcatState.error) {
+      napcatBannerHost(card, 'hero');
+      napcatSetFeedback('hero', 'bad', napcatState.error);
+      const again = add(card, 'button', '重试', 'btn');
+      again.type = 'button';
+      again.onclick = () => napcatReload();
+    } else {
+      const skeleton = add(card, 'div', undefined, 'nap-skeleton');
+      add(skeleton, 'span');
+      add(skeleton, 'span').style.width = '62%';
+      add(skeleton, 'span').style.width = '40%';
+    }
+    return;
+  }
+  if (!data.configured) {
+    napcatPaintSetup(host, data);
+    return;
+  }
+  if (!data.authenticated) {
+    napcatPaintAuth(host, data);
+    return;
+  }
+  napcatPaintHero(host, data);
+}
+function napcatPaintSetup(host, data) {
+  const card = panel(host, 'NapCatQQ 尚未配置', 'panel', '服务端设置环境变量后刷新本页即可启用 NapCatQQ 管理');
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'hero');
+  if (data.error) napcatSetFeedback('hero', 'bad', data.error);
+  add(body, 'p', 'Dashboard 需要知道 NapCat WebUI 的地址才能代为管理，请在服务端设置以下任意一项：', 'nap-note');
+  for (const [name, description] of [
+    ['XCLAW_DASHBOARD_NAPCAT_URL', 'NapCat WebUI 地址，例如 http://127.0.0.1:6099'],
+    ['XCLAW_ONEBOT_WS_URL', 'OneBot WebSocket 地址；主机为回环或内网地址时会自动推导 WebUI 地址']
+  ]) {
+    const block = add(body, 'div', undefined, 'nap-block');
+    add(block, 'code', name, 'nap-code');
+    add(block, 'span', description, 'nap-note');
+  }
+  add(body, 'p', '可选：设置 XCLAW_DASHBOARD_NAPCAT_TOKEN 后，Dashboard 可自动登录 NapCat WebUI，无需手动输入 Token。',
+    'nap-note');
+}
+function napcatPaintAuth(host, data) {
+  const card = panel(host, 'NapCat WebUI 登录', 'panel', '登录后可管理 QQ 登录、OneBot 连接、运行配置与日志');
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'auth');
+  if (data.error) napcatSetFeedback('auth', 'warn', data.error, '部分状态读取失败');
+  if (!data.write_available) {
+    const blocked = add(body, 'div', undefined, 'nap-banner warn');
+    add(blocked, 'strong', '写操作不可用');
+    add(blocked, 'p', napcatWriteReason(data));
+  }
+  const onlyTotp = Boolean(data.server_token_configured && napcatState.requires2fa);
+  if (onlyTotp) add(body, 'p', '服务端已配置固定 Token，仅需输入 6 位动态验证码。', 'nap-note');
+  else if (data.server_token_configured) add(body, 'p', '服务端已配置固定 Token，可留空直接登录。', 'nap-note');
+  const form = add(body, 'form', undefined, 'nap-form');
+  let tokenInput = null;
+  if (!onlyTotp) {
+    const field = add(form, 'label', 'NapCat Token', 'nap-field');
+    tokenInput = add(field, 'input');
+    tokenInput.type = 'password';
+    tokenInput.autocomplete = 'off';
+    tokenInput.placeholder = data.server_token_configured ? '可留空' : '必填';
+  }
+  const totpField = add(form, 'label', '2FA 验证码', 'nap-field');
+  const totpInput = add(totpField, 'input');
+  totpInput.type = 'text';
+  totpInput.inputMode = 'numeric';
+  totpInput.autocomplete = 'one-time-code';
+  totpInput.placeholder = '6 位数字';
+  totpInput.maxLength = 6;
+  const submit = add(form, 'button', '登录', 'btn primary');
+  submit.type = 'submit';
+  submit.disabled = !data.write_available || Boolean(napcatState.busy.auth);
+  form.onsubmit = event => {
+    event.preventDefault();
+    napcatAuthenticate(tokenInput ? tokenInput.value.trim() : '', totpInput.value.trim());
+  };
+}
+async function napcatAuthenticate(tokenValue, totp) {
+  if (napcatState.busy.auth) return;
+  napcatState.busy.auth = true;
+  napcatSetFeedback('auth', 'info', '正在登录 NapCat WebUI…');
+  try {
+    const result = await apiRequest('POST', 'napcat/auth', {token: tokenValue, totp_code: totp});
+    if (!napcatState.active) return;
+    napcatState.requires2fa = Boolean(result?.requires_2fa);
+    if (result?.authenticated) {
+      napcatSetFeedback('auth', 'good', '登录成功。');
+      await napcatReload();
+      return;
+    }
+    napcatSetFeedback('auth', napcatState.requires2fa ? 'warn' : 'bad',
+      result?.message || '登录失败，请检查 Token 或验证码。');
+  } catch (error) {
+    napcatSetFeedback('auth', 'bad', error.message);
+  } finally {
+    napcatState.busy.auth = false;
+    if (napcatState.active && !(napcatState.data && napcatState.data.authenticated)) napcatPaintStatus();
+  }
+}
+function napcatPaintHero(host, data) {
+  const card = panel(host, '账号与状态', 'panel', 'NapCat WebUI 已连接');
+  const headActions = add(card.head, 'div', undefined, 'nap-actions');
+  const refresh = add(headActions, 'button', '刷新状态', 'btn');
+  refresh.type = 'button';
+  refresh.disabled = Boolean(napcatState.busy.overview);
+  refresh.onclick = () => napcatReload();
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'hero');
+  const [statusLabel, statusTone] = napcatStatusInfo(data);
+  const identity = add(body, 'div', undefined, 'nap-identity');
+  const chips = add(identity, 'div', undefined, 'nap-chips');
+  pill(chips, statusLabel, statusTone, true);
+  if (data.napcat_version) pill(chips, 'NapCat ' + data.napcat_version, 'plain');
+  if (data.qq_version) pill(chips, 'QQ ' + data.qq_version, 'plain');
+  const account = data.account;
+  add(identity, 'strong', account?.nick || (account?.uin ? 'QQ ' + account.uin : '尚未登录 QQ'), 'nap-name');
+  const uinRow = add(identity, 'div', undefined, 'nap-uin');
+  add(uinRow, 'span', account?.uin ? 'QQ ' + account.uin : '未获取到 QQ 号', 'nap-uin-text');
+  if (account?.uin) {
+    const copy = add(uinRow, 'button', '复制', 'btn compact');
+    copy.type = 'button';
+    copy.onclick = () => copyText(String(account.uin), copy);
+  }
+  const actions = add(body, 'div', undefined, 'nap-actions');
+  const restart = add(actions, 'button', '重启 NapCat', 'btn');
+  restart.type = 'button';
+  restart.disabled = !data.write_available || Boolean(napcatState.busy.restart);
+  restart.onclick = () => {
+    napcatState.confirmRestart = true;
+    napcatPaintStatus();
+  };
+  const logout = add(actions, 'button', '退出 NapCat 会话', 'btn');
+  logout.type = 'button';
+  logout.disabled = !data.write_available || Boolean(napcatState.busy.logout);
+  logout.onclick = () => napcatLogout();
+  if (!data.write_available) add(body, 'p', '写操作不可用：' + napcatWriteReason(data), 'nap-note');
+  if (napcatState.confirmRestart) {
+    const confirm = add(body, 'div', undefined, 'ctrl-confirm');
+    add(confirm, 'span', '确认重启 NapCat？QQ 连接会短暂断开。');
+    const yes = add(confirm, 'button', '确认重启', 'btn primary compact');
+    yes.type = 'button';
+    yes.disabled = Boolean(napcatState.busy.restart);
+    yes.onclick = () => napcatRestart();
+    const no = add(confirm, 'button', '取消', 'btn compact');
+    no.type = 'button';
+    no.onclick = () => {
+      napcatState.confirmRestart = false;
+      napcatPaintStatus();
+    };
+  }
+  const counts = [['friends', '好友', data.friend_count], ['groups', '群聊', data.group_count]]
+    .filter(([, , count]) => count !== null && count !== undefined);
+  if (counts.length) {
+    const tiles = add(body, 'div', undefined, 'nap-tiles');
+    for (const [kind, label, count] of counts) {
+      const open = napcatState.contactsOpen && napcatState.contactsKind === kind;
+      const tile = add(tiles, 'button', undefined, 'nap-tile');
+      tile.type = 'button';
+      tile.setAttribute('aria-pressed', String(open));
+      add(tile, 'span', label, 'nap-tile-label');
+      add(tile, 'strong', num(count), 'nap-tile-value');
+      add(tile, 'span', open ? '收起列表' : '查看列表', 'nap-tile-hint');
+      tile.onclick = () => napcatToggleContacts(kind);
+    }
+  }
+  if (data.error) add(body, 'p', '部分信息读取失败：' + data.error, 'nap-note');
+}
+async function napcatRestart() {
+  if (napcatState.busy.restart) return;
+  napcatState.busy.restart = true;
+  napcatState.confirmRestart = false;
+  napcatSetFeedback('hero', 'info', '正在发送重启指令…');
+  napcatPaintStatus();
+  try {
+    const result = await apiRequest('POST', 'napcat/restart');
+    napcatSetFeedback('hero', 'good', result?.summary || '已发送 NapCat 重启指令。');
+  } catch (error) {
+    napcatSetFeedback('hero', 'bad', error.message);
+  } finally {
+    napcatState.busy.restart = false;
+    if (napcatState.active) {
+      napcatPaintStatus();
+      napcatPoke(2500);
+    }
+  }
+}
+async function napcatLogout() {
+  if (napcatState.busy.logout) return;
+  napcatState.busy.logout = true;
+  napcatSetFeedback('hero', 'info', '正在退出 NapCat 会话…');
+  napcatPaintStatus();
+  try {
+    await apiRequest('POST', 'napcat/logout');
+    napcatState.busy.logout = false;
+    napcatStopStream();
+    await napcatReload();
+  } catch (error) {
+    napcatSetFeedback('hero', 'bad', error.message);
+    napcatState.busy.logout = false;
+    if (napcatState.active) napcatPaintStatus();
+  }
+}
+function napcatToggleContacts(kind) {
+  if (napcatState.contactsOpen && napcatState.contactsKind === kind) {
+    napcatState.contactsOpen = false;
+    napcatPaintContacts();
+    napcatPaintStatus();
+    return;
+  }
+  napcatState.contactsOpen = true;
+  napcatState.contactsKind = kind;
+  napcatState.contactsQuery = '';
+  napcatState.contacts = null;
+  napcatState.contactsError = '';
+  napcatState.contactsLoading = true;
+  napcatPaintStatus();
+  napcatPaintContacts();
+  napcatLoadContacts(kind);
+}
+async function napcatLoadContacts(kind) {
+  try {
+    const result = await apiRequest('GET', 'napcat/contacts?kind=' + kind);
+    if (!napcatState.active || napcatState.contactsKind !== kind) return;
+    napcatState.contacts = Array.isArray(result?.items) ? result.items : [];
+  } catch (error) {
+    if (!napcatState.active || napcatState.contactsKind !== kind) return;
+    napcatState.contactsError = error.message;
+  } finally {
+    napcatState.contactsLoading = false;
+    if (napcatState.active) napcatPaintContacts();
+  }
+}
+function napcatPaintContacts() {
+  const host = napcatState.nodes.contactsHost;
+  if (!host) return;
+  host.replaceChildren();
+  if (!napcatState.contactsOpen) return;
+  const isFriends = napcatState.contactsKind === 'friends';
+  const card = panel(host, isFriends ? '好友列表' : '群聊列表', 'panel');
+  const close = add(card.head, 'button', '收起', 'btn compact');
+  close.type = 'button';
+  close.onclick = () => {
+    napcatState.contactsOpen = false;
+    napcatPaintContacts();
+    napcatPaintStatus();
+  };
+  const field = add(card, 'label', '搜索', 'nap-field');
+  const input = add(field, 'input');
+  input.type = 'search';
+  input.placeholder = '按 ID、名称或备注搜索';
+  input.value = napcatState.contactsQuery;
+  const rows = add(card, 'div', undefined, 'nap-rows');
+  const renderRows = () => {
+    rows.replaceChildren();
+    if (napcatState.contactsLoading) {
+      add(rows, 'p', '正在加载联系人…', 'nap-note');
+      return;
+    }
+    if (napcatState.contactsError) {
+      add(rows, 'p', napcatState.contactsError, 'nap-error');
+      return;
+    }
+    const query = napcatState.contactsQuery.trim().toLowerCase();
+    const items = (napcatState.contacts || []).filter(item => !query || [item.id, item.name, item.subtitle]
+      .some(value => String(value ?? '').toLowerCase().includes(query)));
+    if (!items.length) {
+      add(rows, 'p', query ? '没有匹配的联系人。' : '暂无联系人。', 'nap-empty');
+      return;
+    }
+    const shown = items.slice(0, 300);
+    for (const item of shown) {
+      const row = add(rows, 'div', undefined, 'nap-row');
+      const main = add(row, 'div', undefined, 'nap-row-main');
+      add(main, 'strong', display(item.name), 'nap-row-title');
+      add(main, 'span', [item.subtitle, 'ID ' + item.id].filter(Boolean).join(' · '), 'nap-row-sub');
+      const copy = add(row, 'button', '复制 ID', 'btn compact');
+      copy.type = 'button';
+      copy.onclick = () => copyText(String(item.id), copy, '复制 ID');
+    }
+    if (items.length > shown.length) {
+      add(rows, 'p', '仅显示前 ' + num(shown.length) + ' 项，共 ' + num(items.length) + ' 项。', 'nap-note');
+    }
+  };
+  input.oninput = () => {
+    napcatState.contactsQuery = input.value;
+    renderRows();
+  };
+  renderRows();
+}
+function napcatPaintLogin() {
+  const host = napcatState.nodes.loginHost;
+  if (!host) return;
+  host.replaceChildren();
+  const data = napcatState.data;
+  if (!data || !data.authenticated) return;
+  const status = data.login_status || {};
+  if (status.is_login) return;
+  const card = panel(host, 'QQ 登录', 'panel', '扫码或使用已登录过的 QQ 号快捷登录');
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'login');
+  const qr = add(body, 'div', undefined, 'nap-qr');
+  if (status.qrcode_data_url) {
+    const image = add(qr, 'img');
+    image.src = status.qrcode_data_url;
+    image.alt = 'NapCat QQ 登录二维码';
+  } else {
+    add(qr, 'p', '暂未获取到二维码，可点击「刷新二维码」重新获取。', 'nap-qr-hint');
+  }
+  add(qr, 'p', napcatPhaseText(status), 'nap-qr-hint');
+  const actions = add(body, 'div', undefined, 'nap-actions');
+  const refresh = add(actions, 'button', '刷新二维码', 'btn primary');
+  refresh.type = 'button';
+  refresh.disabled = !data.write_available || Boolean(napcatState.busy.qr);
+  refresh.onclick = () => napcatRefreshQr();
+  const download = add(actions, 'button', '下载二维码', 'btn');
+  download.type = 'button';
+  download.disabled = !status.qrcode_data_url;
+  download.onclick = () => napcatDownloadDataUrl(status.qrcode_data_url, 'napcat-qq-qr.png');
+  if (!data.write_available) add(body, 'p', '写操作不可用：' + napcatWriteReason(data), 'nap-note');
+  const quick = data.quick_accounts || [];
+  if (quick.length) {
+    const block = add(body, 'div', undefined, 'nap-block');
+    add(block, 'h4', '快捷登录', 'nap-block-title');
+    const rows = add(block, 'div', undefined, 'nap-rows');
+    for (const item of quick) {
+      const row = add(rows, 'div', undefined, 'nap-row');
+      const main = add(row, 'div', undefined, 'nap-row-main');
+      add(main, 'strong', item.nick || 'QQ ' + item.uin, 'nap-row-title');
+      add(main, 'span', 'QQ ' + item.uin, 'nap-row-sub');
+      const button = add(row, 'button', '一键登录', 'btn compact primary');
+      button.type = 'button';
+      button.disabled = !data.write_available || Boolean(napcatState.busy.quick);
+      button.onclick = () => napcatQuickLogin(String(item.uin));
+    }
+  }
+}
+async function napcatRefreshQr() {
+  if (napcatState.busy.qr) return;
+  napcatState.busy.qr = true;
+  napcatSetFeedback('login', 'info', '正在刷新二维码…');
+  try {
+    const result = await apiRequest('POST', 'napcat/qr/refresh');
+    if (!napcatState.active) return;
+    const status = napcatState.data.login_status || {};
+    napcatState.data.login_status = {
+      ...status,
+      qrcode_url: result?.qrcode_url || '',
+      qrcode_data_url: result?.qrcode_data_url || ''
+    };
+    napcatSetFeedback('login', 'good',
+      result?.restarting ? '二维码已刷新，登录流程正在重启。' : '二维码已刷新。');
+  } catch (error) {
+    napcatSetFeedback('login', 'bad', error.message);
+  } finally {
+    napcatState.busy.qr = false;
+    if (napcatState.active) napcatPaintLogin();
+  }
+}
+async function napcatQuickLogin(uin) {
+  if (napcatState.busy.quick) return;
+  napcatState.busy.quick = true;
+  napcatSetFeedback('login', 'info', '正在发起快捷登录…');
+  try {
+    await apiRequest('POST', 'napcat/quick-login', {uin});
+    napcatSetFeedback('login', 'good', '已发起 QQ ' + uin + ' 的快捷登录，请稍候…');
+  } catch (error) {
+    napcatSetFeedback('login', 'bad', error.message);
+  } finally {
+    napcatState.busy.quick = false;
+    if (napcatState.active) {
+      napcatPaintLogin();
+      napcatPoke(2000);
+    }
+  }
+}
+function napcatDownloadDataUrl(dataUrl, filename) {
+  if (!dataUrl) return;
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return;
+  const type = /image\/png/i.test(dataUrl.slice(0, comma)) ? 'image/png' : 'application/octet-stream';
+  const binary = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  const url = URL.createObjectURL(new Blob([bytes], {type}));
+  const anchor = add(document.body, 'a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function napcatPaintAuto() {
+  const host = napcatState.nodes.autoHost;
+  if (!host) return;
+  host.replaceChildren();
+  const data = napcatState.data;
+  if (!data || !data.authenticated) return;
+  const card = panel(host, '自动登录 QQ', 'panel', '设置后 NapCat 启动时会自动登录该 QQ 号');
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'auto');
+  add(body, 'p', '当前自动登录：' + (data.auto_login_uin ? 'QQ ' + data.auto_login_uin : '未设置'), 'nap-note');
+  const form = add(body, 'form', undefined, 'nap-form');
+  const field = add(form, 'label', 'QQ 号', 'nap-field');
+  const input = add(field, 'input');
+  input.type = 'text';
+  input.inputMode = 'numeric';
+  input.autocomplete = 'off';
+  input.placeholder = '5–20 位数字';
+  input.value = napcatState.autoDraft ?? data.auto_login_uin ?? '';
+  input.disabled = !data.write_available || Boolean(napcatState.busy.auto);
+  input.oninput = () => {
+    napcatState.autoDraft = input.value;
+    input.setAttribute('aria-invalid', 'false');
+  };
+  const save = add(form, 'button', '保存自动登录', 'btn primary');
+  save.type = 'submit';
+  save.disabled = !data.write_available || Boolean(napcatState.busy.auto);
+  const clear = add(form, 'button', '清除', 'btn');
+  clear.type = 'button';
+  clear.disabled = !data.write_available || Boolean(napcatState.busy.auto) || !data.auto_login_uin;
+  form.onsubmit = event => {
+    event.preventDefault();
+    napcatSaveAuto(input.value.trim(), input);
+  };
+  clear.onclick = () => napcatSaveAuto('', input);
+  if (!data.write_available) add(body, 'p', '写操作不可用：' + napcatWriteReason(data), 'nap-note');
+}
+async function napcatSaveAuto(uin, input) {
+  if (napcatState.busy.auto) return;
+  if (uin && !/^[1-9][0-9]{4,19}$/.test(uin)) {
+    if (input) input.setAttribute('aria-invalid', 'true');
+    napcatSetFeedback('auto', 'bad', '请输入 5–20 位数字 QQ 号，且首位不能为 0。');
+    return;
+  }
+  napcatState.busy.auto = true;
+  napcatSetFeedback('auto', 'info', '正在保存自动登录设置…');
+  try {
+    await apiRequest('POST', 'napcat/auto-login', {uin});
+    if (!napcatState.active) return;
+    napcatState.data.auto_login_uin = uin;
+    napcatState.autoDraft = null;
+    napcatSetFeedback('auto', 'good', uin ? '已设置自动登录 QQ ' + uin + '。' : '已清除自动登录设置。');
+  } catch (error) {
+    napcatSetFeedback('auto', 'bad', error.message);
+  } finally {
+    napcatState.busy.auto = false;
+    if (napcatState.active) napcatPaintAuto();
+  }
+}
+function napcatPaintOb11() {
+  const host = napcatState.nodes.ob11Host;
+  if (!host) return;
+  host.replaceChildren();
+  const data = napcatState.data;
+  if (!data || !data.authenticated) return;
+  const endpoints = data.ob11_endpoints || [];
+  const card = panel(host, 'OneBot 11 网络连接', 'panel', '管理 NapCat 的 OneBot 11 连接，令牌仅显示是否已配置');
+  napcatBannerHost(card, 'ob11');
+  if (!endpoints.length) {
+    add(card, 'p', '当前没有配置 OneBot 11 连接。', 'nap-empty');
+    return;
+  }
+  const rows = add(card, 'div', undefined, 'nap-rows');
+  for (const item of endpoints) {
+    const key = item.bucket + ':' + item.index;
+    const row = add(rows, 'div', undefined, 'nap-row');
+    const main = add(row, 'div', undefined, 'nap-row-main');
+    const chips = add(main, 'div', undefined, 'nap-chips');
+    pill(chips, item.type_label || item.bucket, 'info');
+    pill(chips, item.enabled ? '已启用' : '已停用', item.enabled ? 'good' : 'neutral', true);
+    if (item.has_token) pill(chips, '已配置 Token（已隐藏）', 'plain');
+    add(main, 'strong', item.name || '未命名连接', 'nap-row-title');
+    add(main, 'span', item.endpoint || blank, 'nap-row-sub');
+    const facts = [
+      item.message_format ? '消息格式 ' + item.message_format : '',
+      Number.isFinite(item.heart_interval_ms) && item.heart_interval_ms > 0 ?
+        '心跳 ' + num(item.heart_interval_ms) + ' ms' : ''
+    ].filter(Boolean).join(' · ');
+    if (facts) add(main, 'span', facts, 'nap-row-sub');
+    const side = add(row, 'div', undefined, 'nap-row-side');
+    const toggle = add(side, 'div', undefined, 'nap-toggle');
+    add(toggle, 'span', item.enabled ? '已启用' : '已停用', 'nap-toggle-text');
+    const control = add(toggle, 'button', undefined, 'nap-switch');
+    control.type = 'button';
+    control.setAttribute('role', 'switch');
+    control.setAttribute('aria-checked', String(Boolean(item.enabled)));
+    control.setAttribute('aria-label', (item.name || item.type_label || 'OneBot 连接') + ' 启用开关');
+    control.disabled = !data.write_available || Boolean(napcatState.busy['ob11:' + key]);
+    control.onclick = () => napcatToggleOb11(item, key);
+  }
+  if (!data.write_available) add(card, 'p', '写操作不可用：' + napcatWriteReason(data), 'nap-note');
+}
+async function napcatToggleOb11(item, key) {
+  const lock = 'ob11:' + key;
+  if (napcatState.busy[lock]) return;
+  napcatState.busy[lock] = true;
+  napcatSetFeedback('ob11', 'info', '正在更新连接状态…');
+  try {
+    const result = await apiRequest('POST', 'napcat/ob11/toggle', {
+      bucket: item.bucket, index: item.index, enabled: !item.enabled
+    });
+    if (!napcatState.active) return;
+    if (Array.isArray(result?.ob11_endpoints)) napcatState.data.ob11_endpoints = result.ob11_endpoints;
+    napcatSetFeedback('ob11', 'good', (item.name || item.type_label || '连接') +
+      (item.enabled ? ' 已停用。' : ' 已启用。'));
+  } catch (error) {
+    napcatSetFeedback('ob11', 'bad', error.message);
+  } finally {
+    napcatState.busy[lock] = false;
+    if (napcatState.active) napcatPaintOb11();
+  }
+}
+function napcatPaintConfig() {
+  const host = napcatState.nodes.configHost;
+  if (!host) return;
+  host.replaceChildren();
+  const data = napcatState.data;
+  if (!data || !data.authenticated) return;
+  const config = data.runtime_config;
+  const card = panel(host, '运行配置与 Bypass', 'panel', '调整 NapCat 日志输出与查看 Bypass 状态');
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'config');
+  if (!config) {
+    add(body, 'p', '无法读取 NapCat 运行配置。', 'nap-empty');
+    return;
+  }
+  const bypass = config.bypass || {};
+  const flags = add(body, 'div', undefined, 'nap-block');
+  add(flags, 'h4', 'Bypass 状态', 'nap-block-title');
+  const pills = add(flags, 'div', undefined, 'nap-bypass');
+  for (const [key, label] of napcatBypassFlags) {
+    pill(pills, label + ' · ' + (bypass[key] ? '已开启' : '未开启'), bypass[key] ? 'good' : 'neutral', true);
+  }
+  const draft = napcatState.configDraft || config;
+  const levelValid = napcatConfigLevels.some(([value]) => value === draft.console_log_level);
+  const controls = add(body, 'div', undefined, 'nap-block');
+  add(controls, 'h4', '日志输出', 'nap-block-title');
+  const levelRow = add(controls, 'div', undefined, 'nap-toolbar');
+  add(levelRow, 'span', '控制台日志级别', 'nap-note');
+  const segments = add(levelRow, 'div', undefined, 'ctrl-segments');
+  for (const [value, label] of napcatConfigLevels) {
+    const button = add(segments, 'button', label);
+    button.type = 'button';
+    button.disabled = !data.write_available || Boolean(napcatState.busy.config);
+    button.setAttribute('aria-pressed', String(draft.console_log_level === value));
+    button.onclick = () => {
+      napcatState.configDraft = {...draft, console_log_level: value};
+      napcatState.configDirty = true;
+      napcatPaintConfig();
+    };
+  }
+  const check = add(controls, 'label', undefined, 'ctrl-check');
+  const box = add(check, 'input');
+  box.type = 'checkbox';
+  box.checked = Boolean(draft.file_log);
+  box.disabled = !data.write_available || Boolean(napcatState.busy.config);
+  add(check, 'span', '写入文件日志');
+  box.onchange = () => {
+    napcatState.configDraft = {...draft, file_log: box.checked};
+    napcatState.configDirty = true;
+    napcatSyncConfigHint();
+  };
+  const hint = add(body, 'p', '', 'nap-note');
+  napcatState.nodes.configHint = hint;
+  napcatState.nodes.configLevelValid = levelValid;
+  const actions = add(body, 'div', undefined, 'nap-actions');
+  const save = add(actions, 'button', '保存配置', 'btn primary');
+  save.type = 'button';
+  save.onclick = () => napcatSaveConfig();
+  const reset = add(actions, 'button', '放弃修改', 'btn');
+  reset.type = 'button';
+  reset.onclick = () => {
+    napcatState.configDraft = null;
+    napcatState.configDirty = false;
+    napcatPaintConfig();
+  };
+  napcatState.nodes.configSave = save;
+  napcatState.nodes.configReset = reset;
+  napcatSyncConfigHint();
+  if (!levelValid) add(body, 'p', '当前控制台日志级别未知，请重新选择后再保存。', 'nap-note');
+  if (!data.write_available) add(body, 'p', '写操作不可用：' + napcatWriteReason(data), 'nap-note');
+}
+function napcatSyncConfigHint() {
+  const hint = napcatState.nodes.configHint;
+  if (hint) hint.textContent = napcatState.configDirty ? '有未保存的修改。' : '当前配置与 NapCat 一致。';
+  const data = napcatState.data;
+  const writable = Boolean(data && data.write_available) && !napcatState.busy.config;
+  const save = napcatState.nodes.configSave;
+  if (save) {
+    save.disabled = !writable || !napcatState.configDirty || !napcatState.nodes.configLevelValid;
+  }
+  const reset = napcatState.nodes.configReset;
+  if (reset) reset.disabled = !napcatState.configDirty || Boolean(napcatState.busy.config);
+}
+async function napcatSaveConfig() {
+  const draft = napcatState.configDraft;
+  if (!draft || napcatState.busy.config) return;
+  napcatState.busy.config = true;
+  napcatSetFeedback('config', 'info', '正在保存运行配置…');
+  try {
+    const result = await apiRequest('POST', 'napcat/config', {
+      file_log: Boolean(draft.file_log), console_log_level: draft.console_log_level
+    });
+    if (!napcatState.active) return;
+    if (result?.runtime_config) napcatState.data.runtime_config = result.runtime_config;
+    napcatState.configDraft = null;
+    napcatState.configDirty = false;
+    napcatSetFeedback('config', 'good', '运行配置已保存。');
+  } catch (error) {
+    napcatSetFeedback('config', 'bad', error.message);
+  } finally {
+    napcatState.busy.config = false;
+    if (napcatState.active) napcatPaintConfig();
+  }
+}
+function napcatScheduleLogPaint() {
+  if (napcatState.logTimer) return;
+  napcatState.logTimer = setTimeout(() => {
+    napcatState.logTimer = 0;
+    napcatRenderLog();
+  }, 120);
+}
+function napcatRenderLog() {
+  const consoleNode = napcatState.nodes.console;
+  if (!consoleNode || !consoleNode.isConnected) return;
+  const visible = napcatVisibleLines();
+  const fragment = document.createDocumentFragment();
+  for (const line of visible) {
+    const node = add(fragment, 'div', line, 'nap-log-line');
+    const level = napcatLineLevel(line);
+    if (level === 'ERROR' || level === 'FATAL') node.classList.add('is-error');
+    else if (level === 'WARN') node.classList.add('is-warn');
+    else if (level === 'INFO') node.classList.add('is-info');
+  }
+  if (!visible.length) add(fragment, 'p', '暂无日志。', 'nap-console-empty');
+  consoleNode.replaceChildren(fragment);
+  if (napcatState.autoScroll && !napcatState.paused) consoleNode.scrollTop = consoleNode.scrollHeight;
+  const count = napcatState.nodes.logCount;
+  if (count) count.textContent = '显示 ' + num(visible.length) + ' / ' + num(napcatState.lines.length) + ' 行';
+  napcatSyncLogStatus();
+}
+function napcatSyncLogStatus() {
+  const note = napcatState.nodes.streamNote;
+  if (note) {
+    let text;
+    if (napcatState.mode === 'live') {
+      if (!napcatState.data?.authenticated) text = '登录 NapCat WebUI 后可查看实时日志。';
+      else if (napcatState.streamError) {
+        text = '实时日志中断：' + napcatState.streamError +
+          (napcatState.streamTimer ? '（正在自动重连）' : '');
+      } else if (napcatState.streamTimer) text = '实时日志已断开，正在自动重连…';
+      else if (!napcatState.streaming) text = '实时日志未连接。';
+      else if (napcatState.paused) text = '已暂停 · 暂存 ' + num(napcatState.held.length) + ' 行';
+      else text = '实时日志已连接。';
+    } else {
+      text = napcatState.logFile ? '当前文件：' + napcatState.logFile : '请选择日志文件。';
+    }
+    note.textContent = text;
+  }
+  const pause = napcatState.nodes.pauseButton;
+  if (pause) {
+    pause.textContent = napcatState.paused ? '继续' : '暂停';
+    pause.setAttribute('aria-pressed', String(napcatState.paused));
+  }
+  for (const [level, button] of napcatState.nodes.levelButtons || []) {
+    button.setAttribute('aria-pressed', String(napcatState.level === level));
+  }
+}
+function napcatPushLine(text) {
+  if (!text) return;
+  if (napcatState.paused) {
+    napcatState.held.push(text);
+    if (napcatState.held.length > napcatLogLimit) {
+      napcatState.held.splice(0, napcatState.held.length - napcatLogLimit);
+    }
+    if (napcatState.held.length === 1 || napcatState.held.length % 25 === 0) napcatSyncLogStatus();
+    return;
+  }
+  napcatState.lines.push(text);
+  if (napcatState.lines.length > napcatLogLimit) {
+    napcatState.lines.splice(0, napcatState.lines.length - napcatLogLimit);
+  }
+  napcatScheduleLogPaint();
+}
+function napcatPushStreamLine(raw) {
+  const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+  if (!line.startsWith('data:')) return;
+  napcatPushLine(napcatDisplayLine(line.slice(5).replace(/^ /, '')));
+}
+async function napcatStartStream() {
+  napcatStopStream();
+  if (!napcatState.active || !napcatState.data?.authenticated || napcatState.mode !== 'live') return;
+  const controller = new AbortController();
+  napcatState.streamAbort = controller;
+  napcatState.streaming = true;
+  napcatState.streamError = '';
+  napcatSyncLogStatus();
+  let received = false;
+  let fatal = false;
+  try {
+    const response = await fetch('/api/napcat/logs/stream', {
+      headers: napcatHeaders(), signal: controller.signal, cache: 'no-store'
+    });
+    syncProxyAuth(response);
+    if (!response.ok) {
+      fatal = [401, 403, 409].includes(response.status);
+      throw new Error(describeApiError(await response.json().catch(() => null), response.status));
+    }
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      fatal = true;
+      throw new Error('当前浏览器不支持实时日志流。');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      received = true;
+      buffer += decoder.decode(value, {stream: true});
+      let index;
+      while ((index = buffer.indexOf('\n')) !== -1) {
+        napcatPushStreamLine(buffer.slice(0, index));
+        buffer = buffer.slice(index + 1);
+      }
+      if (buffer.length > 65536) buffer = '';
+    }
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    napcatState.streamError = error.message || '实时日志连接中断。';
+  } finally {
+    const current = napcatState.streamAbort === controller;
+    if (current) {
+      napcatState.streamAbort = null;
+      napcatState.streaming = false;
+    }
+    if (received) napcatState.streamAttempt = 0;
+    if (napcatState.active && current) {
+      napcatSyncLogStatus();
+      if (!controller.signal.aborted && !fatal && napcatState.mode === 'live') napcatScheduleReconnect();
+    }
+  }
+}
+async function napcatLoadLogFiles() {
+  if (napcatState.busy.logFiles) return;
+  napcatState.busy.logFiles = true;
+  try {
+    const result = await apiRequest('GET', 'napcat/logs/list');
+    if (!napcatState.active) return;
+    napcatState.logFiles = Array.isArray(result?.files) ? result.files : [];
+    napcatSetFeedback('logs', 'good', '日志列表已刷新，共 ' + num(napcatState.logFiles.length) + ' 个文件。');
+  } catch (error) {
+    napcatSetFeedback('logs', 'bad', error.message);
+  } finally {
+    napcatState.busy.logFiles = false;
+    if (napcatState.active) napcatPaintLogs();
+  }
+}
+async function napcatLoadHistory() {
+  if (!napcatState.logFile || napcatState.busy.history) return;
+  napcatState.busy.history = true;
+  napcatSetFeedback('logs', 'info', '正在加载日志文件…');
+  try {
+    const result = await apiRequest('GET', 'napcat/logs/content?id=' + encoded(napcatState.logFile));
+    if (!napcatState.active) return;
+    const lines = Array.isArray(result?.lines) ? result.lines : [];
+    napcatState.lines = lines.map(napcatDisplayLine).slice(-napcatLogLimit);
+    napcatState.autoScroll = true;
+    napcatSetFeedback('logs', 'good', '已加载 ' + num(napcatState.lines.length) + ' 行日志。');
+  } catch (error) {
+    napcatSetFeedback('logs', 'bad', error.message);
+  } finally {
+    napcatState.busy.history = false;
+    if (napcatState.active) napcatRenderLog();
+  }
+}
+function napcatSetLogMode(mode) {
+  if (napcatState.mode === mode) return;
+  napcatState.mode = mode;
+  napcatState.lines = [];
+  napcatState.held = [];
+  napcatState.paused = false;
+  napcatState.autoScroll = true;
+  napcatState.streamError = '';
+  if (mode === 'live') {
+    napcatPaintLogs();
+    napcatSyncStream();
+    return;
+  }
+  napcatStopStream();
+  if (!napcatState.logFiles.includes(napcatState.logFile)) {
+    napcatState.logFile = napcatState.logFiles[0] || '';
+  }
+  napcatPaintLogs();
+  if (napcatState.logFile) napcatLoadHistory();
+}
+function napcatPaintLogs() {
+  const host = napcatState.nodes.logsHost;
+  if (!host) return;
+  host.replaceChildren();
+  const data = napcatState.data;
+  if (!data || !data.authenticated) return;
+  const card = panel(host, 'NapCat 日志中心', 'panel', '实时日志通过 SSE 推送，历史日志按文件查看');
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'logs');
+  const modes = add(body, 'div', undefined, 'nap-toolbar');
+  const segments = add(modes, 'div', undefined, 'ctrl-segments');
+  for (const [value, label] of [['live', '实时日志'], ['history', '历史日志']]) {
+    const button = add(segments, 'button', label);
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(napcatState.mode === value));
+    button.onclick = () => napcatSetLogMode(value);
+  }
+  const note = add(modes, 'span', '', 'nap-note');
+  napcatState.nodes.streamNote = note;
+  if (napcatState.mode === 'history') {
+    const row = add(body, 'div', undefined, 'nap-form');
+    const field = add(row, 'label', '日志文件', 'nap-field');
+    const select = add(field, 'select');
+    add(select, 'option', napcatState.logFiles.length ? '请选择日志文件' : '暂无日志文件').value = '';
+    for (const name of napcatState.logFiles) add(select, 'option', name).value = name;
+    select.value = napcatState.logFiles.includes(napcatState.logFile) ? napcatState.logFile : '';
+    select.onchange = () => {
+      napcatState.logFile = select.value;
+      napcatState.lines = [];
+      napcatState.autoScroll = true;
+      napcatRenderLog();
+      if (napcatState.logFile) napcatLoadHistory();
+    };
+    const reload = add(row, 'button', '刷新列表', 'btn');
+    reload.type = 'button';
+    reload.disabled = Boolean(napcatState.busy.logFiles);
+    reload.onclick = () => napcatLoadLogFiles();
+  }
+  const toolbar = add(body, 'div', undefined, 'nap-toolbar');
+  const levelSegments = add(toolbar, 'div', undefined, 'ctrl-segments');
+  napcatState.nodes.levelButtons = [];
+  for (const [value, label] of napcatLevels) {
+    const button = add(levelSegments, 'button', label);
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(napcatState.level === value));
+    button.onclick = () => {
+      napcatState.level = value;
+      napcatRenderLog();
+    };
+    napcatState.nodes.levelButtons.push([value, button]);
+  }
+  const search = add(toolbar, 'label', '关键词', 'nap-field');
+  const keyword = add(search, 'input');
+  keyword.type = 'search';
+  keyword.placeholder = '过滤日志内容';
+  keyword.value = napcatState.keyword;
+  keyword.oninput = () => {
+    napcatState.keyword = keyword.value;
+    napcatRenderLog();
+  };
+  const actions = add(body, 'div', undefined, 'nap-actions');
+  if (napcatState.mode === 'live') {
+    const pause = add(actions, 'button', napcatState.paused ? '继续' : '暂停', 'btn');
+    pause.type = 'button';
+    pause.setAttribute('aria-pressed', String(napcatState.paused));
+    pause.onclick = () => {
+      napcatState.paused = !napcatState.paused;
+      if (!napcatState.paused && napcatState.held.length) {
+        napcatState.lines.push(...napcatState.held);
+        napcatState.held = [];
+        if (napcatState.lines.length > napcatLogLimit) {
+          napcatState.lines.splice(0, napcatState.lines.length - napcatLogLimit);
+        }
+      }
+      napcatRenderLog();
+    };
+    napcatState.nodes.pauseButton = pause;
+  } else {
+    napcatState.nodes.pauseButton = null;
+  }
+  const clear = add(actions, 'button', '清空显示', 'btn');
+  clear.type = 'button';
+  clear.onclick = () => {
+    napcatState.lines = [];
+    napcatState.held = [];
+    napcatRenderLog();
+  };
+  const copy = add(actions, 'button', '复制当前日志', 'btn');
+  copy.type = 'button';
+  copy.onclick = () => {
+    const visible = napcatVisibleLines();
+    if (!visible.length) {
+      napcatSetFeedback('logs', 'warn', '当前没有可复制的日志行。');
+      return;
+    }
+    copyText(visible.join('\n'), copy, '复制当前日志');
+  };
+  const count = add(body, 'p', '', 'nap-note');
+  napcatState.nodes.logCount = count;
+  const consoleNode = add(body, 'div', undefined, 'nap-console');
+  consoleNode.tabIndex = 0;
+  consoleNode.setAttribute('role', 'log');
+  consoleNode.onscroll = () => {
+    napcatState.autoScroll =
+      consoleNode.scrollHeight - consoleNode.scrollTop - consoleNode.clientHeight < 24;
+  };
+  napcatState.nodes.console = consoleNode;
+  napcatRenderLog();
+}
+async function napcatLoadUpdate(refresh) {
+  if (napcatState.updateLoading) return;
+  napcatState.updateLoading = true;
+  napcatState.updateError = '';
+  napcatPaintUpdate();
+  try {
+    const manifest = await apiRequest('GET', 'app-update/manifest' + (refresh ? '?refresh=true' : ''));
+    if (!napcatState.active) return;
+    napcatState.update = manifest;
+  } catch (error) {
+    if (!napcatState.active) return;
+    napcatState.updateError = error.message;
+  } finally {
+    napcatState.updateLoading = false;
+    if (napcatState.active) napcatPaintUpdate();
+  }
+}
+function napcatPaintUpdate() {
+  const host = napcatState.nodes.updateHost;
+  if (!host) return;
+  host.replaceChildren();
+  const card = panel(host, 'Android 客户端免 VPN 更新与下载', 'panel', '由 Dashboard 中转，无需连接 VPN 即可获取最新 APK');
+  const headActions = add(card.head, 'div', undefined, 'nap-actions');
+  const check = add(headActions, 'button', '检查最新', 'btn');
+  check.type = 'button';
+  check.disabled = napcatState.updateLoading || napcatState.updateDownloading;
+  check.onclick = () => napcatLoadUpdate(true);
+  const body = add(card, 'div', undefined, 'nap-stack');
+  napcatBannerHost(body, 'update');
+  const manifest = napcatState.update;
+  if (!manifest) {
+    if (napcatState.updateLoading) {
+      const skeleton = add(body, 'div', undefined, 'nap-skeleton');
+      add(skeleton, 'span');
+      add(skeleton, 'span').style.width = '55%';
+    } else {
+      add(body, 'p', napcatState.updateError || '尚未获取到更新信息。', 'nap-note');
+    }
+    return;
+  }
+  const facts = add(body, 'dl', undefined, 'nap-kv');
+  for (const [label, value] of [
+    ['最新版本', manifest.version_name + '（build ' + manifest.version_code + '）'],
+    ['安装包', manifest.apk_name],
+    ['大小', Number.isFinite(manifest.size_bytes) ? (manifest.size_bytes / 1048576).toFixed(2) + ' MB' : blank],
+    ['发布时间', time(manifest.published_at)]
+  ]) {
+    const item = add(facts, 'div');
+    add(item, 'dt', label);
+    add(item, 'dd', display(value));
+  }
+  const hashRow = add(body, 'div', undefined, 'nap-row');
+  const hashMain = add(hashRow, 'div', undefined, 'nap-row-main');
+  add(hashMain, 'span', 'SHA-256', 'nap-row-sub');
+  add(hashMain, 'code', String(manifest.sha256).slice(0, 12) + '…' + String(manifest.sha256).slice(-6),
+    'nap-code');
+  const copy = add(hashRow, 'button', '复制', 'btn compact');
+  copy.type = 'button';
+  copy.onclick = () => copyText(String(manifest.sha256), copy);
+  if (manifest.notes) {
+    const notes = add(body, 'div', undefined, 'nap-block');
+    add(notes, 'h4', '更新说明', 'nap-block-title');
+    add(notes, 'p', manifest.notes, 'nap-note nap-notes');
+  }
+  const actions = add(body, 'div', undefined, 'nap-actions');
+  const download = add(actions, 'button',
+    napcatState.updateDownloading ? '正在下载…' : '免 VPN 下载 APK', 'btn primary');
+  download.type = 'button';
+  download.disabled = napcatState.updateDownloading;
+  download.onclick = () => napcatDownloadApk();
+}
+async function napcatDownloadApk() {
+  const manifest = napcatState.update;
+  if (!manifest || napcatState.updateDownloading) return;
+  napcatState.updateDownloading = true;
+  napcatSetFeedback('update', 'info', '正在下载 ' + (manifest.apk_name || 'APK') + '…');
+  napcatPaintUpdate();
+  try {
+    const response = await fetch('/api/app-update/apk?sha256=' + encoded(manifest.sha256), {
+      headers: napcatHeaders(), cache: 'no-store'
+    });
+    syncProxyAuth(response);
+    if (!response.ok) {
+      throw new Error(describeApiError(await response.json().catch(() => null), response.status));
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = add(document.body, 'a');
+    anchor.href = url;
+    anchor.download = manifest.apk_name || 'xclaw-android.apk';
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    napcatSetFeedback('update', 'good', '已开始下载 ' + (manifest.apk_name || 'APK') + '。');
+  } catch (error) {
+    napcatSetFeedback('update', 'bad', error.message);
+  } finally {
+    napcatState.updateDownloading = false;
+    if (napcatState.active) napcatPaintUpdate();
+  }
+}
+function napcatPage() {
+  napcatState.active = true;
+  napcatState.nodes = {};
+  retry = () => napcatReload();
+  for (const name of ['status', 'contacts', 'login', 'auto', 'ob11', 'config', 'logs', 'update']) {
+    napcatState.nodes[name + 'Host'] = add(view, 'div', undefined, 'nap-host');
+  }
+  napcatRender();
+  if (napcatState.mode === 'history' && napcatState.logFile) napcatLoadHistory();
+  napcatLoadOverview();
+  napcatLoadUpdate(false);
+}
+pages.napcat = napcatPage;
 intervalBox.onchange = resetTimer;
 selectView(current);
 resetTimer();
