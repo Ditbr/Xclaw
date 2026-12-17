@@ -799,6 +799,23 @@
 
 ---
 
+### FIX-046: Android 免 VPN 多源自动更新、左侧栏 QQ 登录迁移与原生 NapCat 登录/日志界面
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-17
+* **影响位置**：`src/xclaw/config.py`、`src/xclaw/observability/updates.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/index.html`、`.env.example`、`tests/test_app_updates.py`、`mobile/android/tsbridge/update.go`、`mobile/android/tsbridge/napcat_api.go`、`mobile/android/tsbridge/bridge.go`、`mobile/android/tsbridge/bridge_test.go`、`mobile/android/app/build.gradle.kts`、`mobile/android/app/src/main/AndroidManifest.xml`、`mobile/android/app/src/main/java/io/xclaw/mobile/AppUpdater.kt`、`BridgeManager.kt`、`MainActivity.kt`、`SettingsActivity.kt`、`XclawApplication.kt`、`NapCatApiClient.kt`、`NapCatActivity.kt`、`NapCatLogPanel.kt`、`NapCatQrRenderer.kt`、`NapCatQrExport.kt`、`NapCatWebViewActivity.kt`、`mobile/android/app/src/main/res/layout/activity_main.xml`、`activity_napcat.xml`、`activity_napcat_webview.xml`、`activity_settings.xml`、`mobile/android/app/src/main/res/values/napcat.xml`、`mobile/android/app/src/tsnet/java/io/xclaw/mobile/NativeBridge.kt`、`mobile/android/app/src/noTsnet/java/io/xclaw/mobile/NativeBridge.kt`
+* **现象与复现**：
+  * **国内无 VPN 无法检查/下载应用更新**：此前 `AppUpdater` 仅直连 `github.com` Releases，无 VPN 环境下国内网络超时或阻断，必须手填第三方镜像前缀。
+  * **Android 顶栏「QQ 登录」按钮占空间**：原「QQ 登录」按钮常驻 `MainActivity` 原生顶栏，压缩顶栏留白；且原版 NapCat WebUI 静态资源达 `4.8 MB`，手机端经 Tailscale 中继加载慢、依赖近 500 行 DOM/CSS 注入补丁。
+* **根因分析**：
+  * 更新通道缺少对已有 Tailscale 私网看板中继与国内加速镜像的自动多源回退，客户端未复用 `tsnet` 私网直连拉取服务端缓存的已校验安装包。
+  * NapCat WebUI 底层已提供完整的 JSON REST + SSE 接口（`/api/auth/login`、`/api/QQLogin/*`、`/api/Log/*`），无需在日常扫码/快捷登录/日志查看场景加载整套桌面 React + xterm.js 前端。
+* **修复方案**：
+  1. **免 VPN 三级自动更新闭环**：看板后端新增 `AndroidUpdateRelay`（`GET /api/app-update/manifest` 与 `GET /api/app-update/apk`，沿用 Bearer 鉴权、排除 `_api_gzip` 保留 `Content-Length`、防 SSRF/DNS 重绑定、原子缓存并支持 `data/app_updates/local-manifest.json` 离线覆盖）；Go `tsbridge` 新增 `FetchDashboardUpdateManifest` 与 `DownloadDashboardUpdateAPK`；Android `AppUpdater` 在更新源留空时默认依次回退「私网看板中继 → 内置国内加速镜像 → GitHub 直连」，下载镜像异常或 SHA-256 不符自动切换下一源，始终执行 SHA-256 / 精确大小 / 包名+`versionCode` / 签名证书 4 重校验。
+  2. **左侧栏「QQ 登录」入口迁移**：从 `activity_main.xml` 顶栏移除 `napcat_button`，在看板 `index.html` 左侧导航栏新增默认隐藏分组 `客户端 → QQ 登录`（桌面浏览器零显示），由 `MainActivity` 通过同源 `WebViewCompat.addWebMessageListener("xclawApp")` 双向桥接显隐与打开事件，并在设置页连接诊断卡保留备用入口。
+  3. **Android 原生 NapCat 界面 + 原版 WebUI 兜底**：Go `tsbridge` 新增 `NapCatAPIRequest`（严格限定 `/api/*` 与 4 MiB 上限）与 `StartNapCatLogStream`/`StopNapCatLogStream`（SSE 实时日志流）；Kotlin 实现 `NapCatApiClient`（`SHA-256(token + ".napcat")` 自动鉴权、2FA、凭证过期自动重登一次、错误脱敏）、`NapCatQrRenderer`（ZXing 原生 `640×640` 白边高清二维码并复用相册导出）、原生 Material 3 浅色 `NapCatActivity`（状态卡片、自动登录管理、扫码+2.5s 智能轮询、快捷登录、实时/历史日志切换与 ANSI 清洗），原 WebView 页面无损迁至 `NapCatWebViewActivity` 作为右上角「原版 WebUI」逃生舱。
+* **修复结果**：Python 全量 `pytest` **1,399 passed**、`ruff check` / `check-dashboard-frontend.py` / `git diff --check` 全绿；Go `tsbridge` 竞态单测全绿；Android `tsnet` 与 `noTsnet` 双源集 `testDebugUnitTest` 各 **33 passed**；固定签名 Release APK 经 GitHub Actions 自动构建发布至 `android-latest` 并核验签名证书与版本号递增。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

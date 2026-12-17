@@ -22,6 +22,8 @@ import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import io.xclaw.mobile.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -55,7 +57,6 @@ class MainActivity : AppCompatActivity() {
         binding.settingsButton.setOnClickListener { openSettings() }
         binding.openUpdate.setOnClickListener { openSettings(showUpdate = true) }
         binding.dismissUpdate.setOnClickListener { app.dismissStartupUpdate() }
-        binding.napcatButton.setOnClickListener { startActivity(Intent(this, NapCatActivity::class.java)) }
         binding.refreshButton.setOnClickListener {
             val view = webView
             if (view != null && !sessionCard.isShowing) {
@@ -163,7 +164,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderUpdateNotice(update: StartupUpdate?) {
         binding.updateNotice.isVisible = app.unlocked && !startupFailed && update != null
-        if (update != null) binding.openUpdate.text = "发现新版本 v${update.manifest.versionName}"
+        if (update != null) binding.openUpdate.text = "发现新版本 v${update.result.manifest.versionName}"
     }
 
     private fun render(state: BridgeUiState) {
@@ -177,13 +178,13 @@ class MainActivity : AppCompatActivity() {
             else -> "未连接" to R.color.xclaw_muted
         }
         binding.statusLabel.text = label
-        binding.napcatButton.isVisible = state.napcatConfigured
         binding.statusDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(ContextCompat.getColor(this@MainActivity, color))
         }
         if (state.state == "running" && state.proxyOrigin.isNotEmpty()) {
             showDashboard(state)
+            syncWebViewAppCapabilities(webView, state.napcatConfigured)
             return
         }
 
@@ -256,6 +257,15 @@ class MainActivity : AppCompatActivity() {
             setSupportMultipleWindows(false)
         }
         downloads.attach(this, origin)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(this, "xclawApp", setOf(origin)) { view, message, source, mainFrame, _ ->
+                if (mainFrame && source.toString() == origin && view === webView && view.isAttachedToWindow &&
+                    isDashboardPage(view.url, origin) && message.data == "open_napcat" && app.unlocked
+                ) {
+                    startActivity(Intent(this@MainActivity, NapCatActivity::class.java))
+                }
+            }
+        }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url.toString()
@@ -285,10 +295,22 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     sessionCard.hide()
                     downloads.onPageFinished(view)
+                    syncWebViewAppCapabilities(view, manager.state.value.napcatConfigured)
                 }
             }
         }
     }
+
+    private fun syncWebViewAppCapabilities(view: WebView?, napcatConfigured: Boolean) {
+        if (view != null && view === webView && view.isAttachedToWindow &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) && isDashboardPage(view.url, webOrigin)
+        ) {
+            view.evaluateJavascript("window.__xclawSetNapCatAvailable?.($napcatConfigured)", null)
+        }
+    }
+
+    private fun isDashboardPage(url: String?, origin: String): Boolean =
+        ConfigValidator.isAllowedWebViewUrl(url, origin) && url?.toUri()?.path == "/"
 
     private fun requestIsDashboard(url: String): Boolean =
         url.toUri().path != "/__xclaw_app/bootstrap"

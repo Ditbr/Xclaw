@@ -24,6 +24,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CancellationException
 
 data class UpdateManifest(
     val versionCode: Int,
@@ -35,11 +36,27 @@ data class UpdateManifest(
     val publishedAt: String,
 )
 
+enum class UpdateChannel(val label: String) {
+    CUSTOM("自定义更新源"),
+    DASHBOARD_RELAY("私网看板中继"),
+    BUILTIN_MIRROR("国内加速镜像"),
+    GITHUB_DIRECT("GitHub 直连"),
+}
+
+data class UpdateCheckResult(val manifest: UpdateManifest, val channel: UpdateChannel)
+
+interface DashboardUpdateRelay {
+    fun isRunning(): Boolean
+    fun fetchDashboardUpdateManifest(refresh: Boolean): String
+    fun downloadDashboardUpdateApk(expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit)
+}
+
 object AppUpdater {
     private const val TIMEOUT_MS = 15_000
     private const val MAX_REDIRECTS = 5
     private const val MAX_MANIFEST_BYTES = 256 * 1024
     private const val MAX_APK_BYTES = 120L * 1024 * 1024
+    private val builtinMirrors = listOf("https://gh-proxy.org", "https://hk.gh-proxy.org", "https://cdn.gh-proxy.org")
     private val sha256Pattern = Regex("[0-9a-fA-F]{64}")
 
     fun parseUpdateManifest(rawJson: String): Result<UpdateManifest> = updateResult("更新清单格式无效") {
@@ -58,7 +75,7 @@ object AppUpdater {
             is Long -> size
             else -> 0L
         }
-        if (sizeBytes <= 0) throw UpdateException("更新清单中的安装包大小无效")
+        if (sizeBytes !in 1..MAX_APK_BYTES) throw UpdateException("更新清单中的安装包大小无效")
 
         UpdateManifest(
             versionCode, versionName, apkUrl, sha256.lowercase(Locale.ROOT), sizeBytes,
@@ -84,76 +101,169 @@ object AppUpdater {
     fun isUpdateAvailable(currentVersionCode: Int, manifest: UpdateManifest): Boolean =
         manifest.versionCode > currentVersionCode
 
-    fun checkForUpdate(customSource: String, currentVersionCode: Int): Result<UpdateManifest?> =
-        updateResult("无法检查更新，请检查网络或更新源后重试") {
-            val url = resolveManifestUrl(customSource, BuildConfig.DEFAULT_UPDATE_MANIFEST_URL).getOrThrow()
-            val rawJson = fetch(url) { connection, input ->
-                if (connection.contentLengthLong > MAX_MANIFEST_BYTES) throw UpdateException("更新清单超过 256 KiB")
-                val body = ByteArrayOutputStream()
-                input.readChunks { buffer, count ->
-                    if (count > MAX_MANIFEST_BYTES - body.size()) throw UpdateException("更新清单超过 256 KiB")
-                    body.write(buffer, 0, count)
-                }
-                body.toByteArray().toString(Charsets.UTF_8)
+    fun checkForUpdate(
+        customSource: String,
+        currentVersionCode: Int,
+        relay: DashboardUpdateRelay? = null,
+        refresh: Boolean = false,
+    ): Result<UpdateCheckResult?> = checkForUpdate(
+        customSource, currentVersionCode, relay, refresh, BuildConfig.DEFAULT_UPDATE_MANIFEST_URL, ::fetchManifest,
+    )
+
+    internal fun checkForUpdate(
+        customSource: String,
+        currentVersionCode: Int,
+        relay: DashboardUpdateRelay?,
+        refresh: Boolean,
+        defaultUrl: String,
+        fetchManifest: (String) -> String,
+    ): Result<UpdateCheckResult?> = updateResult("无法检查更新，请检查网络或更新源后重试") {
+        val result = trySources(updateSources(customSource, relay)) { source ->
+            val rawJson = if (source.channel == UpdateChannel.DASHBOARD_RELAY) {
+                requireNotNull(relay).fetchDashboardUpdateManifest(refresh)
+            } else {
+                fetchManifest(resolveManifestUrl(source.prefix, defaultUrl).getOrThrow())
             }
-            parseUpdateManifest(rawJson).getOrThrow().takeIf { isUpdateAvailable(currentVersionCode, it) }
+            UpdateCheckResult(parseUpdateManifest(rawJson).getOrThrow(), source.channel)
         }
+        result.takeIf { isUpdateAvailable(currentVersionCode, it.manifest) }
+    }
 
     @Synchronized
     fun downloadAndVerifyApk(
         context: Context,
-        manifest: UpdateManifest,
+        update: UpdateCheckResult,
         customSource: String,
+        relay: DashboardUpdateRelay? = null,
         onProgress: (Int) -> Unit,
     ): Result<File> = updateResult("无法下载或读取安装包，请重试") {
-        if (manifest.sizeBytes !in 1..MAX_APK_BYTES) throw UpdateException("安装包大小超出 120 MiB 下载限制")
-        if (!sha256Pattern.matches(manifest.sha256)) throw UpdateException("更新清单中的 SHA-256 无效")
-
-        val downloadUrl = resolveApkUrl(customSource, manifest.apkUrl).getOrThrow()
         checkInterrupted()
-        val directory = File(context.cacheDir, "updates")
-        Files.createDirectories(directory.toPath())
-        directory.listFiles { file -> file.isFile && file.extension == "apk" }.orEmpty()
-            .forEach { Files.deleteIfExists(it.toPath()) }
-        val partial = File(context.cacheDir, "xclaw-update.apk.part")
-        val staged = File(context.cacheDir, "xclaw-update-staging.apk")
         val apk = cachedApk(context)
+        Files.createDirectories(apk.toPath().parent)
+        // Keep the archive outside the FileProvider directory until all checks pass.
+        val staging = Files.createTempDirectory(context.cacheDir.toPath(), "update-")
+        val partial = staging.resolve(apk.name).toFile()
         try {
-            Files.deleteIfExists(staged.toPath())
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            var progress = 0
-            onProgress(progress)
-            fetch(downloadUrl) { connection, input ->
-                if (connection.contentLengthLong > MAX_APK_BYTES) throw UpdateException("安装包超过 120 MiB")
-                partial.outputStream().buffered().use { output ->
-                    input.readChunks { buffer, count ->
-                        downloaded += count
-                        if (downloaded > MAX_APK_BYTES) throw UpdateException("安装包超过 120 MiB")
-                        output.write(buffer, 0, count)
-                        digest.update(buffer, 0, count)
-                        val percent = (downloaded * 100 / manifest.sizeBytes).coerceAtMost(100).toInt()
-                        if (percent != progress) {
-                            progress = percent
-                            onProgress(percent)
-                        }
-                    }
-                }
+            downloadFromSources(update, customSource, relay, partial, onProgress, ::downloadHttpApk) {
+                verifyPackage(context, it, update.manifest.versionCode)
             }
-            val expectedHash = ByteArray(32) { manifest.sha256.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-            if (!MessageDigest.isEqual(digest.digest(), expectedHash)) {
-                throw UpdateException("安装包 SHA-256 校验失败，已拒绝安装")
-            }
-            if (downloaded != manifest.sizeBytes) throw UpdateException("安装包大小与更新清单不符，已拒绝安装")
-            // Keep the archive outside the FileProvider directory until package verification succeeds.
-            Files.move(partial.toPath(), staged.toPath(), StandardCopyOption.ATOMIC_MOVE)
-            verifyPackage(context, staged, manifest.versionCode)
             checkInterrupted()
-            Files.move(staged.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            Files.move(partial.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             apk
         } finally {
-            partial.delete()
-            staged.delete()
+            Files.deleteIfExists(partial.toPath())
+            Files.deleteIfExists(staging)
+        }
+    }
+
+    internal fun downloadFromSources(
+        update: UpdateCheckResult,
+        customSource: String,
+        relay: DashboardUpdateRelay?,
+        partial: File,
+        onProgress: (Int) -> Unit,
+        downloadHttp: (String, File, Long, (Int) -> Unit) -> Unit,
+        verifyPackage: (File) -> Unit,
+    ) {
+        val manifest = update.manifest
+        if (manifest.sizeBytes !in 1..MAX_APK_BYTES) throw UpdateException("安装包大小超出 120 MiB 下载限制")
+        if (!sha256Pattern.matches(manifest.sha256)) throw UpdateException("更新清单中的 SHA-256 无效")
+        val sources = updateSources(customSource, relay).sortedBy { it.channel != update.channel }
+        trySources(sources) { source ->
+            try {
+                var lastProgress = 0
+                onProgress(lastProgress)
+                val progress: (Int) -> Unit = { percent ->
+                    if (percent != lastProgress) {
+                        lastProgress = percent
+                        onProgress(percent)
+                    }
+                }
+                if (source.channel == UpdateChannel.DASHBOARD_RELAY) {
+                    requireNotNull(relay).downloadDashboardUpdateApk(
+                        manifest.sha256, manifest.sizeBytes, partial.absolutePath, progress,
+                    )
+                } else {
+                    val url = resolveApkUrl(source.prefix, manifest.apkUrl).getOrThrow()
+                    downloadHttp(url, partial, manifest.sizeBytes, progress)
+                }
+                verifyApkBytes(partial, manifest)
+                verifyPackage(partial)
+            } catch (error: Exception) {
+                Files.deleteIfExists(partial.toPath())
+                throw error
+            }
+        }
+    }
+
+    private data class Source(val channel: UpdateChannel, val prefix: String = "")
+
+    private fun updateSources(customSource: String, relay: DashboardUpdateRelay?): List<Source> {
+        if (customSource.isNotBlank()) return listOf(Source(UpdateChannel.CUSTOM, customSource))
+        return buildList {
+            if (relay?.isRunning() == true) add(Source(UpdateChannel.DASHBOARD_RELAY))
+            builtinMirrors.forEach { add(Source(UpdateChannel.BUILTIN_MIRROR, it)) }
+            add(Source(UpdateChannel.GITHUB_DIRECT))
+        }
+    }
+
+    private inline fun <T> trySources(sources: List<Source>, attempt: (Source) -> T): T {
+        var lastError: Exception? = null
+        for (source in sources) {
+            checkInterrupted()
+            try {
+                return attempt(source)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                checkInterrupted()
+                lastError = error
+            }
+        }
+        throw lastError ?: UpdateException("没有可用的更新源")
+    }
+
+    private fun fetchManifest(url: String): String = fetch(url) { connection, input ->
+        if (connection.contentLengthLong > MAX_MANIFEST_BYTES) throw UpdateException("更新清单超过 256 KiB")
+        val body = ByteArrayOutputStream()
+        input.readChunks { buffer, count ->
+            if (count > MAX_MANIFEST_BYTES - body.size()) throw UpdateException("更新清单超过 256 KiB")
+            body.write(buffer, 0, count)
+        }
+        body.toByteArray().toString(Charsets.UTF_8)
+    }
+
+    private fun downloadHttpApk(url: String, partial: File, expectedSize: Long, onProgress: (Int) -> Unit) {
+        fetch(url) { connection, input ->
+            if (connection.contentLengthLong >= 0 && connection.contentLengthLong != expectedSize) {
+                throw UpdateException("安装包大小与更新清单不符")
+            }
+            var downloaded = 0L
+            partial.outputStream().buffered().use { output ->
+                input.readChunks { buffer, count ->
+                    downloaded += count
+                    if (downloaded > expectedSize) throw UpdateException("安装包超出更新清单中的大小")
+                    output.write(buffer, 0, count)
+                    onProgress((downloaded * 100 / expectedSize).toInt())
+                }
+            }
+        }
+    }
+
+    private fun verifyApkBytes(partial: File, manifest: UpdateManifest) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        partial.inputStream().use { input ->
+            input.readChunks { buffer, count ->
+                size += count
+                if (size > manifest.sizeBytes) throw UpdateException("安装包超出更新清单中的大小")
+                digest.update(buffer, 0, count)
+            }
+        }
+        if (size != manifest.sizeBytes) throw UpdateException("安装包大小与更新清单不符，已拒绝安装")
+        val expected = ByteArray(32) { manifest.sha256.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        if (!MessageDigest.isEqual(digest.digest(), expected)) {
+            throw UpdateException("安装包 SHA-256 校验失败，已拒绝安装")
         }
     }
 
@@ -243,7 +353,13 @@ object AppUpdater {
                 connection.useCaches = false
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 when (val status = connection.responseCode) {
-                    HttpURLConnection.HTTP_OK -> return connection.inputStream.use { read(connection, it) }
+                    HttpURLConnection.HTTP_OK -> {
+                        val encoding = connection.getHeaderField("Content-Encoding")
+                        if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+                            throw UpdateException("更新服务器返回了压缩响应")
+                        }
+                        return connection.inputStream.use { read(connection, it) }
+                    }
                     301, 302, 303, 307, 308 -> {
                         if (attempt == MAX_REDIRECTS) throw UpdateException("更新服务器重定向次数过多")
                         val location = connection.getHeaderField("Location")
@@ -275,6 +391,8 @@ object AppUpdater {
 
     private inline fun <T> updateResult(message: String, action: () -> T): Result<T> = try {
         Result.success(action())
+    } catch (error: CancellationException) {
+        throw error
     } catch (error: UpdateException) {
         Result.failure(error)
     } catch (error: Exception) {

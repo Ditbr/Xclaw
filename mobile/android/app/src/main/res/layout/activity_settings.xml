@@ -166,7 +166,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:hint="更新源 / 镜像前缀（可选）"
-                app:helperText="留空默认从 GitHub Releases 检查更新，可填 HTTPS 镜像前缀或清单地址">
+                app:helperText="留空启用免 VPN 自动更新，依次使用私网看板中继、国内加速镜像、GitHub 直连。也可填写 HTTPS 镜像前缀或清单地址">
 
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/update_source"
@@ -289,6 +289,15 @@
                         android:layout_height="wrap_content"
                         android:enabled="false"
                         android:text="测试 NapCat"
+                        android:visibility="gone" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/open_napcat"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:enabled="false"
+                        android:text="打开 QQ 登录"
                         android:visibility="gone" />
 
                     <com.google.android.material.button.MaterialButton

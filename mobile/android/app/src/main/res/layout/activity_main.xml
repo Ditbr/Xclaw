@@ -31,17 +31,6 @@
             android:textAppearance="?attr/textAppearanceLabelLarge"
             android:textColor="@color/xclaw_ink" />
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/napcat_button"
-            style="@style/Widget.Material3.Button.TonalButton"
-            android:layout_width="wrap_content"
-            android:layout_height="match_parent"
-            android:minWidth="0dp"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:text="QQ 登录"
-            android:visibility="gone" />
-
         <ImageButton
             android:id="@+id/refresh_button"
             android:layout_width="48dp"

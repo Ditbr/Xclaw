@@ -60,4 +60,14 @@ internal class SecureConfigStore(private val context: Context) {
                 .commit()
         ) throw IOException("无法保存加密配置")
     }
+
+    fun loadNapCatToken(): Result<String> = runCatching {
+        preferences.getString("napcatToken", "").orEmpty()
+    }
+
+    fun saveNapCatToken(token: String): Result<Unit> = runCatching {
+        if (!preferences.edit().putString("napcatToken", token).commit()) {
+            throw IOException("无法保存 NapCat Token")
+        }
+    }
 }

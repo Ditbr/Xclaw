@@ -1,5 +1,6 @@
 package io.xclaw.mobile
 
+import xclawts.DownloadProgressListener
 import xclawts.StatusListener
 import xclawts.Xclawts
 
@@ -25,10 +26,27 @@ internal class NativeBridge {
     fun proxyOrigin(): String = bridge.getProxyOrigin()
     fun bootstrapUrl(): String = bridge.getBootstrapURL()
     fun testConnection(): String = bridge.testTargetConnection()
+    fun fetchDashboardUpdateManifest(refresh: Boolean): String = bridge.fetchDashboardUpdateManifest(refresh)
+    fun downloadDashboardUpdateApk(
+        expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,
+    ) = bridge.downloadDashboardUpdateAPK(
+        expectedSha256, expectedSize, destPath,
+        object : DownloadProgressListener {
+            override fun onProgress(percent: Long) = onProgress.invoke(percent.toInt())
+        },
+    )
     fun setNapCatTarget(url: String): Unit = bridge.setNapCatTarget(url)
     fun napCatProxyOrigin(): String = bridge.getNapCatProxyOrigin()
     fun napCatBootstrapUrl(): String = bridge.getNapCatBootstrapURL()
     fun testNapCatConnection(): String = bridge.testNapCatConnection()
+    fun napCatApiRequest(method: String, apiPath: String, bearerToken: String, bodyJSON: String): String =
+        bridge.napCatAPIRequest(method, apiPath, bearerToken, bodyJSON)
+    fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener) =
+        bridge.startNapCatLogStream(bearerToken, object : xclawts.NapCatLogListener {
+            override fun onLogLine(line: String) = listener.onLogLine(line)
+            override fun onClosed(reason: String) = listener.onClosed(reason)
+        })
+    fun stopNapCatLogStream() = bridge.stopNapCatLogStream()
     fun logout() = bridge.logout()
     fun stop() = bridge.stop()
 

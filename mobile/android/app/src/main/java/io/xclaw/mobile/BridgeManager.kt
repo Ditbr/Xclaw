@@ -8,6 +8,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 internal data class BridgeUiState(
     val state: String = "unconfigured",
@@ -28,9 +31,10 @@ internal interface BridgeEvents {
     fun onPeerInfo(tailscaleIP: String, peerSummary: String)
 }
 
-internal class BridgeManager(context: Context) {
+internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTransport {
     private val ioLock = Mutex()
     private val eventLock = Any()
+    private val napCatTargetLock = ReentrantReadWriteLock()
     private val stateDir = File(context.noBackupFilesDir, "tsnet")
     private val mutableState = MutableStateFlow(BridgeUiState())
     val state = mutableState.asStateFlow()
@@ -108,7 +112,7 @@ internal class BridgeManager(context: Context) {
         }
     }
 
-    private fun applyNapCat(node: NativeBridge, config: MobileConfig, previousUrl: String): Result<Unit> {
+    private fun applyNapCat(node: NativeBridge, config: MobileConfig, previousUrl: String): Result<Unit> = napCatTargetLock.write {
         val result = runCatching { node.setNapCatTarget(config.napcatUrl) }
         if (result.isFailure && previousUrl != config.napcatUrl) {
             node.setNapCatTarget("")
@@ -116,14 +120,17 @@ internal class BridgeManager(context: Context) {
         val origin = node.napCatProxyOrigin()
         synchronized(eventLock) {
             val ui = mutableState.value
-            if (ui.napcatProxyOrigin != origin || previousUrl != config.napcatUrl) napcatRevision++
+            if (ui.napcatProxyOrigin != origin || previousUrl != config.napcatUrl) {
+                node.stopNapCatLogStream()
+                napcatRevision++
+            }
             mutableState.value = ui.copy(
                 napcatProxyOrigin = origin,
                 napcatRevision = napcatRevision,
                 napcatConfigured = config.napcatUrl.isNotBlank(),
             )
         }
-        return result
+        result
     }
 
     fun updateDns(snapshot: NetworkSnapshot) = synchronized(eventLock) {
@@ -135,6 +142,21 @@ internal class BridgeManager(context: Context) {
     }
 
     private fun combinedDns(): String = listOf(network.dns, fallbackDns).filter { it.isNotBlank() }.joinToString(",")
+
+    override fun isRunning(): Boolean = mutableState.value.let {
+        it.state == "running" && it.proxyOrigin.isNotEmpty()
+    }
+
+    override fun fetchDashboardUpdateManifest(refresh: Boolean): String =
+        updateBridge().fetchDashboardUpdateManifest(refresh)
+
+    override fun downloadDashboardUpdateApk(
+        expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,
+    ) = updateBridge().downloadDashboardUpdateApk(expectedSha256, expectedSize, destPath, onProgress)
+
+    private fun updateBridge(): NativeBridge = synchronized(eventLock) {
+        bridge?.takeIf { isRunning() } ?: error("请先连接 Tailscale")
+    }
 
     suspend fun bootstrapUrl(origin: String): Result<String> = withContext(Dispatchers.IO) {
         ioLock.withLock {
@@ -164,6 +186,51 @@ internal class BridgeManager(context: Context) {
     suspend fun testNapCatConnection(): Result<String> = withContext(Dispatchers.IO) {
         val node = synchronized(eventLock) { bridge }
         runCatching { (node ?: error("请先连接 Tailscale")).testNapCatConnection() }
+    }
+
+    override fun napCatApiRequest(method: String, apiPath: String, bearerToken: String, bodyJSON: String): String =
+        napCatTargetLock.read { napCatBridge().napCatApiRequest(method, apiPath, bearerToken, bodyJSON) }
+
+    override fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener) =
+        startNapCatLogStream(null, bearerToken, listener)
+
+    override fun stopNapCatLogStream() {
+        val node = synchronized(eventLock) { bridge }
+        node?.stopNapCatLogStream()
+    }
+
+    // Keep a page's credentials bound to the target it authenticated against.
+    fun napCatTransport(revision: Long): NapCatTransport = object : NapCatTransport {
+        override fun napCatApiRequest(method: String, apiPath: String, bearerToken: String, bodyJSON: String): String =
+            napCatTargetLock.read {
+                napCatBridge(revision).napCatApiRequest(method, apiPath, bearerToken, bodyJSON)
+            }
+
+        override fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener) =
+            this@BridgeManager.startNapCatLogStream(revision, bearerToken, listener)
+
+        override fun stopNapCatLogStream() {
+            val node = synchronized(eventLock) { bridge?.takeIf { mutableState.value.napcatRevision == revision } }
+            node?.stopNapCatLogStream()
+        }
+    }
+
+    private fun startNapCatLogStream(revision: Long?, bearerToken: String, listener: NapCatLogListener) {
+        val lock = napCatTargetLock.readLock()
+        check(lock.tryLock()) { "正在更新 NapCat 代理，请稍后重试" }
+        try {
+            napCatBridge(revision).startNapCatLogStream(bearerToken, listener)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun napCatBridge(revision: Long? = null): NativeBridge = synchronized(eventLock) {
+        val ui = mutableState.value
+        check(ui.state == "running") { "请先连接 Tailscale" }
+        check(ui.napcatProxyOrigin.isNotEmpty()) { "请先配置 NapCat WebUI 地址" }
+        check(revision == null || ui.napcatRevision == revision) { "NapCat 本地代理已切换" }
+        checkNotNull(bridge) { "NapCat 本地代理未就绪" }
     }
 
     suspend fun logout(): Result<Unit> = withContext(Dispatchers.IO) {

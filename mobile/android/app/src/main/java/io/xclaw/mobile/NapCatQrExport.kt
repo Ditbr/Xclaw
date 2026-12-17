@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,8 +21,12 @@ private const val MAX_BASE64_LENGTH = 6 * 1024 * 1024
 private const val MAX_PNG_DIMENSION = 4096
 private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
 
-internal suspend fun NapCatActivity.exportNapCatQr(result: String?) {
+internal suspend fun NapCatWebViewActivity.exportNapCatQr(result: String?) {
     val png = withContext(Dispatchers.IO) { decodeQrPng(result) }
+    exportNapCatQrPng(png)
+}
+
+internal suspend fun AppCompatActivity.exportNapCatQrPng(png: ByteArray?) {
     if (png == null) {
         toast("未检测到二维码，请先在页面打开扫码登录")
         return
@@ -72,7 +77,7 @@ private fun decodeQrPng(result: String?): ByteArray? {
 }
 
 @androidx.annotation.RequiresApi(29)
-private fun NapCatActivity.saveQrToPictures(name: String, png: ByteArray) {
+private fun AppCompatActivity.saveQrToPictures(name: String, png: ByteArray) {
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, name)
         put(MediaStore.Images.Media.MIME_TYPE, PNG_MIME)
@@ -92,7 +97,7 @@ private fun NapCatActivity.saveQrToPictures(name: String, png: ByteArray) {
     }
 }
 
-private fun NapCatActivity.shareQr(file: File) {
+private fun AppCompatActivity.shareQr(file: File) {
     val uri = FileProvider.getUriForFile(this, "${packageName}.exports", file)
     val intent = Intent(Intent.ACTION_SEND)
         .setType(PNG_MIME)

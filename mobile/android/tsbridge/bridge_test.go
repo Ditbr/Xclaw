@@ -14,8 +14,11 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +30,175 @@ import (
 	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 )
+
+func TestFetchDashboardUpdateManifest(t *testing.T) {
+	const manifest = `{"version_code":10}`
+	for _, tc := range []struct {
+		name, token, body string
+		refresh, streamed bool
+		status            int
+		wantError         string
+	}{
+		{name: "authorized refresh", token: "fixture-token", refresh: true, body: manifest},
+		{name: "without token", body: manifest},
+		{name: "exact limit", body: strings.Repeat("x", maxUpdateManifestBytes)},
+		{name: "oversized length", body: strings.Repeat("x", maxUpdateManifestBytes+1), wantError: "256 KiB"},
+		{name: "oversized stream", body: strings.Repeat("x", maxUpdateManifestBytes+1), streamed: true, wantError: "256 KiB"},
+		{name: "HTTP failure", status: http.StatusBadGateway, wantError: "HTTP 502"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newUpdateTestBridge(t, tc.token, func(w http.ResponseWriter, r *http.Request) {
+				if tc.refresh != (r.URL.Query().Get("refresh") == "1") ||
+					(!tc.refresh && r.URL.Query().Has("refresh")) ||
+					r.URL.Path != "/dashboard/api/app-update/manifest" {
+					t.Error("unexpected manifest request", r.URL)
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if tc.streamed {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})
+			got, err := b.FetchDashboardUpdateManifest(tc.refresh)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want %q, got %v", tc.wantError, err)
+				}
+			} else if err != nil || got != tc.body {
+				t.Fatalf("incorrect manifest, got %d bytes and error %v", len(got), err)
+			}
+		})
+	}
+}
+
+type progressRecorder []int
+
+func (p *progressRecorder) OnProgress(percent int) {
+	*p = append(*p, percent)
+}
+
+func TestDownloadDashboardUpdateAPK(t *testing.T) {
+	checksum := strings.Repeat("aB", 32)
+	payload := strings.Repeat("APK fixture", 30*1024)
+	for _, tc := range []struct {
+		name, body   string
+		expectedSize int64
+		status       int
+		length       string
+		wantError    string
+	}{
+		{name: "verified length with progress", body: payload, expectedSize: int64(len(payload))},
+		{name: "stream overflow", body: "12345", expectedSize: 4, wantError: "大小"},
+		{name: "partial stream", body: "123", expectedSize: 4, wantError: "完整"},
+		{name: "truncated body with declared length", body: "12", expectedSize: 4, length: "4", wantError: "中断"},
+		{name: "oversized content length", body: "1", expectedSize: 1, length: "125829121", wantError: "大小"},
+		{name: "HTTP conflict", expectedSize: 4, status: http.StatusConflict, wantError: "HTTP 409"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newUpdateTestBridge(t, "fixture-token", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/dashboard/api/app-update/apk" || r.URL.Query().Get("sha256") != strings.ToLower(checksum) {
+					t.Error("unexpected APK request", r.URL)
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				}
+				w.(http.Flusher).Flush()
+				_, _ = io.WriteString(w, tc.body)
+			})
+			dest := filepath.Join(t.TempDir(), "release.part")
+			var progress progressRecorder
+			err := b.DownloadDashboardUpdateAPK(checksum, tc.expectedSize, dest, &progress)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want %q, got %v", tc.wantError, err)
+				}
+				if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+					t.Fatalf("partial APK survived: %v", statErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(dest)
+			if err != nil || string(got) != payload {
+				t.Fatalf("incorrect APK: %d bytes, %v", len(got), err)
+			}
+			if info, err := os.Stat(dest); err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("APK file is not private: %v %v", info, err)
+			}
+			if len(progress) < 3 || progress[0] != 0 || progress[len(progress)-1] != 100 {
+				t.Fatalf("missing progress updates: %v", progress)
+			}
+			for index := 1; index < len(progress); index++ {
+				if progress[index] <= progress[index-1] {
+					t.Fatalf("repeated or decreasing progress: %v", progress)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardUpdateRejectsInvalidInputOrStoppedBridge(t *testing.T) {
+	b := NewBridge()
+	checksum := strings.Repeat("a", 64)
+	dest := filepath.Join(t.TempDir(), "release.part")
+	if _, err := b.FetchDashboardUpdateManifest(false); err == nil || !strings.Contains(err.Error(), "Tailscale") {
+		t.Fatalf("stopped bridge accepted manifest request: %v", err)
+	}
+	for _, tc := range []struct {
+		hash, dest, want string
+		size             int64
+	}{
+		{checksum, dest, "Tailscale", 1},
+		{"g" + checksum[1:], dest, "SHA-256", 1},
+		{checksum[1:], dest, "SHA-256", 1},
+		{checksum, dest, "120 MiB", 0},
+		{checksum, dest, "120 MiB", maxUpdateAPKBytes + 1},
+		{checksum, " ", "保存位置", 1},
+	} {
+		if err := b.DownloadDashboardUpdateAPK(tc.hash, tc.size, tc.dest, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("want %q, got %v", tc.want, err)
+		}
+	}
+	b = newUpdateTestBridge(t, "", func(http.ResponseWriter, *http.Request) {
+		t.Error("non-running session made a network request")
+	})
+	b.state = "connecting"
+	if _, err := b.FetchDashboardUpdateManifest(false); err == nil {
+		t.Error("connecting session accepted manifest request")
+	}
+	if err := b.DownloadDashboardUpdateAPK(checksum, 1, dest, nil); err == nil {
+		t.Error("connecting session accepted APK request")
+	}
+}
+
+func newUpdateTestBridge(t *testing.T, token string, serve http.HandlerFunc) *Bridge {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wantAuth := ""
+		if token != "" {
+			wantAuth = "Bearer " + token
+		}
+		if r.Header.Get("Authorization") != wantAuth || r.Header.Get("Accept-Encoding") != "identity" {
+			t.Error("incorrect update request headers")
+		}
+		serve(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	b := newNapCatTestBridge(t, upstream.Client())
+	b.active.proxy = testSession(t, testTarget(t, upstream.URL+"/dashboard"), token)
+	return b
+}
 
 const testProxyHost = "127.0.0.1:9876"
 
@@ -750,5 +922,253 @@ func TestAndroidLinkPreservesInterfacePrefixes(t *testing.T) {
 	if addresses[0].String() != "192.0.2.10/24" || addresses[1].String() != "fe80::1/64" ||
 		androidLink("", "192.0.2.10/24") != nil {
 		t.Fatalf("unexpected link address snapshot: %v", addresses)
+	}
+}
+
+func TestNapCatAPIRequest(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Accept-Encoding") != "identity" || r.Header.Get("Cookie") != "" {
+			t.Error("native NapCat request used unexpected headers")
+		}
+		switch r.URL.Path {
+		case "/prefix/api/auth/login":
+			payload, err := io.ReadAll(r.Body)
+			if err != nil || string(payload) != `{"hash":"fixture"}` || r.Method != "POST" ||
+				r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "" {
+				t.Error("incorrect NapCat login request")
+			}
+			_, _ = io.WriteString(w, `{"code":0}`)
+		case "/prefix/api/Log/GetLog":
+			if r.URL.RawQuery != "id=log%20%2B&literal=%252F" ||
+				r.Header.Get("Authorization") != "Bearer fixture-credential" ||
+				r.Method != "GET" || r.Header.Get("Content-Type") != "" {
+				t.Error("incorrect authenticated NapCat log request")
+			}
+			w.Header().Set("Content-Encoding", "identity")
+			_, _ = io.WriteString(w, "fixture log")
+		case "/prefix/api/limit", "/prefix/api/oversize":
+			size := napcatResponseLimit
+			if strings.HasSuffix(r.URL.Path, "oversize") {
+				size++
+			}
+			_, _ = io.WriteString(w, strings.Repeat("x", size))
+		case "/prefix/api/encoding":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = io.WriteString(w, "fixture private response")
+		case "/prefix/api/http-error":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "fixture private response")
+		case "/prefix/api/redirect":
+			http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+		case "/redirected":
+			t.Error("native NapCat request followed a redirect")
+		default:
+			t.Error("unexpected request sent to NapCat")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	client := upstream.Client()
+	client.CheckRedirect = rejectRedirect
+	b := newNapCatTestBridge(t, client)
+	if _, err := NewBridge().NapCatAPIRequest("GET", "/api/Log/GetLog", "", ""); err == nil {
+		t.Fatal("accepted a stopped bridge")
+	}
+	if _, err := b.NapCatAPIRequest("GET", "/api/Log/GetLog", "", ""); err == nil {
+		t.Fatal("accepted a missing NapCat target")
+	}
+	if err := b.SetNapCatTarget(upstream.URL + "/prefix/webui/?targetQuery=ignored"); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"get", "PUT", "HEAD", ""} {
+		if _, err := b.NapCatAPIRequest(method, "/api/Log/GetLog", "", ""); err == nil {
+			t.Errorf("accepted method %q", method)
+		}
+	}
+	for _, apiPath := range []string{
+		"https://example.invalid/api/Log/GetLog", "//example.invalid/api/Log/GetLog", "api/Log/GetLog",
+		"/webui/api/log", "/api", "/api/../webui", "/api/Log/../Log/GetLog",
+		"/api/%2e%2e/webui", "/api/Log%2f..%2fLog/GetLog", "/api/%252e%252e/webui",
+		"/api/log%5c..%5cprivate", "/api/#fragment", "/api/%zz",
+	} {
+		if _, err := b.NapCatAPIRequest("GET", apiPath, "", ""); err == nil {
+			t.Errorf("accepted path %q", apiPath)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatal("sent a request with an invalid method or path")
+	}
+	if got, err := b.NapCatAPIRequest("POST", "/api/auth/login", "", `{"hash":"fixture"}`); err != nil || got != `{"code":0}` {
+		t.Fatal("NapCat login response was not returned")
+	}
+	if got, err := b.NapCatAPIRequest("GET", "/api/Log/GetLog?id=log%20%2B&literal=%252F", "fixture-credential", ""); err != nil || got != "fixture log" {
+		t.Fatal("authenticated NapCat response was not returned")
+	}
+	if got, err := b.NapCatAPIRequest("GET", "/api/limit", "", ""); err != nil || len(got) != napcatResponseLimit {
+		t.Fatal("rejected a response exactly at the limit")
+	}
+	for _, tc := range []struct{ path, message string }{
+		{"/api/oversize", "NapCat 响应超过 4 MiB"},
+		{"/api/encoding", "NapCat 返回了不支持的内容编码"},
+		{"/api/http-error", "NapCat 请求失败（HTTP 502）"},
+		{"/api/redirect", "NapCat 请求失败（HTTP 307）"},
+	} {
+		got, err := b.NapCatAPIRequest("GET", tc.path, "fixture-credential", "")
+		if got != "" || err == nil || err.Error() != tc.message {
+			t.Errorf("%s did not return the expected sanitized error", tc.path)
+		}
+	}
+}
+
+type testNapCatLogs struct {
+	lines  chan string
+	closed chan string
+}
+
+func newTestNapCatLogs() *testNapCatLogs {
+	return &testNapCatLogs{lines: make(chan string, 8), closed: make(chan string, 2)}
+}
+
+func (l *testNapCatLogs) OnLogLine(line string)  { l.lines <- line }
+func (l *testNapCatLogs) OnClosed(reason string) { l.closed <- reason }
+
+func receiveNapCatTestValue[T any](t *testing.T, values <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-values:
+		return value
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for NapCat stream")
+		var zero T
+		return zero
+	}
+}
+
+func TestStartStopNapCatLogStream(t *testing.T) {
+	disconnected := make(chan string, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture-credential" ||
+			r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("Accept-Encoding") != "identity" {
+			t.Error("incorrect NapCat stream request")
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		_, _ = io.WriteString(w, ": heartbeat\r\nevent: log\r\ndata: first\r\ndata:  second\r\ndata:third\r\n\r\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		disconnected <- r.URL.Path
+	}))
+	t.Cleanup(upstream.Close)
+	client := upstream.Client()
+	// The short request timeout of the API client must not apply to SSE.
+	client.Timeout = time.Nanosecond
+	b := newNapCatTestBridge(t, client)
+	session := b.current()
+	session.server = new(tsnet.Server)
+	session.http = newLoopbackServer(session.ctx, nil)
+	t.Cleanup(b.Stop)
+
+	if err := b.StartNapCatLogStream("fixture-credential", newTestNapCatLogs()); err == nil {
+		t.Fatal("started a stream without a NapCat target")
+	}
+	target := upstream.URL + "/prefix"
+	if err := b.SetNapCatTarget(target); err != nil {
+		t.Fatal(err)
+	}
+	start := func() *testNapCatLogs {
+		t.Helper()
+		logs := newTestNapCatLogs()
+		if err := b.StartNapCatLogStream("fixture-credential", logs); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"first", " second", "third"} {
+			if got := receiveNapCatTestValue(t, logs.lines); got != want {
+				t.Errorf("SSE data = %q, want %q", got, want)
+			}
+		}
+		return logs
+	}
+	checkClosed := func(logs *testNapCatLogs, prefix string) {
+		t.Helper()
+		if reason := receiveNapCatTestValue(t, logs.closed); reason != "" {
+			t.Errorf("canceled stream reported an error: %q", reason)
+		}
+		if path := receiveNapCatTestValue(t, disconnected); path != prefix+"/api/Log/GetLogRealTime" {
+			t.Errorf("unexpected stream path %q", path)
+		}
+		select {
+		case <-logs.closed:
+			t.Error("duplicate closure callback")
+		default:
+		}
+	}
+
+	first := start()
+	if err := b.SetNapCatTarget(target + "/webui"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first.closed:
+		t.Fatal("reapplying the same target stopped the log stream")
+	default:
+	}
+	second := start()
+	checkClosed(first, "/prefix")
+	b.StopNapCatLogStream()
+	b.StopNapCatLogStream()
+	checkClosed(second, "/prefix")
+
+	third := start()
+	if err := b.SetNapCatTarget(upstream.URL + "/next"); err != nil {
+		t.Fatal(err)
+	}
+	checkClosed(third, "/prefix")
+	fourth := start()
+	if err := b.SetNapCatTarget(""); err != nil {
+		t.Fatal(err)
+	}
+	checkClosed(fourth, "/next")
+	if err := b.SetNapCatTarget(target); err != nil {
+		t.Fatal(err)
+	}
+	last := start()
+	b.Stop()
+	checkClosed(last, "/prefix")
+	session.napcatLogMu.Lock()
+	defer session.napcatLogMu.Unlock()
+	if session.napcatLog != nil {
+		t.Error("bridge retained a finished NapCat stream")
+	}
+}
+
+func TestNapCatLogStreamResponseErrors(t *testing.T) {
+	for _, tc := range []struct{ name, contentType, response, reason string }{
+		{"unauthorized", "application/json", `{"code":-1,"message":"Unauthorized"}`, napcatLogUnauthorized},
+		{"line limit", "text/event-stream", "data: " + strings.Repeat("x", napcatLogLineLimit), "无法读取 NapCat 实时日志"},
+		{"EOF", "text/event-stream", ": heartbeat\n\n", "NapCat 实时日志已断开"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = io.WriteString(w, tc.response)
+			}))
+			t.Cleanup(upstream.Close)
+			b := newNapCatTestBridge(t, upstream.Client())
+			if err := b.SetNapCatTarget(upstream.URL); err != nil {
+				t.Fatal(err)
+			}
+			logs := newTestNapCatLogs()
+			if err := b.StartNapCatLogStream("fixture-credential", logs); err != nil {
+				t.Fatal(err)
+			}
+			if reason := receiveNapCatTestValue(t, logs.closed); reason != tc.reason {
+				t.Errorf("unexpected stream closure: %q", reason)
+			}
+			select {
+			case <-logs.lines:
+				t.Error("unexpected log line")
+			default:
+			}
+		})
 	}
 }

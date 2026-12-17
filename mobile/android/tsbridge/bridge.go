@@ -40,15 +40,17 @@ type Bridge struct {
 }
 
 type bridgeSession struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	server    *tsnet.Server
-	local     *local.Client
-	client    *http.Client
-	transport *http.Transport
-	proxy     *proxySession
-	http      *http.Server
-	napcat    atomic.Pointer[napcatProxy]
+	ctx         context.Context
+	cancel      context.CancelFunc
+	server      *tsnet.Server
+	local       *local.Client
+	client      *http.Client
+	transport   *http.Transport
+	proxy       *proxySession
+	http        *http.Server
+	napcat      atomic.Pointer[napcatProxy]
+	napcatLogMu sync.Mutex
+	napcatLog   *napcatLogStream
 }
 
 // NewBridge creates a stopped bridge.
@@ -102,9 +104,7 @@ func (b *Bridge) Start(stateDir, hostname, targetURL, authKey, dashboardToken, d
 	transport := client.Transport.(*http.Transport)
 	transport.DisableCompression = false
 	// Prevent a diagnostic request from following redirects to another host.
-	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	client.CheckRedirect = rejectRedirect
 	ctx, cancel := context.WithCancel(context.Background())
 	session := &bridgeSession{
 		ctx: ctx, cancel: cancel, server: server, local: lc, client: client, transport: transport, proxy: proxy,
@@ -125,7 +125,11 @@ func (b *Bridge) SetNapCatTarget(napcatURL string) error {
 	session := b.current()
 	if strings.TrimSpace(napcatURL) == "" {
 		if session != nil {
-			if proxy := session.napcat.Swap(nil); proxy != nil {
+			session.napcatLogMu.Lock()
+			proxy := session.napcat.Swap(nil)
+			session.stopNapCatLogLocked()
+			session.napcatLogMu.Unlock()
+			if proxy != nil {
 				proxy.close()
 			}
 		}
@@ -138,8 +142,17 @@ func (b *Bridge) SetNapCatTarget(napcatURL string) error {
 	if session == nil {
 		return errors.New("连接尚未启动")
 	}
+	session.napcatLogMu.Lock()
+	defer session.napcatLogMu.Unlock()
 	if proxy := session.napcat.Load(); proxy != nil {
-		return proxy.updateTarget(target)
+		previous := proxy.route.Load()
+		if err := proxy.updateTarget(target); err != nil {
+			return err
+		}
+		if proxy.route.Load() != previous {
+			session.stopNapCatLogLocked()
+		}
+		return nil
 	}
 	proxy, err := startNapCatProxy(session.ctx, target, session.transport)
 	if err == nil {
@@ -298,6 +311,7 @@ func (b *Bridge) Stop() {
 		return
 	}
 	session.cancel()
+	session.stopNapCatLog()
 	if proxy := session.napcat.Swap(nil); proxy != nil {
 		proxy.close()
 	}

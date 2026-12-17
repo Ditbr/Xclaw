@@ -2,14 +2,18 @@ package io.xclaw.mobile
 
 import android.app.Application
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 
-internal data class StartupUpdate(val source: String, val manifest: UpdateManifest)
+internal data class StartupUpdate(val source: String, val result: UpdateCheckResult)
 
 class XclawApplication : Application() {
     internal val configStore by lazy { SecureConfigStore(this) }
@@ -26,11 +30,26 @@ class XclawApplication : Application() {
         if (startupUpdateChecked) return
         startupUpdateChecked = true
         updateScope.launch {
-            val manifest = runInterruptible(Dispatchers.IO) {
-                AppUpdater.checkForUpdate(source, BuildConfig.VERSION_CODE).getOrNull()
+            val firstConnection = if (source.isBlank() && !bridgeManager.isRunning()) {
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    bridgeManager.state.first { it.state == "running" && it.proxyOrigin.isNotEmpty() }
+                }
+            } else null
+            val initial = findUpdate(source)
+            val result = if (initial == null && firstConnection != null && !startupUpdateDismissed) {
+                firstConnection.await()
+                val savedSource = withContext(Dispatchers.IO) { configStore.load().getOrNull()?.updateSource }
+                if (savedSource?.isBlank() == true) findUpdate(savedSource) else null
+            } else {
+                firstConnection?.cancel()
+                initial
             }
-            if (manifest != null && !startupUpdateDismissed) _startupUpdate.value = StartupUpdate(source, manifest)
+            if (result != null && !startupUpdateDismissed) _startupUpdate.value = StartupUpdate(source, result)
         }
+    }
+
+    private suspend fun findUpdate(source: String): UpdateCheckResult? = runInterruptible(Dispatchers.IO) {
+        AppUpdater.checkForUpdate(source, BuildConfig.VERSION_CODE, bridgeManager).getOrNull()
     }
 
     internal fun dismissStartupUpdate() {

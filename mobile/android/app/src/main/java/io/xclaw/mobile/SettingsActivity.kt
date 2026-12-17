@@ -36,7 +36,7 @@ class SettingsActivity : AppCompatActivity() {
     private var testing = false
     private var napcatDiagnostic = ""
     private var testingNapcat = false
-    private var availableUpdate: UpdateManifest? = null
+    private var availableUpdate: UpdateCheckResult? = null
     private var downloadedApk: File? = null
     private var updating = false
     private val installPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -61,7 +61,9 @@ class SettingsActivity : AppCompatActivity() {
         binding.save.setOnClickListener { save() }
         binding.testConnection.setOnClickListener { testConnection() }
         binding.testNapcat.setOnClickListener { testNapCat() }
+        binding.openNapcat.setOnClickListener { startActivity(Intent(this, NapCatActivity::class.java)) }
         binding.napcatUrl.doAfterTextChanged { render(manager.state.value) }
+        binding.napcatToken.doAfterTextChanged { render(manager.state.value) }
         binding.logout.setOnClickListener { confirmLogout() }
         binding.currentVersion.text = "当前版本：v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
         binding.updateStatus.doAfterTextChanged { binding.updateStatus.isVisible = !it.isNullOrEmpty() }
@@ -99,7 +101,7 @@ class SettingsActivity : AppCompatActivity() {
                     renderUpdate()
                 }
                 if (openUpdate) {
-                    availableUpdate = app.startupUpdate.value?.takeIf { update -> update.source == it.updateSource }?.manifest
+                    availableUpdate = app.startupUpdate.value?.takeIf { update -> update.source == it.updateSource }?.result
                 }
             }.onFailure { toast("无法读取加密配置") }
             render(manager.state.value)
@@ -177,7 +179,9 @@ class SettingsActivity : AppCompatActivity() {
         availableUpdate = null
         downloadedApk = null
         withUpdateState("正在检查更新…") {
-            runInterruptible(Dispatchers.IO) { AppUpdater.checkForUpdate(source, BuildConfig.VERSION_CODE) }
+            runInterruptible(Dispatchers.IO) {
+                AppUpdater.checkForUpdate(source, BuildConfig.VERSION_CODE, manager, refresh = true)
+            }
                 .onSuccess {
                     availableUpdate = it
                     binding.updateStatus.text = if (it == null) "已是最新版本" else ""
@@ -187,11 +191,11 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun downloadUpdate() {
-        val manifest = availableUpdate ?: return
+        val update = availableUpdate ?: return
         val source = validatedUpdateSource() ?: return
         withUpdateState("正在下载 0%…") {
             runInterruptible(Dispatchers.IO) {
-                AppUpdater.downloadAndVerifyApk(applicationContext, manifest, source) { percent ->
+                AppUpdater.downloadAndVerifyApk(applicationContext, update, source, manager) { percent ->
                     lifecycleScope.launch {
                         if (updating) {
                             binding.updateStatus.text = if (percent == 100) "正在校验安装包…" else "正在下载 $percent%…"
@@ -240,11 +244,12 @@ class SettingsActivity : AppCompatActivity() {
         binding.downloadUpdate.isVisible = availableUpdate != null || downloadedApk != null
         binding.downloadUpdate.text = if (downloadedApk == null) "下载并安装" else "安装已校验的更新"
         binding.updateDetails.isVisible = availableUpdate != null
-        binding.updateDetails.text = availableUpdate?.let {
-            val size = Formatter.formatFileSize(this, it.sizeBytes)
+        binding.updateDetails.text = availableUpdate?.let { (manifest, channel) ->
+            val size = Formatter.formatFileSize(this, manifest.sizeBytes)
             buildString {
-                append("新版本 v${it.versionName} · $size")
-                if (it.notes.isNotBlank()) append("\n").append(it.notes)
+                append("新版本 v${manifest.versionName} · $size")
+                append("\n").append(channel.label)
+                if (manifest.notes.isNotBlank()) append("\n").append(manifest.notes)
             }
         }
     }
@@ -346,9 +351,13 @@ class SettingsActivity : AppCompatActivity() {
         binding.testConnection.isEnabled = !working && !testing && state.state == "running"
         val napcatUrl = binding.napcatUrl.text.toString().trim()
         val napcatSaved = napcatUrl.isNotEmpty() && napcatUrl == savedConfig?.napcatUrl
-        binding.testNapcat.isVisible = napcatUrl.isNotEmpty()
-        binding.testNapcat.isEnabled = !working && !testingNapcat && napcatSaved &&
+        val napcatReady = napcatSaved && state.napcatConfigured &&
             state.state == "running" && state.napcatProxyOrigin.isNotEmpty()
+        binding.testNapcat.isVisible = napcatUrl.isNotEmpty()
+        binding.testNapcat.isEnabled = !working && !testingNapcat && napcatReady
+        binding.openNapcat.isVisible = napcatReady &&
+            binding.napcatToken.text.toString().trim() == savedConfig?.napcatToken
+        binding.openNapcat.isEnabled = binding.openNapcat.isVisible && !working
         binding.logout.isEnabled = !working && !updating && savedConfig != null && state.state == "running"
         binding.diagnostics.text = buildString {
             append("Tailscale IP  ").append(state.tailscaleIp.ifEmpty { "—" })

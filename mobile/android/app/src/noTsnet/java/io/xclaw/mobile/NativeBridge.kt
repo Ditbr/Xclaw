@@ -9,10 +9,17 @@ internal class NativeBridge {
     fun proxyOrigin(): String = missing()
     fun bootstrapUrl(): String = missing()
     fun testConnection(): String = missing()
+    fun fetchDashboardUpdateManifest(refresh: Boolean): String = missing()
+    fun downloadDashboardUpdateApk(
+        expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,
+    ): Unit = missing()
     fun setNapCatTarget(url: String): Unit = missing()
     fun napCatProxyOrigin(): String = missing()
     fun napCatBootstrapUrl(): String = missing()
     fun testNapCatConnection(): String = missing()
+    fun napCatApiRequest(method: String, apiPath: String, bearerToken: String, bodyJSON: String): String = missing()
+    fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener): Unit = missing()
+    fun stopNapCatLogStream() = Unit
     fun logout(): Unit = missing()
     fun stop(): Unit = missing()
 

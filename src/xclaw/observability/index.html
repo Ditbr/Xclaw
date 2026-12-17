@@ -127,6 +127,17 @@ button:disabled { opacity: .5; cursor: default; }
   color: var(--faint); margin-bottom: 4px;
 }
 .menu-group { display: grid; gap: 2px; }
+.menu-group[hidden] { display: none; }
+#nav-napcat .menu-arrow {
+  width: 14px; height: 14px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round;
+  color: var(--faint);
+  transition: transform .18s cubic-bezier(.2, 0, 0, 1), color .18s cubic-bezier(.2, 0, 0, 1);
+}
+#nav-napcat:hover .menu-arrow, #nav-napcat:focus-visible .menu-arrow {
+  color: var(--text-2); transform: translateX(2px);
+}
 .menu-item {
   display: flex; align-items: center; gap: 10px;
   width: 100%; padding: 9px 10px; border: 0; border-radius: 9px;
@@ -894,7 +905,8 @@ body.detail-lock { overflow: hidden; }
 
 @media (prefers-reduced-motion: reduce) {
   .app, .sidebar, .sidebar > *,
-  #sidebar-collapse .sidebar-pane, #sidebar-collapse .sidebar-chevron { transition: none; }
+  #sidebar-collapse .sidebar-pane, #sidebar-collapse .sidebar-chevron,
+  #nav-napcat .menu-arrow { transition: none; }
   .chart-bars.is-animated .chart-bar-rise,
   .trend.is-animated .trend-line, .trend.is-animated .trend-area, .trend.is-animated .trend-band,
   .gauge.is-animated .gauge-arc,
@@ -999,6 +1011,7 @@ body.tools-open .tools-scrim { display: block; }
   body.drawer-open .scrim { display: block; }
   #menu-toggle { display: grid; }
   #sidebar-collapse { display: none; }
+  #nav-napcat { min-height: 44px; }
   .drawer-updated { display: block; }
   .main-col, .content { min-width: 0; overflow-x: clip; }
 
@@ -1187,6 +1200,14 @@ body.tools-open .tools-scrim { display: block; }
           <span class="menu-text">Scheduled Jobs</span>
         </button>
       </div>
+      <div class="menu-group" id="app-tools-group" hidden>
+        <p class="menu-label">客户端</p>
+        <button class="menu-item" type="button" id="nav-napcat" title="QQ 登录">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4z"/><path d="M14 14h2.5v2.5H14zM20 14v2.5M14 20h2.5M20 20h.01"/></svg>
+          <span class="menu-text">QQ 登录</span>
+          <svg class="menu-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
+      </div>
     </nav>
     <button class="side-health" type="button" id="side-health" title="健康状态">
       <span class="side-health-row"><span class="dot" id="side-dot"></span><span class="side-health-label">健康状态</span></span>
@@ -1299,6 +1320,17 @@ const toolsScrim = document.querySelector('#tools-scrim');
 const authManaged = document.querySelector('#auth-managed');
 const authFields = document.querySelector('#auth-fields');
 const drawerUpdated = document.querySelector('#drawer-updated');
+const appToolsGroup = document.querySelector('#app-tools-group');
+const napcatEntry = document.querySelector('#nav-napcat');
+appToolsGroup.hidden = true;
+window.__xclawSetNapCatAvailable = available => {
+  const bridge = window.xclawApp;
+  appToolsGroup.hidden = !(Boolean(available) && typeof bridge?.postMessage === 'function');
+};
+napcatEntry.addEventListener('click', () => {
+  closeDrawer();
+  if (typeof window.xclawApp?.postMessage === 'function') window.xclawApp.postMessage('open_napcat');
+});
 const savedTokenKey = "xclaw-dashboard-token";
 const sessionTokenKey = "xclaw-dashboard-token-session";
 function storageRead(store, key) {

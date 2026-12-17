@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import logging
+import os
 import re
 from base64 import b64encode
 from contextlib import asynccontextmanager, suppress
@@ -10,12 +11,13 @@ from hashlib import sha256
 from hmac import compare_digest
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, field_validator
 from starlette._utils import get_route_path
 from starlette.datastructures import Headers
@@ -47,11 +49,18 @@ from xclaw.observability.diagnostics import (
 )
 from xclaw.observability.hardware import HardwareMonitor
 from xclaw.observability.runtime import CHANNELS, utc_now
+from xclaw.observability.updates import (
+    SHA256_PATTERN,
+    AndroidUpdateRelay,
+    UpdateRelayConflictError,
+    UpdateRelayUpstreamError,
+)
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import HybridRetriever
 
 Limit = Annotated[int, Query(ge=1, le=500)]
 WatchJobID = Annotated[int, PathParam(ge=1)]
+_APK_MEDIA_TYPE = "application/vnd.android.package-archive"
 logger = logging.getLogger(__name__)
 
 
@@ -79,7 +88,8 @@ def _api_gzip(app: ASGIApp) -> ASGIApp:
     compressed = GZipMiddleware(app, minimum_size=500, compresslevel=6)
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and get_route_path(scope).startswith("/api/"):
+        path = get_route_path(scope) if scope["type"] == "http" else ""
+        if path.startswith("/api/") and path != "/api/app-update/apk":
             headers = Headers(scope=scope)
             if _accepts_gzip(headers):
                 # Starlette checks for a literal gzip token without parsing weights.
@@ -126,6 +136,29 @@ class _ResetBotControls(BaseModel):
         return value
 
 
+class _UpdateApkResponse(FileResponse):
+    def __init__(self, path: Path, filename: str) -> None:
+        self._snapshot = TemporaryDirectory(prefix=".serving-", dir=path.parent)
+        try:
+            link = Path(self._snapshot.name) / path.name
+            # Keep the verified inode available even if another request refreshes the APK cache.
+            os.link(path, link)
+            super().__init__(link, media_type=_APK_MEDIA_TYPE, filename=filename)
+        except BaseException:
+            self._snapshot.cleanup()
+            raise
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            # FileResponse must open the file before this request cleans up its link.
+            extensions = scope.get("extensions", {}).copy()
+            extensions.pop("http.response.pathsend", None)
+            scope = {**scope, "extensions": extensions}
+            await super().__call__(scope, receive, send)
+        finally:
+            self._snapshot.cleanup()
+
+
 def create_dashboard_app(
     settings: Settings, db: Database, *, start_alert_monitor: bool = True,
 ) -> FastAPI:
@@ -133,6 +166,7 @@ def create_dashboard_app(
     retriever = HybridRetriever(db, settings)
     hardware_monitor = HardwareMonitor()
     runner = DashboardActionRunner(settings)
+    update_relay = AndroidUpdateRelay(settings)
 
     async def evaluate_for_alerts():
         probes = (
@@ -160,7 +194,10 @@ def create_dashboard_app(
                     with suppress(asyncio.CancelledError):
                         await task
             finally:
-                await runner.aclose()
+                try:
+                    await runner.aclose()
+                finally:
+                    await update_relay.aclose()
 
     app = FastAPI(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
@@ -246,6 +283,37 @@ def create_dashboard_app(
                 headers={**page_headers, "Content-Encoding": "gzip"},
             )
         return Response(page_bytes, media_type="text/html; charset=utf-8", headers=page_headers)
+
+    @api.get("/app-update/manifest")
+    async def app_update_manifest(refresh: bool = False):
+        try:
+            return await update_relay.get_manifest(refresh=refresh)
+        except UpdateRelayUpstreamError as error:
+            raise HTTPException(502, str(error)) from error
+
+    @api.get("/app-update/apk")
+    async def app_update_apk(
+        sha256: Annotated[str | None, Query(pattern=f"^{SHA256_PATTERN}$")] = None,
+    ):
+        try:
+            for attempt in range(2):
+                path, manifest = await update_relay.get_apk(expected_sha256=sha256)
+                filename = manifest["apk_name"]
+                if path.name != f"xclaw-{manifest['sha256']}.apk":
+                    return FileResponse(path, media_type=_APK_MEDIA_TYPE, filename=filename)
+                try:
+                    return _UpdateApkResponse(path, filename=filename)
+                except FileNotFoundError:
+                    if attempt == 1:
+                        raise UpdateRelayUpstreamError(
+                            "Android update APK changed during download",
+                        ) from None
+        except UpdateRelayConflictError as error:
+            raise HTTPException(409, str(error)) from error
+        except UpdateRelayUpstreamError as error:
+            raise HTTPException(502, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
 
     @api.get("/actions")
     async def actions():

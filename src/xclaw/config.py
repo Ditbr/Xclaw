@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import yaml
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from xclaw.models import SourceConfig, SourcesFile
 
@@ -63,6 +64,16 @@ class Settings(BaseSettings):
     dashboard_alert_cooldown_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     dashboard_alert_min_severity: Literal["warning", "critical"] = "warning"
     dashboard_alert_probe_endpoints: bool = True
+    android_update_manifest_url: str = (
+        "https://github.com/Ditbr/Xclaw/releases/download/android-latest/update-manifest.json"
+    )
+    android_update_mirrors: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [
+        "https://gh-proxy.org/", "https://hk.gh-proxy.org/", "https://cdn.gh-proxy.org/",
+    ])
+    android_update_cache_ttl_seconds: float = Field(
+        default=300.0, ge=0.0, le=86400.0, allow_inf_nan=False,
+    )
+    android_update_proxy_url: str = Field(default="", repr=False)
     generated_artifact_max_age_days: int = Field(default=14, ge=1)
     generated_artifact_max_files: int = Field(default=50, ge=1)
     generated_artifact_max_total_mb: int = Field(default=100, ge=1)
@@ -165,6 +176,16 @@ class Settings(BaseSettings):
     pushplus_token: str = Field(default="", repr=False)
     pushplus_topic: str = ""
     pushplus_channel: str = "wechat"
+
+    @field_validator("android_update_mirrors", mode="before")
+    @classmethod
+    def parse_android_update_mirrors(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = value.strip()
+            if value.startswith("["):
+                return json.loads(value)
+            return [prefix.strip() for prefix in value.split(",") if prefix.strip()]
+        return value
 
     @property
     def tavily_api_keys(self) -> tuple[str, ...]:
