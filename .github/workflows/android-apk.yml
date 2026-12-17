@@ -3,7 +3,7 @@ name: Android APK
 on:
   push:
     branches: [main]
-    paths: ['mobile/android/**', '.github/workflows/android-apk.yml']
+    paths: ['mobile/android/**']
   pull_request:
     paths: ['mobile/android/**', '.github/workflows/android-apk.yml']
   workflow_dispatch:
@@ -16,12 +16,18 @@ on:
         options:
           - android/arm64
           - android/arm64,android/amd64
+      backfill_run_ids:
+        description: Comma-separated workflow run IDs to backfill as standalone versioned releases
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   android-apk:
+    if: github.event_name != 'workflow_dispatch' || inputs.backfill_run_ids == ''
     runs-on: ubuntu-latest
     outputs:
       signed: ${{ steps.release-build.outputs.signed }}
@@ -200,35 +206,139 @@ jobs:
         with:
           name: xclaw-android-apk
 
-      - name: Publish android-latest
+      - name: Publish versioned release and android-latest
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag=android-latest
+          rolling_tag=android-latest
           version_code="$(jq -er '.version_code' update-manifest.json)"
           XCLAW_VERSION_NAME="$(jq -er '.version_name' update-manifest.json)"
+          version_tag="v${XCLAW_VERSION_NAME}"
           sha="$(jq -er '.sha256' update-manifest.json)"
-          title="Xclaw Android 最新版 (v${XCLAW_VERSION_NAME})"
+          versioned_apk="xclaw-android-${version_tag}-arm64.apk"
+          cp xclaw-android-arm64.apk "$versioned_apk"
           notes_file="$RUNNER_TEMP/xclaw-android-release-notes.md"
           {
-            printf '版本 v%s (build %s)\n\nSHA-256 `%s`\n\n' "$XCLAW_VERSION_NAME" "$version_code" "$sha"
+            printf '版本 %s (build %s)\n\nSHA-256 `%s`\n\n' "$version_tag" "$version_code" "$sha"
             jq -r '.notes' update-manifest.json
           } > "$notes_file"
 
-          if assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"; then
+          is_newest=true
+          rolling_exists=false
+          if assets="$(gh release view "$rolling_tag" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+            rolling_exists=true
             if grep -Fxq 'update-manifest.json' <<< "$assets"; then
-              published_code="$(gh release download "$tag" --pattern update-manifest.json --output - | jq -er '.version_code')"
+              published_code="$(gh release download "$rolling_tag" --pattern update-manifest.json --output - | jq -er '.version_code')"
               if (( published_code > version_code )); then
-                echo "A newer Android build is already published."
-                exit 0
+                is_newest=false
               fi
             fi
-            gh release upload "$tag" xclaw-android-arm64.apk --clobber
-            gh release upload "$tag" update-manifest.json --clobber
-            gh release edit "$tag" --title "$title" --notes-file "$notes_file" --draft=false
+          fi
+
+          latest_flag="--latest=false"
+          if [[ "$is_newest" == "true" ]]; then
+            latest_flag="--latest"
+          fi
+
+          if gh release view "$version_tag" >/dev/null 2>&1; then
+            gh release upload "$version_tag" "$versioned_apk" update-manifest.json --clobber
+            gh release edit "$version_tag" --title "Xclaw Android ${version_tag}" --notes-file "$notes_file" --draft=false "$latest_flag"
           else
-            gh release create "$tag" xclaw-android-arm64.apk update-manifest.json \
-              --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file"
+            gh release create "$version_tag" "$versioned_apk" update-manifest.json \
+              --target "$GITHUB_SHA" --title "Xclaw Android ${version_tag}" --notes-file "$notes_file" "$latest_flag"
+          fi
+
+          if [[ "$is_newest" != "true" ]]; then
+            echo "A newer Android build is already published on ${rolling_tag}."
+            exit 0
+          fi
+
+          rolling_title="Xclaw Android 最新版 (${version_tag})"
+          if [[ "$rolling_exists" == "true" ]]; then
+            gh release upload "$rolling_tag" xclaw-android-arm64.apk update-manifest.json --clobber
+            gh release edit "$rolling_tag" --title "$rolling_title" --notes-file "$notes_file" --draft=false --latest=false
+          else
+            gh release create "$rolling_tag" xclaw-android-arm64.apk update-manifest.json \
+              --target "$GITHUB_SHA" --title "$rolling_title" --notes-file "$notes_file" --latest=false
+          fi
+
+  backfill-android-releases:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.backfill_run_ids != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: android-latest-release
+      queue: max
+    steps:
+      - name: Backfill standalone versioned releases from signed artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BACKFILL_RUN_IDS: ${{ inputs.backfill_run_ids }}
+        run: |
+          set -euo pipefail
+          rolling_tag=android-latest
+          latest_code=0
+          if gh release view "$rolling_tag" >/dev/null 2>&1; then
+            latest_code="$(gh release download "$rolling_tag" --pattern update-manifest.json --output - | jq -er '.version_code')"
+          fi
+
+          IFS=',' read -ra run_ids <<< "$BACKFILL_RUN_IDS"
+          for raw_id in "${run_ids[@]}"; do
+            run_id="${raw_id//[[:space:]]/}"
+            [[ -z "$run_id" ]] && continue
+            [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "Invalid run ID: $run_id"; exit 2; }
+
+            work="$RUNNER_TEMP/backfill-$run_id"
+            rm -rf "$work"
+            mkdir -p "$work"
+            head_sha="$(gh api "repos/${GH_REPO}/actions/runs/${run_id}" --jq '.head_sha')"
+            gh run download "$run_id" -n xclaw-android-apk -D "$work"
+
+            manifest="$work/update-manifest.json"
+            apk="$work/xclaw-android-arm64.apk"
+            [[ -f "$manifest" && -f "$apk" ]] || { echo "Run $run_id is missing signed manifest or APK"; exit 1; }
+
+            version_code="$(jq -er '.version_code' "$manifest")"
+            version_name="$(jq -er '.version_name' "$manifest")"
+            expected_sha="$(jq -er '.sha256' "$manifest")"
+            expected_size="$(jq -er '.size_bytes' "$manifest")"
+            actual_sha="$(sha256sum "$apk" | awk '{print $1}')"
+            actual_size="$(stat -c%s "$apk")"
+            if [[ "$actual_sha" != "$expected_sha" || "$actual_size" != "$expected_size" ]]; then
+              echo "Verification failed for run $run_id"
+              exit 1
+            fi
+
+            version_tag="v${version_name}"
+            versioned_apk="$work/xclaw-android-${version_tag}-arm64.apk"
+            cp "$apk" "$versioned_apk"
+            notes_file="$work/notes.md"
+            {
+              printf '版本 %s (build %s)\n\nSHA-256 `%s`\n\n' "$version_tag" "$version_code" "$expected_sha"
+              jq -r '.notes' "$manifest"
+            } > "$notes_file"
+
+            latest_flag="--latest=false"
+            if (( version_code >= latest_code )); then
+              latest_flag="--latest"
+              latest_code="$version_code"
+            fi
+
+            if gh release view "$version_tag" >/dev/null 2>&1; then
+              gh release upload "$version_tag" "$versioned_apk" "$manifest" --clobber
+              gh release edit "$version_tag" --title "Xclaw Android ${version_tag}" --notes-file "$notes_file" --draft=false "$latest_flag"
+            else
+              gh release create "$version_tag" "$versioned_apk" "$manifest" \
+                --target "$head_sha" --title "Xclaw Android ${version_tag}" --notes-file "$notes_file" "$latest_flag"
+            fi
+          done
+
+          if gh release view "$rolling_tag" >/dev/null 2>&1; then
+            gh release edit "$rolling_tag" --latest=false
           fi
