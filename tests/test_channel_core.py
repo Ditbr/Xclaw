@@ -28,7 +28,7 @@ from xclaw.channels.qq import QQBotService
 from xclaw.config import Settings
 from xclaw.llm import router as llm_router
 from xclaw.llm.image_gen import GeneratedImage
-from xclaw.observability.controls import BotControlsPolicy, save_bot_controls
+from xclaw.observability.controls import BotControlsPolicy, GroupUserRule, save_bot_controls
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.heartbeat import Heartbeat
 from xclaw.storage.db import Database
@@ -172,6 +172,268 @@ class MediaMessenger(ImageEditingMessenger):
 
     def reply_file(self, message_id, data, *, filename):
         self.files.append((message_id, data, filename))
+
+
+async def test_group_user_mute_covers_all_messages_and_updates_live(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    messenger = MediaMessenger()
+    service = AssistantService(db, settings, messenger, admin_open_ids=frozenset({"67891"}))
+    run = AsyncMock(return_value="done")
+    monkeypatch.setattr(service, "_run_agent", run)
+    group = "onebot:group:12345"
+    user = "67890"
+
+    async def text(message_id, chat_id=group, sender=user, body="hello"):
+        return await service.handle_text_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender, text=body,
+        )
+
+    assert await text("before")
+    save_bot_controls(db, BotControlsPolicy(group_user_rules=[
+        GroupUserRule(group_id="12345", user_id=sender, muted=True) for sender in (user, "67891")
+    ]))
+    run.reset_mock()
+    messenger.replies.clear()
+    assert not await text("muted")
+    assert not await text("command", body="/help")
+    assert not await service.handle_image_message(
+        chat_id=group, message_id="image", sender_open_id=user, image_key="key",
+    )
+    assert not await service.handle_file_message(
+        chat_id=group, message_id="file", sender_open_id=user, file_key="key", file_name="file.pdf",
+    )
+    assert not messenger.texts and not messenger.replies and not messenger.downloads
+    run.assert_not_awaited()
+    assert await text("other-group", chat_id="onebot:group:12346")
+    assert await text("private", chat_id=f"onebot:private:{user}")
+    assert await text("other-user", sender="67892")
+    assert await text("admin", sender="67891")
+    save_bot_controls(db, BotControlsPolicy())
+    assert await text("unmuted")
+    assert run.await_count == 5
+
+
+async def test_group_user_media_override_applies_to_tools_and_edits(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    router = ScriptedRouter([[choice({"content": "done"}, "stop")] for _ in range(4)])
+    messenger = MediaMessenger()
+    service = AssistantService(
+        db, settings, messenger, router=router, admin_open_ids=frozenset({"ou_admin"}),
+    )
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edit.png"))
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+    chat = "oc_target"
+
+    def rule(sender, allow):
+        return GroupUserRule(channel="feishu", group_id=chat, user_id=sender, allow_media=allow)
+
+    async def text(message_id, sender="ou_member", body="draw"):
+        assert await service.handle_text_message(
+            chat_id=chat, message_id=message_id, sender_open_id=sender, text=body,
+        )
+
+    async def image(message_id):
+        assert await service.handle_image_message(
+            chat_id=chat, message_id=message_id, sender_open_id="ou_member",
+            image_key="key", prompt="把背景换成海边",
+        )
+
+    save_bot_controls(db, BotControlsPolicy(
+        media_admin_only=True, group_user_rules=[rule("ou_member", True)],
+    ))
+    await text("granted")
+    await image("granted-caption")
+    await text("granted-command", body="/edit make it blue")
+    await text("inherited", sender="ou_other")
+    assert [item[0] for item in messenger.images] == ["granted-caption", "granted-command"]
+    save_bot_controls(db, BotControlsPolicy(group_user_rules=[
+        rule("ou_member", False), rule("ou_admin", False),
+    ]))
+    await text("denied")
+    await image("denied-caption")
+    await text("denied-command", body="/edit make it red")
+    await text("admin", sender="ou_admin")
+    assert edit.await_count == 2
+    assert [item[0] for item in messenger.downloads] == ["granted-caption"]
+    assert messenger.texts[-2:] == [
+        ("denied-caption", "当前群内已限制你的生图/文件生成权限。"),
+        ("denied-command", "当前群内已限制你的生图/文件生成权限。"),
+    ]
+    media_names = {"generate_image", "edit_image", "generate_file"}
+    tools_by_turn = [
+        {tool["function"]["name"] for tool in options["tools"]} for _, options in router.requests
+    ]
+    assert [tools & media_names for tools in tools_by_turn] == [
+        media_names, set(), set(), media_names,
+    ]
+
+
+async def test_group_user_web_and_watchlist_rules_gate_tools_and_commands(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    router = ScriptedRouter([[choice({"content": "done"}, "stop")] for _ in range(4)])
+    messenger = Messenger()
+    service = AssistantService(
+        db, settings, messenger, router=router, admin_open_ids=frozenset({"uid-admin"}),
+    )
+    search = AsyncMock(return_value=core.WebSearchResponse(provider="test", hits=[]))
+    monkeypatch.setattr(core, "web_search", search)
+    chat = "qq:group:g-1"
+    save_bot_controls(db, BotControlsPolicy(group_user_rules=[
+        GroupUserRule(
+            channel="qq", group_id="g-1", user_id=sender,
+            allow_web_tools=False, allow_watchlist=False,
+        )
+        for sender in ("uid-user", "uid-admin")
+    ]))
+
+    async def text(message_id, body="hello", *, chat_id=chat, sender="uid-user"):
+        assert await service.handle_text_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender, text=body,
+        )
+
+    await text("restricted")
+    await text("other-group", chat_id="qq:group:g-2")
+    await text("private", chat_id="qq:c2c:uid-user")
+    await text("admin", sender="uid-admin")
+    gated_tools = {
+        "web_search", "read_url", "github_repo_updates",
+        "create_watch_job", "list_watch_jobs", "manage_watch_job",
+    }
+    tools_by_turn = [
+        {tool["function"]["name"] for tool in options["tools"]} for _, options in router.requests
+    ]
+    assert [tools & gated_tools for tools in tools_by_turn] == [
+        set(), gated_tools, gated_tools, gated_tools,
+    ]
+    for cmd in ("/jobs", "/remind", "/watch", "/runjob", "/unjob"):
+        await text(cmd, f"{cmd} 09:00 test")
+        assert messenger.texts[-1] == (cmd, "当前群内已限制你的定时任务权限。")
+    await text("blocked-web", "/web test")
+    await text("blocked-ingest", "/ingest https://example.com")
+    assert messenger.texts[-2:] == [
+        ("blocked-web", "当前群内已限制你的联网工具权限。"),
+        ("blocked-ingest", "当前群内已限制你的联网工具权限。"),
+    ]
+    search.assert_not_awaited()
+    assert db.list_watch_jobs(chat) == []
+    await text("admin-web", "/web test", sender="uid-admin")
+    search.assert_awaited_once_with("test", settings=settings)
+    await text("admin-job", "/remind 09:00 test", sender="uid-admin")
+    assert len(db.list_watch_jobs(chat)) == 1
+
+
+async def test_group_user_chat_quota_is_independent_and_zero_overrides_global(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    messenger = Messenger()
+    service = AssistantService(db, settings, messenger, admin_open_ids=frozenset({"67891"}))
+    run = AsyncMock(return_value="done")
+    monkeypatch.setattr(service, "_run_agent", run)
+    now = 100.0
+    monkeypatch.setattr(core, "monotonic", lambda: now)
+    save_bot_controls(db, BotControlsPolicy(
+        chat_rate_limit_per_hour=1,
+        group_user_rules=[
+            GroupUserRule(group_id=group, user_id=user, chat_rate_limit_per_hour=limit)
+            for group, user, limit in (
+                ("12345", "67890", 2), ("12346", "67890", 2),
+                ("12347", "67890", 0), ("12345", "67891", 1),
+            )
+        ],
+    ))
+
+    async def text(group, allowed, *, sender="67890"):
+        calls = run.await_count
+        message_id = f"msg-{len(service._seen_messages)}"
+        assert await service.handle_text_message(
+            chat_id=f"onebot:group:{group}", message_id=message_id, sender_open_id=sender,
+            text="hello",
+        )
+        assert run.await_count == calls + allowed
+        if not allowed:
+            limit = 2 if group == "12345" else 1
+            assert messenger.texts[-1] == (
+                message_id, f"本小时对话次数已达上限（{limit} 次/小时），请稍后再试。",
+            )
+
+    await text("12345", True, sender=" 67890 ")
+    await text("12345", True)
+    await text("12345", False)
+    await text("12346", True)
+    await text("12347", True)
+    await text("12347", True)
+    await text("12348", True)
+    await text("12349", False)
+    await text("12345", True, sender="67891")
+    await text("12345", True, sender="67891")
+    now += 3600
+    await text("12345", True)
+
+
+async def test_group_user_media_quota_is_shared_by_tools_and_edits_within_each_group(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    messenger = MediaMessenger()
+    service = AssistantService(
+        db, settings, messenger, router=ScriptedRouter([]), admin_open_ids=frozenset({"67891"}),
+    )
+    generate = AsyncMock(return_value=GeneratedImage(b"generated", "image/png", "generated.png"))
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edit.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+    now = 100.0
+    monkeypatch.setattr(core, "monotonic", lambda: now)
+    results = {}
+
+    async def run(self, question, registry, **kwargs):
+        results[question] = await registry.call("generate_image", {"prompt": question})
+        return SimpleNamespace(text="done")
+
+    monkeypatch.setattr(core.AgentLoop, "run", run)
+    save_bot_controls(db, BotControlsPolicy(
+        media_daily_limit=1,
+        group_user_rules=[
+            GroupUserRule(group_id=group, user_id=user, media_daily_limit=limit)
+            for group, user, limit in (
+                ("12345", "67890", 2), ("12346", "67890", 2),
+                ("12347", "67890", 0), ("12345", "67891", 1),
+            )
+        ],
+    ))
+
+    async def draw(group, message_id, *, sender="67890"):
+        assert await service.handle_text_message(
+            chat_id=f"onebot:group:{group}", message_id=message_id, sender_open_id=sender,
+            text=message_id,
+        )
+        return results[message_id]
+
+    assert (await draw("12345", "first"))["ok"]
+    assert await service.handle_image_message(
+        chat_id="onebot:group:12345", message_id="caption", image_key="key",
+        sender_open_id=" 67890 ", prompt="/edit make it blue",
+    )
+    assert (await draw("12345", "limited")) == {
+        "ok": False, "error": "今日图片生成/编辑次数已达上限（2 次/24小时），请明日再试。",
+    }
+    edit.assert_awaited_once()
+    assert (await draw("12346", "other-group"))["ok"]
+    assert (await draw("12347", "unlimited-first"))["ok"]
+    assert (await draw("12347", "unlimited-second"))["ok"]
+    assert (await draw("12348", "global-first"))["ok"]
+    assert not (await draw("12349", "global-shared"))["ok"]
+    assert (await draw("12345", "admin-first", sender="67891"))["ok"]
+    assert (await draw("12345", "admin-second", sender="67891"))["ok"]
+    now += 24 * 60 * 60
+    assert (await draw("12345", "expired"))["ok"]
 
 
 async def test_media_admin_gate_removes_tools_and_blocks_direct_edits(

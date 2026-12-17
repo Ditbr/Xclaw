@@ -41,6 +41,31 @@ internal data class NapCatLoginStatus(
 internal data class NapCatAccountInfo(val uin: String, val nick: String, val online: Boolean, val avatarUrl: String)
 internal data class NapCatQuickAccount(val uin: String, val nick: String)
 internal data class NapCatQrRefresh(val qrcodeUrl: String, val restarting: Boolean)
+internal data class NapCatContactItem(val id: String, val name: String, val subtitle: String)
+internal data class NapCatNetworkEndpoint(
+    val bucket: String,
+    val index: Int,
+    val typeLabel: String,
+    val name: String,
+    val endpoint: String,
+    val enabled: Boolean,
+    val hasToken: Boolean,
+    val messageFormat: String,
+    val heartIntervalMs: Long,
+)
+
+internal data class NapCatOb11Config(val rawJson: String, val endpoints: List<NapCatNetworkEndpoint>) {
+    override fun toString(): String = "NapCatOb11Config(endpointCount=${endpoints.size})"
+}
+
+internal data class NapCatRuntimeConfig(
+    val fileLog: Boolean,
+    val consoleLog: Boolean,
+    val fileLogLevel: String,
+    val consoleLogLevel: String,
+    val bypass: Map<String, Boolean>,
+)
+
 internal class NapCatAuthorized<T>(val credential: String, val value: T)
 
 internal class NapCatApiClient(private val transport: NapCatTransport) {
@@ -144,6 +169,141 @@ internal class NapCatApiClient(private val transport: NapCatTransport) {
         qq("SetQuickLoginQQ", credential, JSONObject().put("uin", uin))
     }
 
+    fun getNapCatVersion(credential: String): String =
+        version(request("GET", "/api/base/GetNapCatVersion", credential))
+
+    fun getQqVersion(credential: String): String =
+        version(request("GET", "/api/base/QQVersion", credential))
+
+    fun getFriendList(credential: String): List<NapCatContactItem> =
+        contacts(credential, "get_friend_list", "user_id") { id, entry ->
+            val nickname = entry.text("nickname")
+            val name = entry.text("remark").ifBlank { nickname }.ifBlank { id }
+            NapCatContactItem(id, name, nickname.takeUnless { it == name }.orEmpty())
+        }
+
+    fun getGroupList(credential: String): List<NapCatContactItem> =
+        contacts(credential, "get_group_list", "group_id") { id, entry ->
+            val count = entry.text("member_count")
+            val max = entry.text("max_member_count")
+            val subtitle = when {
+                count.isBlank() -> ""
+                max.isBlank() -> "成员 $count"
+                else -> "成员 $count/$max"
+            }
+            NapCatContactItem(id, entry.text("group_name").ifBlank { id }, subtitle)
+        }
+
+    fun restartNapCat(credential: String) {
+        try {
+            qq("RestartNapCat", credential)
+        } catch (error: NapCatUnauthorizedException) {
+            throw error
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            request("POST", "/api/Process/Restart", credential, JSONObject())
+        }
+    }
+
+    fun getOb11Config(credential: String): NapCatOb11Config {
+        val data = request("POST", "/api/OB11Config/GetConfig", credential, JSONObject(), hideErrorDetail = true)
+        return parseOb11Config(data.asObject())
+    }
+
+    fun setOb11EndpointEnabled(
+        credential: String,
+        rawConfigJson: String,
+        bucket: String,
+        index: Int,
+        enabled: Boolean,
+    ): NapCatOb11Config {
+        val config = try {
+            JSONObject(rawConfigJson)
+        } catch (_: JSONException) {
+            throw NapCatApiException("OneBot 配置格式无效")
+        }
+        val endpoint = config.optJSONObject("network")?.optJSONArray(bucket)?.optJSONObject(index)
+        if (bucket !in networkBuckets || endpoint == null) throw NapCatApiException("OneBot 连接不存在")
+        endpoint.put("enable", enabled)
+        val updated = parseOb11Config(config)
+        request("POST", "/api/OB11Config/SetConfig", credential,
+            JSONObject().put("config", updated.rawJson), hideErrorDetail = true)
+        return updated
+    }
+
+    fun getNapCatConfig(credential: String): NapCatRuntimeConfig {
+        val config = request("GET", "/api/NapCatConfig/GetConfig", credential).asObject()
+        val bypass = config.optJSONObject("bypass")
+        return NapCatRuntimeConfig(
+            fileLog = config.optBoolean("fileLog"),
+            consoleLog = config.optBoolean("consoleLog"),
+            fileLogLevel = config.text("fileLogLevel"),
+            consoleLogLevel = config.text("consoleLogLevel"),
+            bypass = listOf("hook", "window", "module", "process", "container", "js")
+                .associateWith { bypass?.optBoolean(it) == true },
+        )
+    }
+
+    fun updateNapCatConfig(credential: String, fileLog: Boolean, consoleLogLevel: String) {
+        if (consoleLogLevel !in consoleLogLevels) throw NapCatApiException("控制台日志级别无效")
+        val body = JSONObject().put("fileLog", fileLog).put("consoleLogLevel", consoleLogLevel)
+        request("POST", "/api/NapCatConfig/SetConfig", credential, body)
+    }
+
+    private fun version(data: Any?): String = when (data) {
+        is String -> data
+        is JSONObject -> data.text("version").ifBlank { data.text("ver") }
+        else -> ""
+    }.trim()
+
+    private fun contacts(
+        credential: String,
+        action: String,
+        idKey: String,
+        transform: (String, JSONObject) -> NapCatContactItem,
+    ): List<NapCatContactItem> {
+        val body = JSONObject().put("action", action).put("params", JSONObject())
+        val data = request("POST", "/api/Debug/call", credential, body)
+        val entries = (data as? JSONArray) ?: (data as? JSONObject)?.optJSONArray("data")
+            ?: throw NapCatApiException("NapCat 联系人列表格式无效")
+        return (0 until entries.length()).asSequence().mapNotNull { index ->
+            val entry = entries.optJSONObject(index) ?: return@mapNotNull null
+            val id = entry.text(idKey).ifBlank { return@mapNotNull null }
+            transform(id, entry)
+        }.take(2_000).toList()
+    }
+
+    private fun parseOb11Config(config: JSONObject): NapCatOb11Config {
+        val network = config.optJSONObject("network") ?: throw NapCatApiException("OneBot 配置缺少 network")
+        val endpoints = buildList {
+            for ((bucket, label) in networkBuckets) {
+                val items = network.optJSONArray(bucket) ?: continue
+                for (index in 0 until items.length()) {
+                    val item = items.optJSONObject(index) ?: continue
+                    val token = item.text("token").takeIf(String::isNotBlank)
+                    fun display(value: String): String = token?.let { value.replace(it, "***") } ?: value
+                    val address = item.text("url").ifBlank {
+                        val host = item.text("host")
+                        val port = item.text("port")
+                        when {
+                            host.isBlank() -> port
+                            port.isBlank() -> host
+                            ':' in host && !host.startsWith("[") -> "[$host]:$port"
+                            else -> "$host:$port"
+                        }
+                    }
+                    add(NapCatNetworkEndpoint(
+                        bucket, index, label, display(item.text("name")), display(address),
+                        item.optBoolean("enable"), token != null,
+                        display(item.text("messagePostFormat")), item.optLong("heartInterval"),
+                    ))
+                }
+            }
+        }
+        return NapCatOb11Config(config.toString(), endpoints)
+    }
+
     fun getLogList(credential: String): List<String> =
         request("GET", "/api/Log/GetLogList", credential).strings().filter(::validLogId).sortedDescending()
 
@@ -166,11 +326,17 @@ internal class NapCatApiClient(private val transport: NapCatTransport) {
         credential: String = "",
         body: JSONObject? = null,
         secrets: List<String> = emptyList(),
+        hideErrorDetail: Boolean = false,
     ): Any? {
         val response = try {
             transport.napCatApiRequest(method, path, credential, body?.toString().orEmpty())
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: NapCatUnauthorizedException) {
+            throw error
         } catch (error: Exception) {
             if (error.message == "NapCat 请求失败（HTTP 401）") throw NapCatUnauthorizedException()
+            if (hideErrorDetail) throw NapCatApiException("无法访问 NapCat 配置")
             throw error
         }
         val envelope = try {
@@ -182,7 +348,8 @@ internal class NapCatApiClient(private val transport: NapCatTransport) {
         if (code == Int.MIN_VALUE) throw NapCatApiException("NapCat 响应缺少状态码")
         if (code != 0) {
             var message = envelope.text("message").ifBlank { "NapCat 操作失败" }
-            if (message.contains("Unauthorized", ignoreCase = true)) throw NapCatUnauthorizedException()
+            if (code == 401 || message.contains("Unauthorized", ignoreCase = true)) throw NapCatUnauthorizedException()
+            if (hideErrorDetail) throw NapCatResponseFailure("NapCat 操作失败")
             for (secret in secrets + credential) {
                 if (secret.isNotEmpty()) message = message.replace(secret, "***")
             }
@@ -209,4 +376,15 @@ internal class NapCatApiClient(private val transport: NapCatTransport) {
         text("nick").ifBlank { text("nickName").ifBlank { text("nickname") } }
 
     private class NapCatResponseFailure(message: String) : NapCatApiException(message)
+
+    companion object {
+        val consoleLogLevels = listOf("debug", "info", "error")
+        private val networkBuckets = mapOf(
+            "websocketServers" to "WS 服务端",
+            "websocketClients" to "WS 客户端",
+            "httpServers" to "HTTP 服务端",
+            "httpSseServers" to "HTTP SSE",
+            "httpClients" to "HTTP 客户端",
+        )
+    }
 }

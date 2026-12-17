@@ -3,6 +3,7 @@ package io.xclaw.mobile
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.xclaw.mobile.databinding.ActivityNapcatBinding
 import kotlinx.coroutines.CancellationException
@@ -35,14 +36,32 @@ internal class NapCatLogPanel(
     private var dialog: AlertDialog? = null
     private var files = emptyList<String>()
     private var selectedFile: String? = null
+    private var historyLines = emptyList<String>()
+    private var historyMessage = ""
+    private var pausedLines: List<String>? = null
 
     private val realtime get() = binding.logMode.checkedButtonId != binding.historyMode.id
 
     init {
         binding.logMode.addOnButtonCheckedListener { _, _, checked -> if (checked) showMode() }
+        binding.logLevel.setOnCheckedStateChangeListener { _, _ -> renderLogs(followEnd = pausedLines == null) }
+        binding.logSearch.doAfterTextChanged { renderLogs(followEnd = pausedLines == null) }
         binding.logClearButton.setOnClickListener {
             synchronized(liveLines) { liveLines.clear() }
-            showText("")
+            if (pausedLines != null) pausedLines = emptyList()
+            renderLogs()
+        }
+        binding.logPauseButton.setOnClickListener {
+            pausedLines = if (pausedLines == null) snapshot().map(::napCatDisplayLine) else null
+            updatePauseButton()
+            renderLogs(followEnd = pausedLines == null)
+        }
+        binding.logCopyButton.setOnClickListener {
+            val displayed = binding.logText.text.toString()
+            if (binding.logCopyButton.isEnabled && displayed.isNotBlank()) {
+                activity.copyNapCatText("NapCat 日志", displayed)
+                activity.toast("已复制日志")
+            }
         }
         binding.logFileButton.setOnClickListener { chooseFile() }
         binding.logRefreshButton.setOnClickListener { loadHistory(refreshList = true) }
@@ -68,7 +87,13 @@ internal class NapCatLogPanel(
         synchronized(liveLines) { liveLines.clear() }
         selectedFile = null
         files = emptyList()
-        showText("")
+        pausedLines = null
+        historyLines = emptyList()
+        historyMessage = ""
+        binding.logSearch.text?.clear()
+        binding.logLevel.check(R.id.log_level_all)
+        updatePauseButton()
+        renderLogs()
     }
 
     private fun showMode() {
@@ -77,14 +102,15 @@ internal class NapCatLogPanel(
         binding.logRefreshButton.isVisible = !realtime
         binding.logClearButton.isVisible = realtime
         binding.logStatus.isVisible = realtime
+        updatePauseButton()
         binding.logHorizontal.scrollTo(0, 0)
         if (realtime) {
             historyJob?.cancel()
-            showText(snapshot(), followEnd = true)
+            renderLogs(followEnd = pausedLines == null)
             startLive()
         } else {
             stopLive()
-            showText("")
+            renderLogs()
             loadHistory(refreshList = true)
         }
     }
@@ -127,7 +153,7 @@ internal class NapCatLogPanel(
             for (update in updates) {
                 delay(150)
                 binding.logStatus.text = "正在接收实时日志"
-                showText(snapshot(), followEnd = !binding.logVertical.canScrollVertically(1))
+                renderLiveUpdate()
             }
         }
         synchronized(liveLines) { stream = id }
@@ -137,7 +163,7 @@ internal class NapCatLogPanel(
                     synchronized(liveLines) {
                         if (stream !== id) return
                         if (liveLines.size == LIVE_LINES) liveLines.removeFirst()
-                        liveLines.addLast(displayLine(line))
+                        liveLines.addLast(line)
                     }
                     updates.trySend(Unit)
                 }
@@ -146,9 +172,7 @@ internal class NapCatLogPanel(
                     closed.complete(reason)
                 }
             })
-            closed.await().also {
-                showText(snapshot(), followEnd = !binding.logVertical.canScrollVertically(1))
-            }
+            closed.await().also { renderLiveUpdate() }
         } finally {
             renderer.cancel()
             updates.close()
@@ -168,7 +192,16 @@ internal class NapCatLogPanel(
         if (running) transport?.stopNapCatLogStream()
     }
 
-    private fun snapshot(): String = synchronized(liveLines) { liveLines.joinToString("\n") }
+    private fun snapshot(): List<String> = synchronized(liveLines) { liveLines.toList() }
+
+    private fun renderLiveUpdate() {
+        if (realtime && pausedLines == null) renderLogs(followEnd = !binding.logVertical.canScrollVertically(1))
+    }
+
+    private fun updatePauseButton() {
+        binding.logPauseButton.isVisible = realtime
+        binding.logPauseButton.text = if (pausedLines == null) "暂停" else "继续"
+    }
 
     private fun loadHistory(refreshList: Boolean) {
         historyJob?.cancel()
@@ -176,22 +209,23 @@ internal class NapCatLogPanel(
             binding.logFileButton.isEnabled = false
             binding.logRefreshButton.isEnabled = false
             binding.logFileButton.text = "正在读取日志…"
+            setHistory(emptyList(), "正在读取日志…")
             try {
                 if (refreshList) files = listFiles()
                 val file = selectedFile?.takeIf { it in files } ?: files.firstOrNull()
                 selectedFile = file
                 binding.logFileButton.text = file ?: "暂无日志文件"
                 if (file == null) {
-                    showText("暂无历史日志")
+                    setHistory(emptyList(), "暂无历史日志")
                 } else {
                     val raw = readFile(file)
-                    val tail = withContext(Dispatchers.Default) { historyTail(raw) }
-                    showText(tail.ifEmpty { "日志文件为空" }, followEnd = true)
+                    val tail = withContext(Dispatchers.Default) { napCatHistoryTail(raw) }
+                    setHistory(tail, "日志文件为空")
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (!authenticationError(error)) showText(error.message ?: "无法读取历史日志")
+                if (!authenticationError(error)) setHistory(emptyList(), error.message ?: "无法读取历史日志")
                 binding.logFileButton.text = selectedFile ?: "选择日志文件"
             } finally {
                 binding.logFileButton.isEnabled = files.isNotEmpty()
@@ -208,47 +242,47 @@ internal class NapCatLogPanel(
             .setSingleChoiceItems(choices.toTypedArray(), choices.indexOf(selectedFile)) { popup, index ->
                 selectedFile = choices[index]
                 popup.dismiss()
-                showText("")
                 loadHistory(refreshList = false)
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun showText(text: String, followEnd: Boolean = false) {
-        binding.logText.text = text
-        if (followEnd) {
+    private fun setHistory(lines: List<String>, message: String) {
+        historyLines = lines
+        historyMessage = message
+        renderLogs(followEnd = true)
+    }
+
+    private fun renderLogs(followEnd: Boolean = false) {
+        val lines = if (realtime) pausedLines ?: snapshot() else historyLines
+        val level = when (binding.logLevel.checkedChipId) {
+            R.id.log_level_info -> NapCatLogLevel.INFO
+            R.id.log_level_warn -> NapCatLogLevel.WARN
+            R.id.log_level_error -> NapCatLogLevel.ERROR
+            else -> null
+        }
+        val text = filterNapCatLogs(lines, level, binding.logSearch.text?.toString().orEmpty())
+        binding.logCopyButton.isEnabled = text.isNotBlank()
+        val emptyMessage = when {
+            lines.isEmpty() -> if (realtime) "" else historyMessage
+            else -> "没有匹配的日志"
+        }
+        binding.logText.text = text.ifBlank { emptyMessage }
+        if (followEnd && text.isNotBlank()) {
             binding.logVertical.post {
                 val scroll = binding.logVertical
-                scroll.scrollTo(0, scroll.getChildAt(0).height - scroll.height)
+                if (!realtime || pausedLines == null) {
+                    scroll.scrollTo(0, scroll.getChildAt(0).height - scroll.height)
+                }
             }
-        } else if (text.isEmpty()) {
+        } else if (text.isBlank()) {
             binding.logVertical.scrollTo(0, 0)
         }
     }
 
     private companion object {
         const val LIVE_LINES = 300
-        const val HISTORY_LINES = 400
-        const val DISPLAY_LINE_LIMIT = 1024
         const val LOG_UNAUTHORIZED = "NapCat 日志鉴权已过期"
-        val colorEscape = Regex("\u001b\\[[0-9;]*m")
-
-        fun displayLine(line: String): String {
-            val shortened = line.take(DISPLAY_LINE_LIMIT).replace(colorEscape, "")
-            return if (line.length > DISPLAY_LINE_LIMIT) "$shortened…" else shortened
-        }
-
-        fun historyTail(raw: String): String {
-            var end = raw.length
-            if (end > 0 && raw[end - 1] == '\n') end--
-            if (end > 0 && raw[end - 1] == '\r') end--
-            var start = end
-            repeat(HISTORY_LINES) {
-                start = raw.lastIndexOf('\n', start - 1)
-                if (start == -1) return raw.substring(0, end).lineSequence().joinToString("\n", transform = ::displayLine)
-            }
-            return raw.substring(start + 1, end).lineSequence().joinToString("\n", transform = ::displayLine)
-        }
     }
 }

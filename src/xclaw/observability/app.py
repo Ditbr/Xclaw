@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from starlette._utils import get_route_path
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
@@ -41,7 +41,12 @@ from xclaw.observability.actions import (
     persist_watch_job_update,
 )
 from xclaw.observability.alerts import build_diagnostic_alert_tracker, run_diagnostic_alert_loop
-from xclaw.observability.controls import BotChannel, BotChannelControlRequest, BotControlsPolicy
+from xclaw.observability.controls import (
+    BotChannel,
+    BotChannelControlRequest,
+    BotControlsPolicy,
+    GroupUserRule,
+)
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
     evaluate_diagnostics,
@@ -461,6 +466,44 @@ def create_dashboard_app(
         policy = body if isinstance(body, BotControlsPolicy) else None
         summary = persist_bot_controls(
             settings, "update_bot_controls", "更新机器人控制与配额", lambda _: policy,
+        )
+        return {"ok": True, "summary": summary, **bot_controls()}
+
+    @api.put("/bot-controls/group-users", dependencies=[Depends(authorize_write)])
+    def upsert_group_user_rule(body: GroupUserRule):
+        def update(policy: BotControlsPolicy) -> BotControlsPolicy:
+            rules = {rule.key: rule for rule in policy.group_user_rules}
+            rules[body.key] = body
+            try:
+                return BotControlsPolicy.model_validate({
+                    **policy.model_dump(), "group_user_rules": list(rules.values()),
+                })
+            except ValidationError as error:
+                raise HTTPException(422, "At most 200 group user rules are allowed") from error
+
+        summary = persist_bot_controls(
+            settings, "upsert_group_user_rule", "保存群成员权限", update,
+        )
+        return {"ok": True, "summary": summary, **bot_controls()}
+
+    @api.delete(
+        "/bot-controls/group-users/{channel}/{group_id}/{user_id}",
+        dependencies=[Depends(authorize_write)],
+    )
+    def delete_group_user_rule(channel: BotChannel, group_id: str, user_id: str):
+        try:
+            target = GroupUserRule(channel=channel, group_id=group_id, user_id=user_id)
+        except ValidationError as error:
+            raise HTTPException(422, "Invalid group or user ID") from error
+
+        def update(policy: BotControlsPolicy) -> BotControlsPolicy:
+            rules = [rule for rule in policy.group_user_rules if rule.key != target.key]
+            if len(rules) == len(policy.group_user_rules):
+                raise HTTPException(404, "Group user rule not found")
+            return policy.model_copy(update={"group_user_rules": rules})
+
+        summary = persist_bot_controls(
+            settings, "delete_group_user_rule", "删除群成员权限", update,
         )
         return {"ok": True, "summary": summary, **bot_controls()}
 

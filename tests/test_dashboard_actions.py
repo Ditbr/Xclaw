@@ -51,6 +51,7 @@ POST_TEST_ALERT = "/api/actions/send_test_alert"
 POST_SYNC = "/api/actions/sync_offsite_backup"
 POST_PROBE = "/api/actions/probe_llm_latency"
 POST_RESET_BASELINE = "/api/actions/reset_latency_baseline"
+GROUP_USERS = "/api/bot-controls/group-users"
 PROBE_URL = "https://private-upstream.example/v1"
 PROBE_KEY = "private-upstream-token"
 PROXY_URL = "http://proxy-user:proxy-password@192.0.2.18:8123"
@@ -118,6 +119,7 @@ def test_post_requires_bearer_header_before_revealing_capability(workspace):
 
 @pytest.mark.parametrize(("method", "path"), [
     ("PUT", "/api/bot-controls"), ("POST", "/api/bot-controls/channels/feishu"),
+    ("PUT", GROUP_USERS), ("DELETE", GROUP_USERS + "/onebot/12345/67890"),
 ])
 def test_bot_control_write_capability(workspace, method, path):
     settings, db = workspace
@@ -252,6 +254,114 @@ def test_bot_controls_handles_legacy_and_damaged_settings_and_concurrent_patches
             responses = pool.map(pause, ("feishu", "qq", "onebot"))
             assert all(response.is_success for response in responses)
         assert load_bot_controls(db).paused_channels == ["feishu", "qq", "onebot"]
+
+
+def test_group_users_upsert_delete_and_redacted_audit(workspace):
+    settings, db = workspace
+    group_id, user_id, label = "93456789123", "93456789124", "私有群成员备注"
+    with dashboard(settings, db) as client:
+        assert client.put("/api/bot-controls", json={"media_daily_limit": 3}).is_success
+        body = {
+            "group_id": f" onebot:group:{group_id} ", "user_id": f" {user_id} ",
+            "label": f" {label} ", "muted": True,
+        }
+        result = client.put(GROUP_USERS, json=body)
+        assert result.status_code == 200
+        payload = result.json()
+        assert payload["ok"] and payload["summary"]
+        assert payload["env_defaults"]["group_user_rules"] == []
+        rules = payload["controls"]["group_user_rules"]
+        assert payload["effective"]["group_user_rules"] == rules
+        assert len(rules) == 1
+        assert rules[0] == {
+            "channel": "onebot", "group_id": group_id, "user_id": user_id, "label": label,
+            "muted": True, "allow_media": None, "allow_web_tools": None, "allow_watchlist": None,
+            "chat_rate_limit_per_hour": None, "media_daily_limit": None,
+        }
+        result = client.put(GROUP_USERS, json={
+            "group_id": group_id, "user_id": user_id, "allow_media": False,
+        })
+        assert result.status_code == 200
+        assert result.json()["effective"]["media_daily_limit"] == 3
+        [rule] = load_bot_controls(db).group_user_rules
+        assert not rule.muted and rule.allow_media is False
+        invalid = client.put(GROUP_USERS, json={"group_id": "bad", "user_id": user_id})
+        assert invalid.status_code == 422
+        assert client.delete(f"{GROUP_USERS}/qq/{group_id}/{user_id}").status_code == 404
+        path = f"{GROUP_USERS}/onebot/%20onebot:group:{group_id}%20/%20{user_id}%20"
+        result = client.delete(path)
+        assert result.status_code == 200
+        assert result.json()["ok"] and result.json()["summary"]
+        assert result.json()["controls"]["group_user_rules"] == []
+        assert client.delete(path).status_code == 404
+        assert client.delete(f"{GROUP_USERS}/onebot/bad/{user_id}").status_code == 422
+        assert load_bot_controls(db).group_user_rules == []
+        audit = client.get("/api/actions").json()["recent_audit"]
+        assert [
+            (row["action_id"], row["details"]["group_user_rule_count"]) for row in audit
+        ] == [
+            ("delete_group_user_rule", 0), ("upsert_group_user_rule", 1),
+            ("upsert_group_user_rule", 1), ("update_bot_controls", 0),
+        ]
+    audit_text = audit_path(settings).read_text(encoding="utf-8")
+    assert all(value not in audit_text for value in (group_id, user_id, label))
+
+
+def test_group_users_concurrent_upserts_respect_capacity(workspace):
+    settings, db = workspace
+    with dashboard(settings, db) as client:
+        rules = [{"group_id": "12345", "user_id": str(user)} for user in range(10000, 10199)]
+        assert client.put("/api/bot-controls", json={"group_user_rules": rules}).is_success
+
+        def add_rule(user_id):
+            return client.put(GROUP_USERS, json={"group_id": "12345", "user_id": user_id})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(add_rule, ("10199", "10200")))
+        assert sorted(response.status_code for response in responses) == [200, 422]
+        assert len(load_bot_controls(db).group_user_rules) == 200
+        result = client.put(GROUP_USERS, json={**rules[0], "muted": True})
+        assert result.is_success
+        assert load_bot_controls(db).group_user_rules[0].muted
+        audit = client.get("/api/actions").json()["recent_audit"]
+        assert [entry["details"]["group_user_rule_count"] for entry in audit] == [200, 200, 199]
+
+
+def test_known_group_members_are_read_only_recent_normalized_suggestions(workspace):
+    settings, db = workspace
+    with dashboard(settings, db) as client:
+        def suggestions():
+            return client.get("/api/bot-controls").json()["known_group_members"]
+
+        assert suggestions() == []
+        with db.connect() as conn:
+            conn.executemany("""
+                INSERT INTO qq_group_members
+                    (group_openid, member_openid, display_name, observed_name, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, [
+                ("onebot:group:12345", "67890", "Alias", "Original", "2026-01-04T00:00:00Z"),
+                ("onebot:54321", "98765", "", "Observed", "2026-01-03T00:00:00Z"),
+                ("qq:group:abc", "user-1", "QQ member", "", "2026-01-02T00:00:00Z"),
+                ("def", "user-2", "Native QQ", "", "2026-01-01T00:00:00Z"),
+                *(("archive", f"user-{i:03}", "", "", "2025-12-01T00:00:00Z") for i in range(100)),
+            ])
+        members = suggestions()
+        assert len(members) == 100
+        assert members[:4] == [
+            {"channel": "onebot", "group_id": "12345", "user_id": "67890", "display_name": "Alias"},
+            {
+                "channel": "onebot", "group_id": "54321", "user_id": "98765",
+                "display_name": "Observed",
+            },
+            {"channel": "qq", "group_id": "abc", "user_id": "user-1", "display_name": "QQ member"},
+            {"channel": "qq", "group_id": "def", "user_id": "user-2", "display_name": "Native QQ"},
+        ]
+        with db.connect() as conn:
+            conn.execute("DROP TABLE qq_group_members")
+        assert suggestions() == []
+    assert db.get_app_setting(BOT_CONTROLS_KEY) is None
+    assert not audit_path(settings).exists()
 
 
 @pytest.mark.parametrize(

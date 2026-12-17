@@ -730,16 +730,19 @@ class AssistantBehavior:
     help_text: str | None
 
 
+_QuotaKey = tuple[str, str] | tuple[str, str, str]
+
+
 class _SlidingWindow:
     def __init__(self, seconds: int, max_count: int) -> None:
         self._seconds = seconds
         self._max_count = max_count
-        self._events: dict[tuple[str, str], deque[float]] = {}
-        self._pending: dict[tuple[str, str], int] = {}
+        self._events: dict[_QuotaKey, deque[float]] = {}
+        self._pending: dict[_QuotaKey, int] = {}
         self._lock = Lock()
         self._next_cleanup = 0.0
 
-    def _events_for(self, key: tuple[str, str], now: float) -> deque[float]:
+    def _events_for(self, key: _QuotaKey, now: float) -> deque[float]:
         cutoff = now - self._seconds
         if now >= self._next_cleanup:
             self._events = {
@@ -752,7 +755,7 @@ class _SlidingWindow:
             events.popleft()
         return events
 
-    def allow_and_count(self, key: tuple[str, str], limit: int) -> bool:
+    def allow_and_count(self, key: _QuotaKey, limit: int) -> bool:
         with self._lock:
             now = monotonic()
             events = self._events_for(key, now)
@@ -762,7 +765,7 @@ class _SlidingWindow:
             return True
 
     @contextmanager
-    def reserve(self, key: tuple[str, str], limit: int) -> Iterator[None]:
+    def reserve(self, key: _QuotaKey, limit: int) -> Iterator[None]:
         with self._lock:
             events = self._events_for(key, monotonic())
             pending = self._pending.get(key, 0)
@@ -788,6 +791,7 @@ class _SlidingWindow:
 
 _PAUSED_MESSAGE = "当前通道已在控制台暂停响应，请在看板恢复后再试。"
 _MEDIA_ADMIN_MESSAGE = "图片与文件生成当前仅限管理员使用。"
+_GROUP_MEDIA_RESTRICTED_MESSAGE = "当前群内已限制你的生图/文件生成权限。"
 
 
 class AssistantService:
@@ -1055,6 +1059,16 @@ class AssistantService:
             allowed = self._settings.admin_open_id_set
         return open_id.strip() in allowed
 
+    def _is_media_allowed(
+        self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
+    ) -> bool:
+        if self._is_controls_admin(sender_open_id):
+            return True
+        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        if rule is not None and rule.allow_media is not None:
+            return rule.allow_media
+        return not policy.media_admin_only
+
     async def _reply_help(self, message_id: str) -> None:
         if self._behavior.help_text is None:
             await self._send_reply_card(message_id, build_help_card())
@@ -1077,6 +1091,9 @@ class AssistantService:
         policy = policy if policy is not None else self._current_policy()
         channel = classify_channel(chat_id)
         admin = self._is_controls_admin(sender_open_id)
+        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        if rule is not None and rule.muted and not admin:
+            return False
         if channel in policy.paused_channels:
             if not admin:
                 return False
@@ -1093,16 +1110,23 @@ class AssistantService:
         return None
 
     @staticmethod
-    def _quota_key(chat_id: str, sender_open_id: str) -> tuple[str, str]:
-        return classify_channel(chat_id), sender_open_id.strip() or chat_id
+    def _quota_key(chat_id: str, sender_open_id: str, *, group_override: bool) -> _QuotaKey:
+        channel = classify_channel(chat_id)
+        sender = sender_open_id.strip()
+        if group_override:
+            return channel, chat_id, sender
+        return channel, sender or chat_id
 
     async def _chat_rate_allowed(
         self, chat_id: str, message_id: str, sender_open_id: str, policy: BotControlsPolicy,
     ) -> bool:
-        limit = policy.chat_rate_limit_per_hour
-        if self._is_controls_admin(sender_open_id) or self._chat_quota.allow_and_count(
-            self._quota_key(chat_id, sender_open_id), limit,
-        ):
+        if self._is_controls_admin(sender_open_id):
+            return True
+        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        override = rule.chat_rate_limit_per_hour if rule is not None else None
+        key = self._quota_key(chat_id, sender_open_id, group_override=override is not None)
+        limit = policy.chat_rate_limit_per_hour if override is None else override
+        if self._chat_quota.allow_and_count(key, limit):
             return True
         await self._send_text(
             message_id, f"本小时对话次数已达上限（{limit} 次/小时），请稍后再试。",
@@ -1114,9 +1138,11 @@ class AssistantService:
     ) -> AbstractContextManager[None]:
         if self._is_controls_admin(sender_open_id):
             return nullcontext()
-        return self._daily_media_quota.reserve(
-            self._quota_key(chat_id, sender_open_id), policy.media_daily_limit,
-        )
+        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        override = rule.media_daily_limit if rule is not None else None
+        key = self._quota_key(chat_id, sender_open_id, group_override=override is not None)
+        limit = policy.media_daily_limit if override is None else override
+        return self._daily_media_quota.reserve(key, limit)
 
     async def handle_file_message(
         self, *, chat_id: str, message_id: str, file_key: str, file_name: str,
@@ -1321,8 +1347,12 @@ class AssistantService:
         if intercepted is not None:
             return intercepted
         edit_prompt = _extract_image_edit_prompt(prompt)
-        if edit_prompt and policy.media_admin_only and not self._is_controls_admin(sender_open_id):
-            await self._send_text(message_id, _MEDIA_ADMIN_MESSAGE)
+        if edit_prompt and not self._is_media_allowed(chat_id, sender_open_id, policy):
+            rule = policy.find_group_user_rule(chat_id, sender_open_id)
+            await self._send_text(
+                message_id, _GROUP_MEDIA_RESTRICTED_MESSAGE
+                if rule is not None and rule.allow_media is False else _MEDIA_ADMIN_MESSAGE,
+            )
             return True
         if not await self._chat_rate_allowed(chat_id, message_id, sender_open_id, policy):
             return True
@@ -1475,16 +1505,35 @@ class AssistantService:
         )
         if intercepted is not None:
             return intercepted
+        rule = (
+            None if self._is_controls_admin(sender_open_id)
+            else policy.find_group_user_rule(chat_id, sender_open_id)
+        )
+        if cmd in _JOB_COMMANDS and rule is not None and rule.allow_watchlist is False:
+            await self._send_text(message_id, "当前群内已限制你的定时任务权限。")
+            return True
+        is_admin = self._is_admin(sender_open_id)
+        ingest_link = bool(
+            self._behavior.enable_ingest and is_admin and _SINGLE_URL_RE.fullmatch(cleaned)
+        )
+        if (
+            rule is not None and rule.allow_web_tools is False
+            and (cmd in {"/web", "/ingest"} or ingest_link)
+        ):
+            await self._send_text(message_id, "当前群内已限制你的联网工具权限。")
+            return True
         image_edit = cmd.lower() in _IMAGE_EDIT_COMMANDS
-        if image_edit and policy.media_admin_only and not self._is_controls_admin(sender_open_id):
-            await self._send_text(message_id, _MEDIA_ADMIN_MESSAGE)
+        if image_edit and not self._is_media_allowed(chat_id, sender_open_id, policy):
+            await self._send_text(
+                message_id, _GROUP_MEDIA_RESTRICTED_MESSAGE
+                if rule is not None and rule.allow_media is False else _MEDIA_ADMIN_MESSAGE,
+            )
             return True
         if (
             not cmd.startswith("/") or cmd in {"/ask", "/dive", "/web", "/search"}
             or image_edit
         ) and not await self._chat_rate_allowed(chat_id, message_id, sender_open_id, policy):
             return True
-        is_admin = self._is_admin(sender_open_id)
         if self._behavior.enable_ingest and cmd == "/ingest" and not is_admin:
             await self._send_text(message_id, "该操作仅限管理员执行。")
             return True
@@ -1515,7 +1564,7 @@ class AssistantService:
         elif self._behavior.enable_knowledge_tools and cmd == "/weekly":
             await self._schedule_weekly(chat_id, message_id, argument)
         elif self._behavior.enable_ingest and is_admin and (
-            cmd == "/ingest" or _SINGLE_URL_RE.fullmatch(cleaned)
+            cmd == "/ingest" or ingest_link
         ):
             url = argument if cmd == "/ingest" else cleaned
             if not url:
@@ -2158,6 +2207,16 @@ class AssistantService:
         is_admin = self._is_admin(sender_open_id)
         policy = self._current_policy()
         behavior = self._behavior
+        rule = (
+            None if self._is_controls_admin(sender_open_id)
+            else policy.find_group_user_rule(chat_id, sender_open_id)
+        )
+        web_allowed = behavior.enable_web_tools and (
+            rule is None or rule.allow_web_tools is not False
+        )
+        watchlist_allowed = behavior.enable_watchlist and (
+            rule is None or rule.allow_watchlist is not False
+        )
         memory_scope = (sender_open_id.strip() or chat_id.strip()) if behavior.enable_memory else ""
         channel = classify_channel(chat_id)
         run_id = f"chat-{channel}-{uuid4().hex[:10]}"
@@ -2190,19 +2249,17 @@ class AssistantService:
                         provider=self._embed_provider,
                         allow_profile_updates=is_admin,
                     )
-                if behavior.enable_web_tools:
+                if web_allowed:
                     register_web_tools(
                         registry, db=self._db, settings=self._settings, router=router,
                         embed_provider=self._embed_provider, vault=self._vault,
                         allow_ingest=is_admin,
                     )
-                if behavior.enable_watchlist:
+                if watchlist_allowed:
                     register_watchlist_tools(
                         registry, db=self._db, chat_id=chat_id, sender_open_id=sender_open_id,
                     )
-                media_allowed = not policy.media_admin_only or self._is_controls_admin(
-                    sender_open_id,
-                )
+                media_allowed = self._is_media_allowed(chat_id, sender_open_id, policy)
                 on_send_image = (
                     self._media_sender(message_id, "reply_image") if media_allowed else None
                 )
@@ -2224,8 +2281,8 @@ class AssistantService:
                 if memory_scope:
                     _register_memory_tools(registry, self._db, memory_scope)
                 if (
-                    behavior.enable_knowledge_tools or behavior.enable_web_tools
-                    or behavior.enable_watchlist or behavior.enable_memory
+                    behavior.enable_knowledge_tools or web_allowed
+                    or watchlist_allowed or behavior.enable_memory
                 ):
                     context.register_tool(registry)
                 if self._extra_tools_registrar is not None:
@@ -2269,7 +2326,7 @@ class AssistantService:
                 if extra_context := "\n\n".join(filter(None, prompt_contexts)):
                     prompt += "\n" + extra_context
                 prompt += f"\n{current_time}"
-                if behavior.enable_web_tools:
+                if web_allowed:
                     prompt += f"\n{_search_backend_status(self._settings)}"
                 agent = AgentLoop(
                     router,

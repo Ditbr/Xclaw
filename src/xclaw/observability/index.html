@@ -91,7 +91,8 @@ button:disabled { opacity: .5; cursor: default; }
   width: 100%; max-width: 1380px; margin: 0 auto; padding: 24px;
   container-type: inline-size; container-name: content;
 }
-#view { display: grid; gap: 16px; min-width: 0; }
+#view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+#view > * { min-width: 0; max-width: 100%; }
 
 /* push layout: the sidebar column animates to 0 and the main column takes over */
 @media (width > 640px) {
@@ -301,7 +302,15 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 .span-7 { grid-column: span 7; }
 .span-8 { grid-column: span 8; }
 .span-12 { grid-column: span 12; }
-.stack { display: grid; gap: 16px; min-width: 0; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.stack > * { min-width: 0; max-width: 100%; }
+
+/* nothing may widen its card or the page: tables scroll inside .table only */
+.panel, .card, .table, .checks, .check-card, .cat-cards, .cat-card,
+.ops-grid, .ops-body, .segments, .health {
+  min-width: 0; max-width: 100%; box-sizing: border-box;
+}
+.panel-head > * { min-width: 0; }
 
 .panel, .card {
   min-width: 0; padding: 18px; background: var(--surface);
@@ -366,15 +375,64 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 @keyframes ring-sweep { from { stroke-dasharray: 0 100; } }
 .ring text { fill: var(--text); text-anchor: middle; font-weight: 700;
   font-variant-numeric: tabular-nums; }
-.ring text.sub { fill: var(--muted); font-weight: 500; font-size: 11px; }
-.cat-list { display: grid; gap: 8px; }
-.cat-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 9px 12px; border-radius: 10px;
-  background: var(--surface-2); border: 1px solid var(--border);
+.ring text.score { fill: var(--tone, var(--text)); }
+.ring text.sub { fill: var(--muted); font-weight: 500; font-size: 11px; letter-spacing: .02em; }
+.health-side { display: grid; gap: 12px; width: 100%; min-width: 0; max-width: 100%; }
+.health-head { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; min-width: 0; }
+.health-rate { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.health-rate strong { font-size: 14px; font-weight: 650; color: var(--text); }
+.seg-bar {
+  display: flex; gap: 2px; height: 8px; min-width: 0; max-width: 100%;
+  border-radius: 999px; background: var(--track); overflow: hidden;
 }
+.seg-bar > span { display: block; flex: 1 1 0; min-width: 2px; background: var(--tone, var(--neutral)); }
+.seg-bar.is-animated > span {
+  transform-origin: left center; animation: seg-grow .62s cubic-bezier(.22, 1, .36, 1) backwards;
+}
+@keyframes seg-grow { from { transform: scaleX(0); } }
+.health-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; min-width: 0; }
+.health.stacked .health-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.health-count {
+  display: grid; gap: 3px; min-width: 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
+}
+.health-count.bad { --tone-line: #FECACA; }
+.health-count.warn { --tone-line: #FDE68A; }
+.health-count.info { --tone-line: #BFDBFE; }
+.health-count.good { --tone-line: #A7F3D0; }
+.health-count-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.health-count-value { font-size: 20px; font-weight: 700; line-height: 1.2; color: var(--faint);
+  font-variant-numeric: tabular-nums; }
+.health-count:not(.is-zero) { border-color: var(--tone-line, var(--border)); background: var(--tone-soft); }
+.health-count:not(.is-zero) .health-count-value { color: var(--tone); }
+.health-foot { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; min-width: 0;
+  font-size: 12px; color: var(--muted); }
+.health-time { font-variant-numeric: tabular-nums; }
+.health-verdict { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  color: var(--text-2); }
+.health-foot .btn.link { margin-left: auto; }
+.cat-list { display: grid; gap: 8px; width: 100%; min-width: 0; }
+.cat-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px 10px;
+  width: 100%; min-width: 0; max-width: 100%; padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border); text-align: left;
+  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease;
+}
+button.cat-row { cursor: pointer; }
+button.cat-row:hover, button.cat-row:focus-visible {
+  border-color: var(--brand); background: var(--surface); box-shadow: var(--shadow-md);
+}
+.cat-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .cat-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
-.cat-row .cat-counts { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cat-facts { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap;
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cat-row .seg-bar { grid-column: 1 / -1; height: 5px; }
+.cat-flag {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  background: var(--tone-soft); color: var(--tone); font-size: 11px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.cat-ok { color: var(--good); font-weight: 600; }
 .cat-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .cat-card {
   display: grid; gap: 6px; padding: 14px;
@@ -496,6 +554,28 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   background: var(--tone-soft, var(--info-soft)); color: var(--text-2); overflow-wrap: anywhere;
 }
 .ctrl-banner strong { font-size: 13px; font-weight: 650; color: var(--tone, var(--info)); }
+.ctrl-field input, .ctrl-field select, .ctrl-field textarea { min-width: 0; max-width: 100%; }
+.ctrl-field input[type=text], .ctrl-field select {
+  width: 100%; height: 32px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text-2); font: inherit; font-size: 13px;
+}
+
+/* ---------- group member rules ---------- */
+.gur-body { display: grid; gap: 14px; min-width: 0; }
+.gur-block { display: grid; gap: 10px; min-width: 0; }
+.gur-block > h4 { font-size: 13.5px; font-weight: 650; color: var(--text); }
+.gur-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.gur-card {
+  display: grid; gap: 8px; align-content: start; min-width: 0; padding: 12px 14px;
+  border: 1px solid var(--border); border-left: 3px solid var(--channel, var(--neutral));
+  border-radius: 10px; background: var(--surface-2);
+}
+.gur-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.gur-head strong { font-size: 13px; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
+.gur-ids { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.gur-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gur-empty { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---------- resources ---------- */
 .res-list { display: grid; gap: 14px; }
@@ -910,10 +990,13 @@ body.detail-lock { overflow: hidden; }
   .chart-bars.is-animated .chart-bar-rise,
   .trend.is-animated .trend-line, .trend.is-animated .trend-area, .trend.is-animated .trend-band,
   .gauge.is-animated .gauge-arc,
-  .ring.is-animated .arc, .meter.is-animated > span, .storage-bar.is-animated > span {
+  .ring.is-animated .arc, .meter.is-animated > span, .storage-bar.is-animated > span,
+  .seg-bar.is-animated > span {
     animation: none;
   }
-  .chart-band, .chart-bar, .gauge-card, .trend-cursor, .storage-bar > span { transition: none; }
+  .chart-band, .chart-bar, .gauge-card, .trend-cursor, .storage-bar > span, .cat-row {
+    transition: none;
+  }
   .chart-bar:hover, .chart-bar:focus-visible, .gauge-card:hover,
   .storage-bar > span:hover, .storage-bar > span:focus-visible { transform: none; }
 }
@@ -970,13 +1053,14 @@ body.detail-lock { overflow: hidden; }
   .ops-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container content (max-width: 900px) {
-  .ctrl-cards { grid-template-columns: minmax(0, 1fr); }
+  .ctrl-cards, .gur-list { grid-template-columns: minmax(0, 1fr); }
 }
 @container content (max-width: 820px) {
   .ctrl-form { grid-template-columns: minmax(0, 1fr); }
 }
 @container content (max-width: 520px) {
   .gauge-grid { grid-template-columns: minmax(0, 1fr); }
+  .health-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container content (max-width: 440px) {
   .kpis, .checks, .trend-grid, .cat-cards, .stat-grid.wide {
@@ -1081,13 +1165,17 @@ body.tools-open .tools-scrim { display: block; }
   .content .stat-grid.wide, .content .metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
   }
-  .checks, .trend-grid, .cat-cards, .bot-cards, .ops-grid, .ctrl-cards, .ctrl-form {
+  .checks, .trend-grid, .cat-cards, .bot-cards, .ops-grid, .ctrl-cards, .ctrl-form, .gur-list {
     grid-template-columns: minmax(0, 1fr);
   }
-  .health { grid-template-columns: 112px minmax(0, 1fr); align-items: center; gap: 12px; }
-  .health.stacked { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 10px; }
+  .health, .health.stacked {
+    grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 12px;
+  }
   .ring { width: 112px; height: 112px; }
-  .cat-row { padding: 8px 10px; gap: 6px 8px; flex-wrap: wrap; }
+  .health-counts, .health.stacked .health-counts {
+    grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .cat-row { padding: 9px 10px; gap: 6px 8px; }
 
   /* filters, tables, detail drawer */
   .filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
@@ -1402,6 +1490,9 @@ const usdFormat = new Intl.NumberFormat(undefined, {style:'currency', currency:'
 const timeFormat = new Intl.DateTimeFormat(undefined, {
   month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
 });
+const secondClockFormat = new Intl.DateTimeFormat(undefined, {
+  hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
 const present = value => value !== null && value !== undefined && value !== '';
 const display = value => present(value) ? String(value) : blank;
 const num = value => Number.isFinite(value) ? numberFormat.format(value) : blank;
@@ -1412,12 +1503,20 @@ const size = value => value >= 1024 ? unit(value / 1024, ' GiB') : unit(value, '
 const ms = value => unit(value, ' ms');
 const usd = value => Number.isFinite(value) ? usdFormat.format(value) : blank;
 const yesNo = value => value == null ? blank : value ? '是' : '否';
-function time(value) {
-  if (!present(value)) return blank;
+function parseTime(value) {
+  if (!present(value)) return null;
   const source = String(value).replace(' ', 'T');
   const normalized = /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(source) ? source + 'Z' : source;
   const date = new Date(normalized);
-  return Number.isNaN(+date) ? blank : timeFormat.format(date);
+  return Number.isNaN(+date) ? null : date;
+}
+function time(value) {
+  const date = parseTime(value);
+  return date ? timeFormat.format(date) : blank;
+}
+function clockTime(value) {
+  const date = parseTime(value);
+  return date ? secondClockFormat.format(date) : blank;
 }
 function duration(value) {
   if (!Number.isFinite(value) || value < 0) return blank;
@@ -1706,44 +1805,99 @@ function updateHealth(data) {
   bottomBadge.textContent = String(count);
   bottomBadge.title = badgeNode.title;
 }
+const healthStatusText = {healthy:'健康', warning:'警告', critical:'严重'};
+const healthSegments = [['passed','good'],['info','info'],['warning','warn'],['critical','bad']];
+const healthCounters = [['critical','严重','bad'],['warning','警告','warn'],['info','提示','info'],['passed','通过','good']];
+function severityCounts(source) {
+  const pick = key => Number(source?.[key]) || 0;
+  const counts = {critical:pick('critical'), warning:pick('warning'), info:pick('info'), passed:pick('passed')};
+  counts.total = counts.critical + counts.warning + counts.info + counts.passed;
+  counts.pending = counts.critical + counts.warning + counts.info;
+  return counts;
+}
+function severityBar(parent, counts, label) {
+  const bar = add(parent, 'span', undefined, 'seg-bar' + (entryMotion ? ' is-animated' : ''));
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', label);
+  for (const [key, tone] of healthSegments) {
+    if (!counts[key]) continue;
+    add(bar, 'span', undefined, tone).style.flexGrow = String(counts[key]);
+  }
+  return bar;
+}
 function healthPanel(parent, data, {stacked = false, categories = true, summary = false} = {}) {
   const block = panel(parent, '健康总览', 'panel');
   const [label, tone] = healthStates[data.status] ?? mutedState;
+  const counts = severityCounts(data.summary);
+  const pending = Number(data.issues?.length ?? counts.pending);
   const body = add(block, 'div', undefined, 'health' + (stacked ? ' stacked' : ''));
-  const ring = svg(body, 132, 132, '健康分 ' + num(data.score),
+  const ring = svg(body, 132, 132, '健康分 ' + num(data.score) + ' / 100',
     'ring ' + tone + (entryMotion ? ' is-animated' : ''));
   const center = {cx:66, cy:66, r:54};
   const score = Math.max(0, Math.min(100, Number(data.score) || 0));
   svgNode(ring, 'circle', {...center, class:'track'});
   svgNode(ring, 'circle', {...center, class:'arc', pathLength:100,
     'stroke-dasharray':score + ' 100', transform:'rotate(-90 66 66)'}).style.setProperty('--score', score);
-  svgNode(ring, 'text', {x:66,y:70,'font-size':32}, num(data.score));
-  svgNode(ring, 'text', {x:66,y:88,class:'sub'}, '健康分');
-  if (summary) {
-    const side = add(body, 'div', undefined, 'stack');
-    side.style.gap = '12px';
-    const head = add(side, 'div', undefined, 'check-head');
-    add(head, 'h4', '系统状态');
-    pill(head, label, tone, true);
-    add(side, 'p', '检查于 ' + time(data.checked_at) + ' · 待处理问题 ' +
-      num(data.issues.length) + ' 项', 'eyebrow');
-    stats(side, [
-      ['严重', num(data.summary?.critical)], ['警告', num(data.summary?.warning)],
-      ['提示', num(data.summary?.info)], ['正常', num(data.summary?.passed)]
-    ], 'wide');
-    return block;
+  svgNode(ring, 'text', {x:66,y:68,'font-size':34,class:'score'}, num(data.score));
+  svgNode(ring, 'text', {x:66,y:87,class:'sub'}, '/ 100');
+
+  const side = add(body, 'div', undefined, 'health-side');
+  const head = add(side, 'div', undefined, 'health-head');
+  pill(head, healthStatusText[data.status] ?? label, tone, true);
+  const passRate = add(head, 'span', undefined, 'health-rate');
+  add(passRate, 'strong', num(counts.passed) + ' / ' + num(counts.total));
+  add(passRate, 'span', ' 项通过 · ' +
+    (counts.total ? pct(100 * counts.passed / counts.total) : blank));
+  severityBar(side, counts, '巡检构成：严重 ' + num(counts.critical) + ' · 警告 ' +
+    num(counts.warning) + ' · 提示 ' + num(counts.info) + ' · 通过 ' + num(counts.passed));
+  const cards = add(side, 'div', undefined, 'health-counts');
+  for (const [key, name, flagTone] of healthCounters) {
+    const value = counts[key];
+    const card = add(cards, 'div', undefined, 'health-count ' + flagTone + (value ? '' : ' is-zero'));
+    const cardHead = add(card, 'span', undefined, 'health-count-label');
+    add(cardHead, 'span', undefined, 'dot').setAttribute('aria-hidden', 'true');
+    add(cardHead, 'span', name);
+    add(card, 'strong', num(value), 'health-count-value');
   }
-  if (!categories) return block;
+  const foot = add(side, 'div', undefined, 'health-foot');
+  add(foot, 'span', '检查于 ' + clockTime(data.checked_at), 'health-time');
+  const verdict = add(foot, 'span', undefined, 'health-verdict');
+  if (!pending) {
+    add(verdict, 'span', undefined, 'dot good').setAttribute('aria-hidden', 'true');
+    add(verdict, 'span', '全部维度巡检正常');
+  } else {
+    add(verdict, 'span', '当前 ' + num(pending) + ' 项待处理');
+    const worst = counts.critical ? 'critical' : counts.warning ? 'warning' : 'info';
+    pill(verdict, '最高 ' + severities[worst][0], severities[worst][1], true);
+  }
+  if (stacked) {
+    const jump = add(foot, 'button', '查看诊断 →', 'btn link');
+    jump.type = 'button';
+    jump.onclick = () => selectView('diagnostics');
+  }
+  if (summary || !categories) return block;
   const list = add(body, 'div', undefined, 'cat-list');
   for (const [key, name] of Object.entries(categoryLabels)) {
-    const counts = data.categories[key];
-    const [rowLabel, rowTone] = healthStates[counts?.status] ?? mutedState;
-    const row = add(list, 'div', undefined, 'cat-row');
-    add(row, 'strong', name);
-    const right = add(row, 'span', undefined, 'cat-counts');
-    right.textContent = '严重 ' + num(counts?.critical) + ' · 警告 ' + num(counts?.warning) +
-      ' · 提示 ' + num(counts?.info);
-    pill(row, rowLabel, rowTone, true);
+    const rowCounts = severityCounts(data.categories?.[key]);
+    const [rowLabel, rowTone] = healthStates[data.categories?.[key]?.status] ?? mutedState;
+    const row = add(list, 'button', undefined, 'cat-row');
+    row.type = 'button';
+    row.title = name + '：严重 ' + num(rowCounts.critical) + ' · 警告 ' + num(rowCounts.warning) +
+      ' · 提示 ' + num(rowCounts.info) + ' · 通过 ' + num(rowCounts.passed) + ' · 点击查看该维度检查项';
+    row.onclick = () => { categoryFilter = key; selectView('diagnostics'); };
+    const main = add(row, 'span', undefined, 'cat-main');
+    add(main, 'strong', name);
+    pill(main, rowLabel, rowTone, true);
+    const facts = add(row, 'span', undefined, 'cat-facts');
+    for (const [flagKey, flagName, flagTone] of healthCounters.slice(0, 3)) {
+      if (!rowCounts[flagKey]) continue;
+      add(facts, 'span', flagName + ' ' + num(rowCounts[flagKey]), 'cat-flag ' + flagTone);
+    }
+    if (!rowCounts.pending) add(facts, 'span', '全项通过', 'cat-ok');
+    else add(facts, 'span', num(rowCounts.passed) + '/' + num(rowCounts.total) + ' 通过');
+    severityBar(row, rowCounts, name + '：通过 ' + num(rowCounts.passed) + ' / ' +
+      num(rowCounts.total) + '，严重 ' + num(rowCounts.critical) + '，警告 ' +
+      num(rowCounts.warning) + '，提示 ' + num(rowCounts.info));
   }
   return block;
 }
@@ -2270,10 +2424,12 @@ function buildControlsForm(controls, reason) {
   };
   form.onsubmit = event => {
     event.preventDefault();
+    const latest = controlsState?.controls ?? controlsNow;
     const body = {
-      paused_channels: [...(controlsNow.paused_channels ?? [])],
-      onebot_mode_override: controlsNow.onebot_mode_override ?? null,
-      media_admin_only: box.checked
+      paused_channels: [...(latest.paused_channels ?? [])],
+      onebot_mode_override: latest.onebot_mode_override ?? null,
+      media_admin_only: box.checked,
+      group_user_rules: [...(latest.group_user_rules ?? [])]
     };
     let valid = true;
     for (const [key] of allowFields) {
@@ -2319,6 +2475,460 @@ function renderControlsPanel(parent, controls) {
   renderControlCards(parts.cardsHost, controls, reason);
   if (!controlsDirty || !controlsFormNode) controlsFormNode = buildControlsForm(controls, reason);
   parts.formHost.replaceChildren(controlsFormNode);
+  parent.append(parts.node);
+}
+
+/* ---------- group member rules ---------- */
+let groupUserParts = null;
+let groupUserFormNode = null;
+let groupUserDirty = false;
+let groupUserBusy = false;
+let groupUserFeedback = null;
+
+const stripGroupPrefix = value =>
+  String(value ?? '').trim().replace(/^(?:(?:onebot|qq):group:)+/, '');
+function groupUserIdError(channel, value, name) {
+  if (!value) return name + '不能为空。';
+  const valid = (channel === 'onebot' ? onebotIdPattern : chatIdPattern).test(value);
+  return valid ? '' : (channel === 'onebot'
+    ? '需为 5–20 位纯数字（首位不能为 0）。'
+    : '需为 3–128 位字母、数字或 : _ - 。');
+}
+function groupUserRuleBody(rule) {
+  return {
+    channel: rule.channel,
+    group_id: rule.group_id,
+    user_id: rule.user_id,
+    label: rule.label ?? '',
+    muted: Boolean(rule.muted),
+    allow_media: rule.allow_media ?? null,
+    allow_web_tools: rule.allow_web_tools ?? null,
+    allow_watchlist: rule.allow_watchlist ?? null,
+    chat_rate_limit_per_hour: rule.chat_rate_limit_per_hour ?? null,
+    media_daily_limit: rule.media_daily_limit ?? null
+  };
+}
+/* returns true on success, false on failure, null while another write is running */
+async function groupUserWrite(method, path, body, title) {
+  if (groupUserBusy) return null;
+  groupUserBusy = true;
+  try {
+    const result = await apiRequest(method, path, body);
+    controlsState = result;
+    clearMonitoringCache();
+    groupUserFeedback = {tone:'good', title, message: result.summary || '已立即生效。'};
+    return true;
+  } catch (error) {
+    groupUserFeedback = {tone:'bad', title: title + '失败', message: error.message};
+    return false;
+  } finally {
+    groupUserBusy = false;
+  }
+}
+function renderGroupUserBanner(host) {
+  host.replaceChildren();
+  const note = groupUserFeedback;
+  if (!note) return;
+  const banner = add(host, 'div', undefined, 'ctrl-banner ' + (note.tone || 'info'));
+  banner.setAttribute('role', note.tone === 'bad' ? 'alert' : 'status');
+  add(banner, 'strong', note.title);
+  add(banner, 'p', note.message);
+}
+function groupUserRefresh() {
+  if (groupUserParts) renderGroupUserBanner(groupUserParts.bannerHost);
+  if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);
+  else retry?.();
+}
+function groupUserRuleMarks(rule) {
+  const marks = [];
+  if (rule.muted) marks.push(['已屏蔽（忽略全部消息）', 'bad']);
+  for (const [key, label] of [['allow_media', '生图'], ['allow_web_tools', '联网'],
+    ['allow_watchlist', '定时任务']]) {
+    if (rule[key] != null) marks.push([label + '：' + (rule[key] ? '允许' : '禁止'), rule[key] ? 'good' : 'warn']);
+  }
+  if (rule.chat_rate_limit_per_hour != null) {
+    marks.push([rule.chat_rate_limit_per_hour === 0 ? '对话限额：不限'
+      : '对话限额 ' + num(rule.chat_rate_limit_per_hour) + '次/时', 'info']);
+  }
+  if (rule.media_daily_limit != null) {
+    marks.push([rule.media_daily_limit === 0 ? '生图限额：不限'
+      : '生图限额 ' + num(rule.media_daily_limit) + '次/日', 'info']);
+  }
+  return marks.length ? marks : [['跟随全局默认', 'plain']];
+}
+function renderGroupUserList(host, controls, reason) {
+  host.replaceChildren();
+  const rules = controls?.effective?.group_user_rules ?? [];
+  if (!rules.length) {
+    add(host, 'p', '暂未配置群内单用户规则，可在下方按群号与用户 ID 新增。', 'gur-empty');
+    return;
+  }
+  for (const rule of rules) {
+    const card = add(host, 'section', undefined, 'gur-card');
+    card.style.setProperty('--channel', channelColor(rule.channel));
+    const head = add(card, 'div', undefined, 'gur-head');
+    pill(head, channelLabel(rule.channel), 'plain');
+    if (rule.label) add(head, 'strong', rule.label);
+    add(card, 'p', '群 ' + rule.group_id + ' · 用户 ' + rule.user_id, 'gur-ids');
+    const badges = add(card, 'div', undefined, 'gur-badges');
+    for (const [text, tone] of groupUserRuleMarks(rule)) pill(badges, text, tone);
+    const actions = add(card, 'div', undefined, 'ctrl-actions');
+    const paintActions = () => {
+      actions.replaceChildren();
+      const edit = add(actions, 'button', '编辑', 'btn compact');
+      edit.type = 'button';
+      const mute = add(actions, 'button', rule.muted ? '解除屏蔽' : '屏蔽', 'btn compact');
+      mute.type = 'button';
+      const remove = add(actions, 'button', '删除', 'btn compact');
+      remove.type = 'button';
+      for (const button of [edit, mute, remove]) {
+        if (reason) {
+          button.disabled = true;
+          button.title = reason;
+        }
+      }
+      edit.onclick = () => {
+        if (!groupUserFormNode?.fill) return;
+        groupUserDirty = true;
+        groupUserFormNode.fill(rule);
+        groupUserFormNode.scrollIntoView({behavior:'smooth', block:'center'});
+      };
+      mute.onclick = async () => {
+        const done = await groupUserWrite('PUT', 'bot-controls/group-users',
+          groupUserRuleBody({...rule, muted: !rule.muted}),
+          rule.muted ? '已解除屏蔽' : '已屏蔽该成员');
+        if (done === null) return;
+        groupUserRefresh();
+      };
+      remove.onclick = () => {
+        actions.replaceChildren();
+        const bar = add(actions, 'div', undefined, 'ctrl-confirm');
+        add(bar, 'span', '确认删除该成员规则？删除后该成员恢复跟随全局默认。');
+        const yes = add(bar, 'button', '确认删除', 'btn compact primary');
+        yes.type = 'button';
+        yes.onclick = async () => {
+          const done = await groupUserWrite('DELETE', 'bot-controls/group-users/' +
+            encoded(rule.channel) + '/' + encoded(rule.group_id) + '/' + encoded(rule.user_id),
+            undefined, '已删除成员规则');
+          if (done === null) return;
+          groupUserRefresh();
+        };
+        const no = add(bar, 'button', '取消', 'btn compact');
+        no.type = 'button';
+        no.onclick = paintActions;
+      };
+    };
+    paintActions();
+  }
+}
+
+function buildGroupUserForm(controls, reason) {
+  const form = document.createElement('form');
+  form.className = 'ctrl-form';
+  const members = controls?.known_group_members ?? [];
+  const validators = {};
+  const triState = {};
+  const triPainters = {};
+  const idInputs = {};
+  const limitInputs = {};
+  const markDirty = () => { groupUserDirty = true; };
+  const clearErrors = () => {
+    for (const field of form.querySelectorAll('.ctrl-field.is-invalid')) field.classList.remove('is-invalid');
+    for (const error of form.querySelectorAll('.ctrl-error')) {
+      error.hidden = true;
+      error.textContent = '';
+    }
+  };
+  let editingKey = null;
+
+  let quickSelect = null;
+  if (members.length) {
+    const field = add(form, 'label', undefined, 'ctrl-field ctrl-span');
+    add(field, 'span', '从近期活跃群成员快速填充', 'ctrl-label');
+    quickSelect = add(field, 'select');
+    quickSelect.id = 'gur-quick-fill';
+    quickSelect.disabled = Boolean(reason);
+    if (reason) quickSelect.title = reason;
+    add(quickSelect, 'option', '选择成员后自动填入下方表单').value = '';
+    members.forEach((member, index) => {
+      const name = member.display_name ? member.display_name + '（' + member.user_id + '）' : member.user_id;
+      add(quickSelect, 'option', channelLabel(member.channel) + ' · 群 ' + member.group_id + ' · ' + name)
+        .value = String(index);
+    });
+    add(field, 'span', '仅填充表单，不会自动保存；保存后立即生效。', 'ctrl-hint');
+  }
+
+  const channelField = add(form, 'label', undefined, 'ctrl-field');
+  add(channelField, 'span', '渠道', 'ctrl-label');
+  const channelSelect = add(channelField, 'select');
+  channelSelect.id = 'gur-channel';
+  channelSelect.name = 'channel';
+  for (const [value, text] of [['onebot', 'QQ 小号'], ['qq', 'QQ 官方'], ['feishu', '飞书']]) {
+    add(channelSelect, 'option', text).value = value;
+  }
+  channelSelect.value = 'onebot';
+  channelSelect.disabled = Boolean(reason);
+  if (reason) channelSelect.title = reason;
+  add(channelField, 'span', '规则只作用于所选渠道的群聊消息。', 'ctrl-hint');
+
+  const idFields = [
+    ['group_id', '群号', 'gur-group', '可直接粘贴 onebot:group:12345 或 qq:group:abc', true],
+    ['user_id', '用户 ID', 'gur-user', '该成员在所选渠道的稳定 ID', false]
+  ];
+  for (const [key, label, id, placeholder, strip] of idFields) {
+    const field = add(form, 'label', undefined, 'ctrl-field');
+    add(field, 'span', label, 'ctrl-label');
+    const input = add(field, 'input');
+    input.type = 'text';
+    input.id = id;
+    input.name = key;
+    input.placeholder = placeholder;
+    input.autocomplete = 'off';
+    input.disabled = Boolean(reason);
+    if (reason) input.title = reason;
+    add(field, 'span', strip
+      ? '自动剥离 onebot:group: / qq:group: 前缀 · onebot 为 5–20 位纯数字，QQ 官方与飞书为 3–128 位字母、数字或 : _ -'
+      : 'onebot 为 5–20 位纯数字，QQ 官方与飞书为 3–128 位字母、数字或 : _ -', 'ctrl-hint');
+    const error = add(field, 'span', undefined, 'ctrl-error');
+    error.hidden = true;
+    idInputs[key] = input;
+    validators[key] = () => {
+      const message = groupUserIdError(channelSelect.value, input.value.trim(), label);
+      field.classList.toggle('is-invalid', Boolean(message));
+      error.hidden = !message;
+      error.textContent = message;
+      return message ? null : input.value.trim();
+    };
+    input.oninput = () => { markDirty(); validators[key](); };
+    input.onchange = () => {
+      if (strip) input.value = stripGroupPrefix(input.value);
+      markDirty();
+      validators[key]();
+    };
+  }
+  channelSelect.onchange = () => {
+    markDirty();
+    for (const [key] of idFields) validators[key]();
+  };
+
+  const labelField = add(form, 'label', undefined, 'ctrl-field');
+  add(labelField, 'span', '备注昵称', 'ctrl-label');
+  const labelInput = add(labelField, 'input');
+  labelInput.type = 'text';
+  labelInput.id = 'gur-label';
+  labelInput.name = 'label';
+  labelInput.maxLength = 40;
+  labelInput.placeholder = '可选，最多 40 字';
+  labelInput.disabled = Boolean(reason);
+  if (reason) labelInput.title = reason;
+  add(labelField, 'span', '仅用于在列表中识别该成员。', 'ctrl-hint');
+  const labelError = add(labelField, 'span', undefined, 'ctrl-error');
+  labelError.hidden = true;
+  validators.label = () => {
+    const value = labelInput.value.replace(/\s+/g, ' ').trim();
+    const message = value.length > 40 ? '备注昵称最多 40 个字符。' : '';
+    labelField.classList.toggle('is-invalid', Boolean(message));
+    labelError.hidden = !message;
+    labelError.textContent = message;
+    return message ? null : value;
+  };
+  labelInput.oninput = () => { markDirty(); validators.label(); };
+
+  const muteField = add(form, 'label', undefined, 'ctrl-field ctrl-span');
+  const muteRow = add(muteField, 'span', undefined, 'ctrl-check');
+  const muteBox = add(muteRow, 'input');
+  muteBox.type = 'checkbox';
+  muteBox.id = 'gur-muted';
+  muteBox.name = 'muted';
+  muteBox.disabled = Boolean(reason);
+  if (reason) muteBox.title = reason;
+  add(muteRow, 'span', '群内完全屏蔽该用户');
+  add(muteField, 'span', '开启后忽略该成员在群内的全部消息，优先级高于下方各项权限。', 'ctrl-hint');
+  muteBox.onchange = markDirty;
+
+  const triFields = [
+    ['allow_media', '生图与文件生成'],
+    ['allow_web_tools', '联网工具'],
+    ['allow_watchlist', '定时提醒与监控']
+  ];
+  for (const [key, label] of triFields) {
+    const field = add(form, 'label', undefined, 'ctrl-field');
+    add(field, 'span', label, 'ctrl-label');
+    const group = add(field, 'span', undefined, 'ctrl-segments ctrl-empty');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
+    const buttons = [];
+    const paint = () => {
+      for (const [value, button] of buttons) {
+        button.setAttribute('aria-pressed', String(triState[key] === value));
+      }
+    };
+    for (const [value, text] of [[null, '跟随全局'], [true, '允许'], [false, '禁止']]) {
+      const button = add(group, 'button', text);
+      button.type = 'button';
+      if (reason) {
+        button.disabled = true;
+        button.title = reason;
+      }
+      button.onclick = () => { triState[key] = value; markDirty(); paint(); };
+      buttons.push([value, button]);
+    }
+    triState[key] = null;
+    triPainters[key] = paint;
+    paint();
+    add(field, 'span', '跟随全局表示沿用当前全局策略。', 'ctrl-hint');
+  }
+
+  const limitFields = [
+    ['chat_rate_limit_per_hour', '专属每小时对话上限', 0, 500],
+    ['media_daily_limit', '专属每日生图上限', 0, 100]
+  ];
+  for (const [key, label, min, max] of limitFields) {
+    const field = add(form, 'label', undefined, 'ctrl-field');
+    add(field, 'span', label, 'ctrl-label');
+    const input = add(field, 'input');
+    input.type = 'number';
+    input.id = 'gur-' + key;
+    input.name = key;
+    input.min = String(min);
+    input.max = String(max);
+    input.step = '1';
+    input.placeholder = '留空 = 跟随全局';
+    input.disabled = Boolean(reason);
+    if (reason) input.title = reason;
+    add(field, 'span', '范围 ' + min + '–' + max + ' · 留空表示跟随全局，0 表示该用户不限次', 'ctrl-hint');
+    const error = add(field, 'span', undefined, 'ctrl-error');
+    error.hidden = true;
+    limitInputs[key] = input;
+    validators[key] = () => {
+      const raw = input.value.trim();
+      const value = Number(raw);
+      const bad = raw !== '' && (!Number.isInteger(value) || value < min || value > max);
+      field.classList.toggle('is-invalid', bad);
+      error.hidden = !bad;
+      error.textContent = bad ? '请输入 ' + min + '–' + max + ' 之间的整数，或留空跟随全局。' : '';
+      return bad ? null : (raw === '' ? undefined : value);
+    };
+    input.oninput = () => { markDirty(); validators[key](); };
+  }
+
+  const bar = add(form, 'div', undefined, 'ctrl-bar ctrl-span');
+  const save = add(bar, 'button', '保存成员规则', 'btn primary');
+  save.type = 'submit';
+  const clear = add(bar, 'button', '清空', 'btn');
+  clear.type = 'button';
+  if (reason) {
+    save.disabled = true;
+    clear.disabled = true;
+    save.title = reason;
+    clear.title = reason;
+  }
+  const paintMode = () => {
+    save.textContent = editingKey ? '更新成员规则' : '保存成员规则';
+    clear.textContent = editingKey ? '取消编辑' : '清空';
+  };
+
+  form.fill = rule => {
+    editingKey = rule ? rule.channel + '/' + rule.group_id + '/' + rule.user_id : null;
+    channelSelect.value = rule?.channel ?? 'onebot';
+    idInputs.group_id.value = rule?.group_id ?? '';
+    idInputs.user_id.value = rule?.user_id ?? '';
+    labelInput.value = rule?.label ?? '';
+    muteBox.checked = Boolean(rule?.muted);
+    for (const [key] of triFields) {
+      triState[key] = rule?.[key] ?? null;
+      triPainters[key]();
+    }
+    for (const [key] of limitFields) {
+      limitInputs[key].value = rule?.[key] == null ? '' : String(rule[key]);
+    }
+    if (quickSelect) quickSelect.value = '';
+    clearErrors();
+    paintMode();
+  };
+
+  if (quickSelect) {
+    quickSelect.onchange = () => {
+      const member = quickSelect.value === '' ? null : members[Number(quickSelect.value)];
+      if (!member) return;
+      channelSelect.value = member.channel;
+      idInputs.group_id.value = stripGroupPrefix(member.group_id);
+      idInputs.user_id.value = member.user_id;
+      labelInput.value = (member.display_name ?? '').slice(0, 40);
+      editingKey = null;
+      clearErrors();
+      paintMode();
+      markDirty();
+    };
+  }
+
+  clear.onclick = () => {
+    form.fill(null);
+    groupUserDirty = false;
+  };
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (groupUserBusy) return;
+    idInputs.group_id.value = stripGroupPrefix(idInputs.group_id.value);
+    idInputs.user_id.value = idInputs.user_id.value.trim();
+    const body = {
+      channel: channelSelect.value,
+      group_id: validators.group_id(),
+      user_id: validators.user_id(),
+      label: validators.label(),
+      muted: muteBox.checked
+    };
+    let valid = true;
+    for (const key of ['group_id', 'user_id', 'label']) {
+      if (body[key] === null) valid = false;
+    }
+    for (const [key] of triFields) body[key] = triState[key];
+    for (const [key] of limitFields) {
+      const value = validators[key]();
+      if (value === null) { valid = false; continue; }
+      body[key] = value ?? null;
+    }
+    if (!valid) {
+      groupUserFeedback = {tone:'bad', title:'保存失败', message:'表单存在非法输入，请修正后重试。'};
+      if (groupUserParts) renderGroupUserBanner(groupUserParts.bannerHost);
+      return;
+    }
+    save.disabled = true;
+    const done = await groupUserWrite('PUT', 'bot-controls/group-users', body,
+      editingKey ? '已更新成员规则' : '已新增成员规则');
+    save.disabled = Boolean(reason);
+    if (done === null) return;
+    if (done) groupUserDirty = false;
+    groupUserRefresh();
+  };
+  return form;
+}
+
+function buildGroupUserPanel() {
+  const node = panel(document.createDocumentFragment(), '群内成员单独权限控制', 'panel',
+    '针对指定群内的单个成员单独屏蔽、放行/限制生图、联网、定时任务与独立限额，立即生效');
+  const body = add(node, 'div', undefined, 'gur-body');
+  const bannerHost = add(body, 'div', undefined, 'ctrl-feedback');
+  const noteHost = add(body, 'div');
+  const blockA = add(body, 'div', undefined, 'gur-block');
+  add(blockA, 'h4', '已配置规则');
+  const listHost = add(blockA, 'div', undefined, 'gur-list');
+  const blockB = add(body, 'div', undefined, 'gur-block');
+  add(blockB, 'h4', '新增 / 编辑成员规则');
+  const formHost = add(blockB, 'div');
+  return {node, bannerHost, noteHost, listHost, formHost};
+}
+function renderGroupUserPanel(parent, controls) {
+  const parts = groupUserParts || (groupUserParts = buildGroupUserPanel());
+  if (controls) controlsState = controls;
+  const reason = controlsBlockReason(controls);
+  parts.noteHost.replaceChildren();
+  if (reason) add(parts.noteHost, 'p', reason, 'ctrl-note');
+  renderGroupUserBanner(parts.bannerHost);
+  renderGroupUserList(parts.listHost, controls, reason);
+  if (!groupUserDirty || !groupUserFormNode) groupUserFormNode = buildGroupUserForm(controls, reason);
+  parts.formHost.replaceChildren(groupUserFormNode);
   parent.append(parts.node);
 }
 
@@ -2482,6 +3092,7 @@ function renderBots(parent, payload) {
     sub:'累计成本 ' + usd(s.traces.cost_usd_total) + ' · 未归属链路 ' +
       num(s.unattributed_traces_24h)});
   renderControlsPanel(parent, controls);
+  renderGroupUserPanel(parent, controls);
   comparison(panel(parent,'运行与活动对比','panel','全部会话 ID 已脱敏展示'),data.bots);
   const charts = add(parent,'div',undefined,'grid');
   const chartLeft = add(charts,'div',undefined,'span-6 stack');

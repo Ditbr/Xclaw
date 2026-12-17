@@ -816,6 +816,24 @@
 
 ---
 
+### FIX-047: 看板健康总览升级、问题检测右溢出修复、原生 NapCat 功能扩展与群内单用户权限控制
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-17
+* **影响位置**：`src/xclaw/observability/index.html`、`src/xclaw/observability/controls.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/queries.py`、`src/xclaw/observability/actions.py`、`src/xclaw/channels/core.py`、`tests/test_bot_controls.py`、`tests/test_channel_core.py`、`tests/test_dashboard_actions.py`、`mobile/android/app/src/main/java/io/xclaw/mobile/NapCatActivity.kt`、`NapCatApiClient.kt`、`NapCatLogPanel.kt`、`NapCatClipboard.kt`、`NapCatLogFilter.kt`、`mobile/android/app/src/main/res/layout/activity_napcat.xml`、`mobile/android/app/src/main/res/values/napcat.xml`、`mobile/android/app/src/test/java/io/xclaw/mobile/NapCatApiClientTest.kt`
+* **现象与复现**：
+  * **监控中心「健康总览」信息单薄且「问题检测」页整页向右突出**：健康总览卡片仅显示单一健康分与简短摘要，缺少维度拆解与快速下钻；移动端 390px 视口下 `#view` 与 `.stack` 网格容器缺少 `grid-template-columns: minmax(0, 1fr)` 且子项缺少 `min-width: 0`，导致问题检测页 4 列表格撑爆整个视图产生横向溢出。
+  * **Android 原生 NapCatQQ 页面仅覆盖登录与基础日志**：缺少 NapCat/QQ 版本信息、在线好友/群聊检索与一键复制、安全重启、OneBot 11 网络通道管理、NapCat Bypass/日志参数调整以及日志筛选/搜索/暂停/防泄露复制等常用运维能力。
+  * **缺少群内单用户精细化权限控制**：此前机器人控制仅支持全局开关与群/私聊白名单，无法针对特定群内的单个成员单独屏蔽或独立覆盖生图、联网工具、定时提醒与对话/生图配额。
+* **根因分析**：
+  * CSS Grid 默认 `minmax(auto, 1fr)` 会按内部最宽表格列撑开容器宽度；需要显式约束 `minmax(0, 1fr)` 与 `min-width: 0; max-width: 100%` 将横向滚动限制在 `.table-wrap` 内部。
+  * `BotControlsPolicy` 与通道调度层 `core.py` 尚无按 `(channel, group_id, user_id)` 维度的规则存储与实时鉴权/限流分桶。
+* **修复方案**：
+  1. **看板健康总览升级 & 问题检测右溢出修复**：在 `index.html` 为 `#view` / `.stack` 补充 `minmax(0, 1fr)` 与 `min-width: 0; max-width: 100%` 彻底消除 390px 横向溢出；升级健康总览卡片，增加语义色环评分、通过率分段进度条、4 项健康统计卡、检查时间与可点击的按维度拆解进度行（点击直接跳转「问题检测」并按对应分类筛选）。
+  2. **原生 NapCatQQ 4 组功能扩展**：在 `NapCatApiClient` / `NapCatActivity` / `NapCatLogPanel` / `NapCatLogFilter` / `NapCatClipboard` 中基于实测 NapCat REST 接口实现：NapCat/QQ 版本展示、在线好友/群聊计数与可搜索一键复制弹窗、二次确认重启 NapCat、OneBot 11 通道列表与实时启用开关（严格隐藏 Token、脱敏错误与 `toString()`）、NapCat 6 项 Bypass 状态及日志级别/文件日志编辑器、以及日志级别筛选/关键字搜索/暂停恢复/`IS_SENSITIVE` 剪贴板复制。
+  3. **群内单用户权限单独控制**：在 `controls.py` 新增 `GroupUserRule` 与 `group_user_rules`（上限 200 条）；`core.py` 在群消息入口实时执行单用户屏蔽、三态权限覆盖（`allow_media` / `allow_web_tools` / `allow_watchlist`）及按 `(群, 用户)` 隔离的小时对话限流与每日生图限额（管理员豁免）；`app.py` / `queries.py` / `actions.py` 提供 `PUT /api/bot-controls/group-users`、`DELETE /api/bot-controls/group-users/{channel}/{group_id}/{user_id}`、`known_group_members` 活跃成员快填数据与脱敏计数审计；`index.html` 在「三机器人」页新增「群内成员单独权限控制」面板，并确保全局表单保存时从最新 `controlsState` 保留成员规则。
+* **修复结果**：Python 全量 `pytest` **1,430 passed**、`ruff check` / `check-dashboard-frontend.py` / `git diff --check` 全绿；Android `tsnet` 与 `noTsnet` 双源集 `testDebugUnitTest` 各 **40 passed**；390px 真机视口实测健康总览、问题检测与群成员权限控制页均零溢出且接口联调通过。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

@@ -481,6 +481,7 @@ def persist_bot_controls(
             "media_admin_only": after["media_admin_only"],
             "chat_rate_limit_enabled": after["chat_rate_limit_per_hour"] > 0,
             "media_daily_limit_enabled": after["media_daily_limit"] > 0,
+            "group_user_rule_count": len(after["group_user_rules"]),
         })
         ActionAuditLog(settings.data_dir).append(action_id, uuid4().hex, outcome, label=label)
         return policy

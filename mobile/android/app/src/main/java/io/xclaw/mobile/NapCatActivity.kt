@@ -4,18 +4,30 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import io.xclaw.mobile.databinding.ActivityNapcatBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +66,9 @@ class NapCatActivity : AppCompatActivity() {
     private var tokenHash: String? = null
     private var poll: Job? = null
     private var details: Job? = null
+    private var management: Job? = null
+    private var onlineDetails: Job? = null
+    private var managementDialog: AlertDialog? = null
 
     private var status: NapCatLoginStatus? = null
     private var account: NapCatAccountInfo? = null
@@ -61,6 +76,21 @@ class NapCatActivity : AppCompatActivity() {
     private var statusError = ""
     private var quickLoginBusy = false
     private var autoLoginBusy = false
+    private var restartBusy = false
+    private var friends: List<NapCatContactItem>? = null
+    private var groups: List<NapCatContactItem>? = null
+    private var friendsUnavailable = false
+    private var groupsUnavailable = false
+    private var networkConfig: NapCatOb11Config? = null
+    private var networkError = ""
+    private var networkBusy = false
+    private var runtimeConfig: NapCatRuntimeConfig? = null
+    private var runtimeError = ""
+    private var runtimeBusy = false
+    private var renderingRuntime = false
+
+    private val consoleButtons = listOf(R.id.console_debug, R.id.console_info, R.id.console_error)
+    private val consoleLevels get() = NapCatApiClient.consoleLogLevels
 
     private var qrUrl = ""
     private var qrBitmap: Bitmap? = null
@@ -99,6 +129,19 @@ class NapCatActivity : AppCompatActivity() {
             account?.uin?.takeIf(String::isNotBlank)?.let { uin -> page?.launch { updateAutoLogin(uin) } }
         }
         binding.cancelAutoLoginButton.setOnClickListener { page?.launch { updateAutoLogin("") } }
+        binding.restartButton.setOnClickListener { confirmRestart() }
+        binding.friendsButton.setOnClickListener { friends?.let { showContacts("好友", "QQ 号", it) } }
+        binding.groupsButton.setOnClickListener { groups?.let { showContacts("群聊", "群号", it) } }
+        binding.consoleLevel.addOnButtonCheckedListener { _, id, checked ->
+            if (checked && !renderingRuntime) {
+                consoleLevels.getOrNull(consoleButtons.indexOf(id))?.let { level ->
+                    page?.launch { saveRuntime(consoleLevel = level) }
+                }
+            }
+        }
+        binding.fileLogSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!renderingRuntime) page?.launch { saveRuntime(fileLog = enabled) }
+        }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -114,6 +157,7 @@ class NapCatActivity : AppCompatActivity() {
                             poll?.cancel()
                             details?.cancel()
                             qrRender?.cancel()
+                            clearManagement()
                             page = null
                         }
                     }
@@ -133,6 +177,7 @@ class NapCatActivity : AppCompatActivity() {
             qrUrl = ""
             qrBitmap = null
             binding.qrImage.setImageDrawable(null)
+            managementDialog?.dismiss()
         }
         super.onStop()
     }
@@ -167,6 +212,7 @@ class NapCatActivity : AppCompatActivity() {
         }
         binding.authCard.isVisible = false
         binding.mainContent.isVisible = false
+        clearManagement()
         if (!route.ready) {
             when {
                 !route.configured -> showState("未配置 NapCat", "请在设置中填写 NapCat WebUI 地址。", settings = true)
@@ -217,6 +263,7 @@ class NapCatActivity : AppCompatActivity() {
         poll?.cancel()
         details?.cancel()
         logs.stop()
+        clearManagement()
         updateQr("")
         binding.mainContent.isVisible = false
         stateCard.hide()
@@ -353,6 +400,7 @@ class NapCatActivity : AppCompatActivity() {
         stateCard.hide()
         binding.mainContent.isVisible = true
         page?.let { logs.start(it, transport) }
+        management = page?.launch { loadManagement() }
         poll = page?.launch {
             while (isActive && status?.isLogin != true && credential != null) {
                 delay(2_500)
@@ -379,6 +427,15 @@ class NapCatActivity : AppCompatActivity() {
             if (previous == null || previous.isLogin != fresh.isLogin || previous.isOffline != fresh.isOffline) {
                 details?.cancel()
                 details = page?.launch { loadDetails(fresh) }
+            }
+            if (previous?.isLogin != fresh.isLogin) {
+                onlineDetails?.cancel()
+                if (fresh.isLogin) onlineDetails = page?.launch { loadOnlineDetails() }
+                else clearOnlineDetails()
+            }
+            if (previous == null && binding.mainContent.isVisible && runtimeConfig == null) {
+                management?.cancel()
+                management = page?.launch { loadManagement() }
             }
         }
         renderStatus()
@@ -435,8 +492,317 @@ class NapCatActivity : AppCompatActivity() {
         binding.cancelAutoLoginButton.isEnabled = !autoLoginBusy
         binding.qrCard.isVisible = !online
         binding.quickCard.isVisible = !online && binding.quickAccounts.childCount > 0
+        binding.restartButton.isEnabled = credential != null && !restartBusy
+        binding.contactShortcuts.isVisible = online
+        binding.networkCard.isVisible = online
+        renderContactCount(binding.friendsButton, "好友", friends, friendsUnavailable)
+        renderContactCount(binding.groupsButton, "群聊", groups, groupsUnavailable)
         renderQr()
     }
+
+    private fun clearManagement() {
+        management?.cancel()
+        onlineDetails?.cancel()
+        managementDialog?.dismiss()
+        managementDialog = null
+        binding.versionInfo.isVisible = false
+        binding.runtimeCard.isVisible = false
+        runtimeConfig = null
+        runtimeError = ""
+        clearOnlineDetails()
+    }
+
+    private fun clearOnlineDetails() {
+        friends = null
+        groups = null
+        friendsUnavailable = false
+        groupsUnavailable = false
+        networkConfig = null
+        networkError = ""
+        renderNetwork()
+    }
+
+    private suspend fun loadManagement() {
+        binding.runtimeCard.isVisible = true
+        renderRuntime()
+        runtimeConfig = request({ runtimeError = "无法读取运行配置，请刷新重试。" }) {
+            authorized(api::getNapCatConfig)
+        }
+        renderRuntime()
+        if (credential == null) return
+        val napCat = request({}) { authorized(api::getNapCatVersion) }
+        if (credential == null) return
+        val qq = request({}) { authorized(api::getQqVersion) }
+        if (credential == null) return
+        val versions = listOfNotNull(
+            napCat?.takeIf(String::isNotBlank)?.let { "NapCat v${it.removePrefix("v").removePrefix("V")}" },
+            qq?.takeIf(String::isNotBlank)?.let { "QQ $it" },
+        )
+        binding.versionInfo.text = versions.joinToString(" · ")
+        binding.versionInfo.isVisible = versions.isNotEmpty()
+    }
+
+    private suspend fun loadOnlineDetails() {
+        renderNetwork()
+        networkConfig = request({ networkError = "无法读取 OneBot 连接，请刷新重试。" }) {
+            authorized(api::getOb11Config)
+        }
+        renderNetwork()
+        if (credential == null) return
+        friends = request({ friendsUnavailable = true }) { authorized(api::getFriendList) }
+        renderStatus()
+        if (credential == null) return
+        groups = request({ groupsUnavailable = true }) { authorized(api::getGroupList) }
+        renderStatus()
+    }
+
+    private fun renderContactCount(
+        button: MaterialButton,
+        label: String,
+        contacts: List<NapCatContactItem>?,
+        unavailable: Boolean,
+    ) {
+        val count = contacts?.size?.toString() ?: if (unavailable) "暂不可用" else "加载中…"
+        button.text = "$label\n$count"
+        button.isEnabled = contacts != null
+    }
+
+    private fun showContacts(title: String, idLabel: String, contacts: List<NapCatContactItem>) {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val search = TextInputEditText(this).apply {
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        content.addView(TextInputLayout(this).apply {
+            hint = "搜索名称或$idLabel"
+            endIconMode = TextInputLayout.END_ICON_CLEAR_TEXT
+            addView(search, LinearLayout.LayoutParams(-1, -2))
+        }, LinearLayout.LayoutParams(-1, -2))
+        val adapter = object : ArrayAdapter<NapCatContactItem>(this, android.R.layout.simple_list_item_2, mutableListOf()) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = convertView ?: layoutInflater.inflate(android.R.layout.simple_list_item_2, parent, false)
+                val item = requireNotNull(getItem(position))
+                row.findViewById<TextView>(android.R.id.text1).text = item.name
+                row.findViewById<TextView>(android.R.id.text2).text =
+                    listOf(item.id, item.subtitle).filter(String::isNotBlank).joinToString(" · ")
+                return row
+            }
+        }
+        val results = FrameLayout(this)
+        val list = ListView(this).apply { this.adapter = adapter }
+        val empty = detailText("").apply { gravity = Gravity.CENTER }
+        results.addView(list, ViewGroup.LayoutParams(-1, -1))
+        results.addView(empty, ViewGroup.LayoutParams(-1, -1))
+        content.addView(results, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.37f).toInt().coerceAtMost(dp(320))))
+        list.emptyView = empty
+        fun filter(query: String) {
+            val keyword = query.trim()
+            adapter.setNotifyOnChange(false)
+            adapter.clear()
+            adapter.addAll(contacts.filter {
+                it.name.contains(keyword, ignoreCase = true) || it.id.contains(keyword) ||
+                    it.subtitle.contains(keyword, ignoreCase = true)
+            })
+            empty.text = if (contacts.isEmpty()) "暂无$title" else "没有匹配的$title"
+            adapter.notifyDataSetChanged()
+            list.setSelection(0)
+        }
+        search.doAfterTextChanged { filter(it?.toString().orEmpty()) }
+        filter("")
+        content.isFocusableInTouchMode = true
+        content.requestFocus()
+        val popup = MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(content)
+            .setNegativeButton("关闭", null)
+            .create()
+        list.setOnItemClickListener { _, _, position, _ ->
+            val item = adapter.getItem(position) ?: return@setOnItemClickListener
+            copyNapCatText(idLabel, item.id)
+            toast("已复制$idLabel")
+            popup.dismiss()
+        }
+        showManagementDialog(popup)
+        popup.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
+    private fun confirmRestart() {
+        if (restartBusy || credential == null) return
+        showManagementDialog(MaterialAlertDialogBuilder(this)
+            .setTitle("重启 NapCat？")
+            .setMessage("QQ 和 OneBot 连接会暂时中断。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("重启") { _, _ -> page?.launch { restart() } }
+            .create())
+    }
+
+    private fun showManagementDialog(dialog: AlertDialog) {
+        managementDialog?.dismiss()
+        managementDialog = dialog
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnDismissListener { if (managementDialog === dialog) managementDialog = null }
+        dialog.show()
+    }
+
+    private suspend fun restart() {
+        if (restartBusy || credential == null) return
+        restartBusy = true
+        renderStatus()
+        try {
+            request({ toast("重启失败：$it") }) { authorized(api::restartNapCat) } ?: return
+            toast("已请求重启 NapCat")
+            poll?.cancel()
+            details?.cancel()
+            clearManagement()
+            logs.stop()
+            binding.mainContent.isVisible = false
+            showState("NapCat 正在重启", "正在等待服务恢复。", 2)
+            delay(2_000)
+            reloadPage()
+        } finally {
+            restartBusy = false
+            renderStatus()
+        }
+    }
+
+    private fun renderNetwork(pending: NapCatNetworkEndpoint? = null) {
+        val config = networkConfig
+        binding.networkStatus.text = when {
+            networkBusy -> "正在保存连接配置…"
+            networkError.isNotEmpty() -> networkError
+            config == null -> "正在读取连接配置…"
+            config.endpoints.isEmpty() -> "暂无已配置的连接"
+            else -> ""
+        }
+        binding.networkStatus.isVisible = binding.networkStatus.text.isNotEmpty()
+        binding.networkEndpoints.removeAllViews()
+        for (entry in config?.endpoints.orEmpty()) {
+            val name = entry.name.ifBlank { entry.typeLabel }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(8), dp(10), dp(8))
+                background = rounded(R.color.napcat_offline_tint, 12f)
+            }
+            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            labels.addView(detailText(name, R.color.xclaw_ink).apply {
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall)
+            })
+            labels.addView(badge(entry.typeLabel, false).apply {
+                background = rounded(R.color.napcat_protocol_tint, 20f)
+            }, LinearLayout.LayoutParams(-2, -2))
+            if (entry.endpoint.isNotBlank()) labels.addView(detailText(entry.endpoint))
+            labels.addView(detailText(if (entry.hasToken) "已设 Token" else "无 Token"))
+            row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(MaterialSwitch(this).apply {
+                minimumHeight = dp(48)
+                contentDescription = "$name ${entry.typeLabel} 启停"
+                isChecked = if (entry.bucket == pending?.bucket && entry.index == pending.index) pending.enabled else entry.enabled
+                isEnabled = !networkBusy
+                setOnCheckedChangeListener { _, enabled -> page?.launch { saveEndpoint(entry, enabled) } }
+            })
+            binding.networkEndpoints.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+    }
+
+    private suspend fun saveEndpoint(entry: NapCatNetworkEndpoint, enabled: Boolean) {
+        if (networkBusy || networkConfig == null || status?.isLogin != true) return
+        networkBusy = true
+        renderNetwork(entry.copy(enabled = enabled))
+        try {
+            val updated = request({ toast("保存连接失败：$it") }) {
+                authorized { current ->
+                    val latest = api.getOb11Config(current)
+                    val target = latest.endpoints.find { it.bucket == entry.bucket && it.index == entry.index }
+                    if (target == null || target.copy(enabled = entry.enabled) != entry) {
+                        return@authorized latest to false
+                    }
+                    val config = if (target.enabled == enabled) latest
+                    else api.setOb11EndpointEnabled(current, latest.rawJson, entry.bucket, entry.index, enabled)
+                    config to true
+                }
+            }
+            if (updated != null) {
+                networkConfig = updated.first
+                toast(if (updated.second) "已保存连接配置" else "连接配置已有变化，请重新选择。")
+            }
+        } finally {
+            networkBusy = false
+            renderNetwork()
+        }
+    }
+
+    private fun renderRuntime(pendingFileLog: Boolean? = null, pendingLevel: String? = null) {
+        val config = runtimeConfig
+        binding.runtimeStatus.text = when {
+            runtimeBusy -> "正在保存运行配置…"
+            runtimeError.isNotEmpty() -> runtimeError
+            config == null -> "正在读取运行配置…"
+            config.consoleLogLevel !in consoleLevels -> "请先选择控制台日志级别。"
+            else -> ""
+        }
+        binding.runtimeStatus.isVisible = binding.runtimeStatus.text.isNotEmpty()
+        binding.bypassBadges.removeAllViews()
+        for ((name, enabled) in config?.bypass.orEmpty()) {
+            binding.bypassBadges.addView(badge(name, enabled).apply {
+                val color = if (enabled) R.color.xclaw_direct else R.color.xclaw_muted
+                val dot = rounded(color, 8f).apply { setBounds(0, 0, dp(7), dp(7)) }
+                setCompoundDrawablesRelative(dot, null, null, null)
+                compoundDrawablePadding = dp(6)
+                contentDescription = "$name ${if (enabled) "开启" else "关闭"}"
+            }, ViewGroup.LayoutParams(-2, -2))
+        }
+        renderingRuntime = true
+        val levelId = consoleButtons.getOrNull(consoleLevels.indexOf(pendingLevel ?: config?.consoleLogLevel))
+        if (levelId == null) binding.consoleLevel.clearChecked() else binding.consoleLevel.check(levelId)
+        for (id in consoleButtons) binding.consoleLevel.findViewById<View>(id).isEnabled = config != null && !runtimeBusy
+        binding.fileLogSwitch.isChecked = pendingFileLog ?: (config?.fileLog == true)
+        binding.fileLogSwitch.isEnabled = levelId != null && !runtimeBusy
+        binding.consoleLevelLabel.isVisible = config != null
+        binding.consoleLevel.isVisible = config != null
+        binding.fileLogSwitch.isVisible = config != null
+        renderingRuntime = false
+    }
+
+    private suspend fun saveRuntime(fileLog: Boolean? = null, consoleLevel: String? = null) {
+        if (runtimeBusy || runtimeConfig == null) return
+        runtimeBusy = true
+        renderRuntime(fileLog, consoleLevel)
+        try {
+            request({ toast("保存运行配置失败：$it") }) {
+                authorized {
+                    val latest = api.getNapCatConfig(it)
+                    val enabled = fileLog ?: latest.fileLog
+                    val level = consoleLevel ?: latest.consoleLogLevel
+                    api.updateNapCatConfig(it, enabled, level)
+                    latest.copy(fileLog = enabled, consoleLogLevel = level)
+                }
+            }?.let {
+                runtimeConfig = it
+                toast("已保存运行配置")
+            }
+        } finally {
+            runtimeBusy = false
+            renderRuntime()
+        }
+    }
+
+    private fun detailText(value: String, color: Int = R.color.xclaw_muted) = TextView(this).apply {
+        text = value
+        textSize = 13f
+        setTextColor(ContextCompat.getColor(this@NapCatActivity, color))
+    }
+
+    private fun badge(label: String, enabled: Boolean) = detailText(label).apply {
+        background = rounded(if (enabled) R.color.xclaw_loading_complete else R.color.napcat_offline_tint, 20f)
+        setPadding(dp(8), dp(3), dp(8), dp(3))
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun NapCatLoginStatus.awaitingConfirmation(): Boolean =
         !isLogin && !isOffline && (qrLoginAccepted || loginPhase == "qrcode_scanned" || loginPhase == "initializing")

@@ -636,6 +636,38 @@ def _chat_activity(
     }
 
 
+def _known_group_members(db: Database) -> list[dict[str, str]]:
+    with db.connect() as conn:
+        columns = _columns(conn, "qq_group_members")
+        if not columns:
+            return []
+        name = (
+            "COALESCE(NULLIF(display_name, ''), observed_name)"
+            if "observed_name" in columns else "display_name"
+        )
+        rows = conn.execute(f"""
+            SELECT group_openid, member_openid, {name} AS display_name
+            FROM qq_group_members
+            ORDER BY updated_at DESC, group_openid, member_openid
+            LIMIT 100
+        """).fetchall()
+
+    members = []
+    for row in rows:
+        group = row["group_openid"]
+        if group.startswith("onebot:"):
+            channel = "onebot"
+            group = group.removeprefix("onebot:").removeprefix("group:")
+        else:
+            channel = "qq"
+            group = group.removeprefix("qq:group:")
+        members.append({
+            "channel": channel, "group_id": group, "user_id": row["member_openid"],
+            "display_name": row["display_name"],
+        })
+    return members
+
+
 def bot_controls_payload(db: Database, settings: Settings) -> dict[str, Any]:
     resolved = resolve_effective_bot_controls(db, settings)
     runtimes = read_bot_runtimes(settings.data_dir, settings)
@@ -650,6 +682,7 @@ def bot_controls_payload(db: Database, settings: Settings) -> dict[str, Any]:
         }
         for channel, runtime in runtimes.items()
     ]
+    resolved["known_group_members"] = _known_group_members(db)
     return resolved
 
 

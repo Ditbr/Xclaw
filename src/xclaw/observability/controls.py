@@ -18,6 +18,44 @@ _ONEBOT_ID = re.compile(r"[1-9][0-9]{4,19}")
 _CHAT_ID = re.compile(r"[A-Za-z0-9:_-]{3,128}")
 
 
+class GroupUserRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel: BotChannel = "onebot"
+    group_id: str
+    user_id: str
+    label: str = Field(default="", max_length=40)
+    muted: bool = False
+    allow_media: bool | None = None
+    allow_web_tools: bool | None = None
+    allow_watchlist: bool | None = None
+    chat_rate_limit_per_hour: int | None = Field(default=None, ge=0, le=500)
+    media_daily_limit: int | None = Field(default=None, ge=0, le=100)
+
+    @field_validator("group_id", "user_id")
+    @classmethod
+    def normalize_id(cls, value: str, info: ValidationInfo) -> str:
+        channel = info.data.get("channel", "onebot")
+        value = value.strip()
+        if info.field_name == "group_id" and channel in ("onebot", "qq"):
+            value = re.sub(rf"^(?:{channel}:group:)+", "", value)
+        pattern = _ONEBOT_ID if channel == "onebot" else _CHAT_ID
+        if not pattern.fullmatch(value):
+            raise ValueError(f"Invalid {info.field_name} for channel {channel}.")
+        return value
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def normalize_label(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return " ".join(line.strip() for line in value.splitlines() if line.strip())
+        return value
+
+    @property
+    def key(self) -> tuple[BotChannel, str, str]:
+        return self.channel, self.group_id, self.user_id
+
+
 class BotControlsPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -32,6 +70,28 @@ class BotControlsPolicy(BaseModel):
     media_daily_limit: int = Field(default=0, ge=0, le=100)
     media_max_images_per_turn: int = Field(default=2, ge=1, le=4)
     media_max_files_per_turn: int = Field(default=3, ge=1, le=5)
+    group_user_rules: list[GroupUserRule] = Field(default_factory=list, max_length=200)
+
+    @field_validator("group_user_rules")
+    @classmethod
+    def unique_group_users(cls, rules: list[GroupUserRule]) -> list[GroupUserRule]:
+        if len({rule.key for rule in rules}) != len(rules):
+            raise ValueError("Duplicate group user rule for (channel, group_id, user_id).")
+        return rules
+
+    def find_group_user_rule(self, chat_id: str, sender_open_id: str) -> GroupUserRule | None:
+        user_id = sender_open_id.strip()
+        if not chat_id or not user_id:
+            return None
+        if chat_id.startswith("onebot:group:"):
+            key = ("onebot", chat_id.removeprefix("onebot:group:"), user_id)
+        elif chat_id.startswith("qq:group:"):
+            key = ("qq", chat_id.removeprefix("qq:group:"), user_id)
+        elif chat_id.startswith(("onebot:", "qq:")):
+            return None
+        else:
+            key = ("feishu", chat_id, user_id)
+        return next((rule for rule in self.group_user_rules if rule.key == key), None)
 
     @field_validator("paused_channels")
     @classmethod

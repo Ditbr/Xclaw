@@ -30,5 +30,6 @@
     </style>
     <color name="napcat_log_background">#F1F4F8</color>
     <color name="napcat_offline_tint">#EEF2F7</color>
+    <color name="napcat_protocol_tint">#E0EAF8</color>
     <color name="napcat_pending_tint">#FFF3DB</color>
 </resources>
