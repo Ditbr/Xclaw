@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from xclaw.channels.core import AssistantService, configure_bot_thread_pool, shared_model_router
-from xclaw.channels.feishu import LarkAPIMessenger, _load_feishu_sdk, build_feishu_ws_client
+from xclaw.channels.feishu import (
+    LarkAPIMessenger,
+    _load_feishu_sdk,
+    build_feishu_lite_ws_client,
+    build_feishu_ws_client,
+)
+from xclaw.channels.feishu_lite import FeishuHTTPMessenger
 from xclaw.channels.onebot import (
     _ACTION_TIMEOUT,
     OneBotActionClient,
@@ -243,29 +249,43 @@ async def _serve_all_on_loop(
             chat_semaphore = asyncio.Semaphore(settings.chat_concurrency)
 
             if "feishu" in channels:
-                lark, sdk_ws, toast_response = await _load_feishu_sdk()
-                stack.callback(setattr, sdk_ws, "loop", sdk_ws.loop)
-                sdk_ws.loop = loop
                 app_id = settings.feishu_app_id.strip()
                 app_secret = settings.feishu_app_secret.strip()
-                messenger = LarkAPIMessenger(
-                    app_id, app_secret, timeout=settings.http_timeout_seconds,
-                )
+                if settings.feishu_transport == "sdk":
+                    lark, sdk_ws, toast_response = await _load_feishu_sdk()
+                    stack.callback(setattr, sdk_ws, "loop", sdk_ws.loop)
+                    sdk_ws.loop = loop
+                    messenger = LarkAPIMessenger(
+                        app_id, app_secret, timeout=settings.http_timeout_seconds,
+                    )
+                else:
+                    messenger = FeishuHTTPMessenger(
+                        app_id, app_secret, timeout=settings.http_timeout_seconds,
+                    )
+                    stack.callback(messenger.close)
                 assistant = AssistantService(
                     db, settings, messenger, vault=vault, embed_provider=provider,
                     router=router, chat_semaphore=chat_semaphore,
                     chat_filter=lambda cid: not cid.startswith(("qq:", "onebot:")),
                 )
                 reporter = reporters["feishu"]
-                client = build_feishu_ws_client(
-                    lark, toast_response, app_id, app_secret, assistant, reporter,
-                )
-                discovery_http = await stack.enter_async_context(
-                    httpx.AsyncClient(timeout=settings.http_timeout_seconds)
-                )
-                discover = partial(
-                    _discover_feishu_endpoint, client, sdk_ws, discovery_http, app_id, app_secret,
-                )
+                if settings.feishu_transport == "sdk":
+                    client = build_feishu_ws_client(
+                        lark, toast_response, app_id, app_secret, assistant, reporter,
+                    )
+                    discovery_http = await stack.enter_async_context(
+                        httpx.AsyncClient(timeout=settings.http_timeout_seconds)
+                    )
+                    discover = partial(
+                        _discover_feishu_endpoint, client, sdk_ws, discovery_http,
+                        app_id, app_secret,
+                    )
+                else:
+                    client = build_feishu_lite_ws_client(
+                        app_id, app_secret, assistant, reporter,
+                        timeout=settings.http_timeout_seconds,
+                    )
+                    discover = partial(asyncio.to_thread, client._get_conn_url)
                 start_channel(
                     "feishu", assistant,
                     partial(_run_feishu_connection, client, reporter, discover),

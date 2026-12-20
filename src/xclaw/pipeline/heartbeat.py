@@ -22,6 +22,7 @@ from xclaw.llm.embeddings import EmbeddingProvider
 from xclaw.llm.router import ModelRouter
 from xclaw.models import DigestStats, DocumentRecord, RawItemStatus
 from xclaw.pipeline.dedup import DedupResult, run_dedup
+from xclaw.pipeline.errors import HeartbeatBusy as HeartbeatBusy
 from xclaw.pipeline.intake import intake_embeddings
 from xclaw.pipeline.synthesize import _run_synthesis_workers, run_synthesis
 from xclaw.pipeline.triage import run_triage
@@ -43,10 +44,6 @@ class DigestResult:
     notes: list[DocumentRecord]
     stats: DigestStats
     source_errors: list[dict[str, str]] = field(default_factory=list)
-
-
-class HeartbeatBusy(RuntimeError):
-    """Another heartbeat or digest process owns the workspace lock."""
 
 
 class HeartbeatInterrupted(RuntimeError):

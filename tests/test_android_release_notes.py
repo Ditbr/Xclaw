@@ -122,8 +122,10 @@ def test_invalid_cap_is_rejected(changelog):
 
 def test_real_changelog():
     changelog = ROOT / "mobile/android/CHANGELOG.md"
-    versions = [f"0.1.{patch}" for patch in range(10, 4, -1)]
-    assert re.findall(r"^## v(\S+)$", changelog.read_text(encoding="utf-8"), re.M) == versions
+    versions = re.findall(r"^## v(\S+)$", changelog.read_text(encoding="utf-8"), re.M)
+    assert versions[-1] == "0.1.5" and "0.1.11" in versions
+    patches = [int(v.split(".")[2]) for v in versions]
+    assert patches == list(range(patches[0], 4, -1))
     for version in versions:
         notes = release_notes(version)
         items = notes.splitlines()

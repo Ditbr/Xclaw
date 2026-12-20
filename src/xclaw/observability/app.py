@@ -35,7 +35,6 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from xclaw.config import Settings
-from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
 from xclaw.observability.actions import (
@@ -75,7 +74,6 @@ from xclaw.observability.updates import (
     UpdateRelayUpstreamError,
 )
 from xclaw.storage.db import Database
-from xclaw.storage.retrieval import HybridRetriever
 
 Limit = Annotated[int, Query(ge=1, le=500)]
 WatchJobID = Annotated[int, PathParam(ge=1)]
@@ -219,11 +217,16 @@ class _UpdateApkResponse(FileResponse):
             self._snapshot.cleanup()
 
 
+def configured_embeddings(settings: Settings, db: Database | None):
+    from xclaw.llm.embeddings import configured_embeddings as configure
+
+    return configure(settings, db)
+
+
 def create_dashboard_app(
     settings: Settings, db: Database, *, start_alert_monitor: bool = True,
 ) -> FastAPI:
     db = Database(db.db_path, read_only=True)
-    retriever = HybridRetriever(db, settings)
     hardware_monitor = HardwareMonitor()
     runner = DashboardActionRunner(settings)
     update_relay = AndroidUpdateRelay(settings)
@@ -601,8 +604,11 @@ def create_dashboard_app(
         mode: Literal["bm25", "hybrid"] = "hybrid",
         limit: Limit = 10,
     ):
+        from xclaw.storage.retrieval import HybridRetriever
+
         if not q.strip():
             raise HTTPException(422, "Enter a search query")
+        retriever = HybridRetriever(db, settings)
         if mode == "bm25":
             return [hit.as_dict() for hit in await retriever.search(q, mode=mode, limit=limit)]
         # Query embeddings may use the configured provider. Dashboard calls never write traces.

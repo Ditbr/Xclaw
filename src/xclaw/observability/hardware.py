@@ -20,7 +20,7 @@ from typing import Any
 
 from xclaw.config import Settings
 from xclaw.observability.runtime import parse_timestamp, process_rss_mb, sanitize_error, utc_now
-from xclaw.storage.backup import OFFSITE_STATUS_FILENAME
+from xclaw.storage import OFFSITE_STATUS_FILENAME
 
 _BACKUP_PATTERN = "xclaw-backup-*.tar.gz"
 _MIB = 1024 ** 2

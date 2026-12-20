@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
@@ -17,22 +18,14 @@ from rich.markup import escape
 from rich.table import Table
 from yaml import YAMLError
 
-from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.evals.cli import app as eval_app
-from xclaw.llm.embeddings import configured_embeddings
-from xclaw.storage.backup import (
-    BackupSyncResult,
-    create_workspace_backup,
-    decrypt_backup_archive,
-    sync_backup_git,
-)
 from xclaw.storage.db import Database
-from xclaw.storage.retrieval import EMBEDDING_REQUIRED, HybridRetriever, index_document_chunks
-from xclaw.storage.vault import MarkdownVault
 
 if TYPE_CHECKING:
     from xclaw.pipeline.heartbeat import DigestResult
+    from xclaw.storage.backup import BackupSyncResult
+    from xclaw.storage.vault import MarkdownVault
 
 app = typer.Typer(
     name="xclaw",
@@ -41,6 +34,12 @@ app = typer.Typer(
 )
 app.add_typer(eval_app, name="eval")
 console = Console()
+
+
+def configured_embeddings(settings: Settings, db: Database | None):
+    from xclaw.llm.embeddings import configured_embeddings as configure
+
+    return configure(settings, db)
 
 
 @app.command()
@@ -86,6 +85,8 @@ def dashboard(
 def _load_runtime(
     sources_path: Path | None = None,
 ) -> tuple[Settings, Database, MarkdownVault]:
+    from xclaw.storage.vault import MarkdownVault
+
     settings = Settings()
     if sources_path is not None:
         settings.sources_config = sources_path
@@ -135,6 +136,8 @@ def backup(
     ] = False,
 ) -> None:
     """Back up the live SQLite database and Markdown vault."""
+    from xclaw.storage.backup import create_workspace_backup, sync_backup_git
+
     checkpoints_deleted = traces_deleted = 0
     with _pipeline_errors():
         settings = Settings()
@@ -195,6 +198,8 @@ def sync_backup(
     ] = False,
 ) -> None:
     """Sync a workspace archive to a dedicated Git branch."""
+    from xclaw.storage.backup import sync_backup_git
+
     with _pipeline_errors():
         settings = Settings()
         result = sync_backup_git(
@@ -222,6 +227,8 @@ def decrypt_backup(
     ] = None,
 ) -> None:
     """Decrypt an off-site backup archive."""
+    from xclaw.storage.backup import decrypt_backup_archive
+
     with _pipeline_errors():
         settings = Settings()
         if not settings.backup_passphrase.strip():
@@ -258,6 +265,8 @@ def collect(
     ] = None,
 ) -> None:
     """Fetch new items concurrently from all enabled intelligence sources."""
+    from xclaw.collectors.registry import create_default_registry, run_collection
+
     if no_vault and index_inbox:
         raise typer.BadParameter("--index-inbox requires vault writes", param_hint="--index-inbox")
     settings, db, vault = _load_runtime(sources_path)
@@ -393,6 +402,8 @@ def search(
     mode: Annotated[SearchMode, typer.Option(help="Retrieval mode.")] = SearchMode.HYBRID,
 ) -> None:
     """Search indexed chunks with BM25, vector recall, or both."""
+    from xclaw.storage.retrieval import HybridRetriever
+
     if not query.strip():
         raise typer.BadParameter("Enter a search query.", param_hint="query")
 
@@ -445,6 +456,7 @@ def index_vectors(
     ] = False,
 ) -> None:
     """Backfill missing float32 chunk embeddings for the configured model."""
+    from xclaw.storage.retrieval import index_document_chunks
 
     async def index() -> int:
         async with configured_embeddings(settings, db) as provider:
@@ -474,6 +486,8 @@ def ask(
     ] = False,
 ) -> None:
     """Answer a question with multi-hop retrieval and verified inline citations."""
+    from xclaw.storage.retrieval import EMBEDDING_REQUIRED
+
     if not question.strip():
         raise typer.BadParameter("Enter a question.", param_hint="question")
 
@@ -650,15 +664,6 @@ def serve_all(
 @contextmanager
 def _pipeline_errors() -> Iterator[None]:
     try:
-        from openai import APIError
-    except ModuleNotFoundError as error:
-        if error.name != "openai":
-            raise
-        api_errors = ()
-    else:
-        api_errors = (APIError,)
-
-    try:
         yield
     except ModuleNotFoundError as error:
         extras = {"openai": "llm", "lark_oapi": "feishu", "websockets": "qq"}
@@ -669,8 +674,14 @@ def _pipeline_errors() -> Iterator[None]:
         raise typer.Exit(code=1) from error
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
-    except (OSError, ValueError, RuntimeError, SQLiteError, YAMLError, *api_errors) as error:
-        detail = type(error).__name__ if isinstance(error, api_errors) else str(error)
+    except Exception as error:
+        # A provider command may have loaded OpenAI while executing. Avoid importing it
+        # just to handle errors in commands that do not use the SDK.
+        api_error = getattr(sys.modules.get("openai"), "APIError", ())
+        if not isinstance(error, (OSError, ValueError, RuntimeError, SQLiteError, YAMLError,
+                                  api_error)):
+            raise
+        detail = type(error).__name__ if isinstance(error, api_error) else str(error)
         console.print(detail, style="yellow", markup=False)
         for note in getattr(error, "__notes__", ()):
             console.print(note, markup=False)

@@ -1,5 +1,6 @@
 package io.xclaw.mobile
 
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
@@ -182,11 +183,27 @@ class NapCatActivity : AppCompatActivity() {
             binding.totpInput.text?.clear()
             qrRender?.cancel()
             qrUrl = ""
-            qrBitmap = null
-            binding.qrImage.setImageDrawable(null)
+            setQrBitmap(null)
             managementDialog?.dismiss()
         }
         super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && managementDialog?.isShowing != true) {
+            clearContacts()
+            if (::binding.isInitialized) {
+                renderContactCount(binding.friendsButton, "好友", friends, friendsUnavailable)
+                renderContactCount(binding.groupsButton, "群聊", groups, groupsUnavailable)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        qrRender?.cancel()
+        if (::binding.isInitialized) setQrBitmap(null)
+        super.onDestroy()
     }
 
     private fun reloadPage() {
@@ -519,11 +536,15 @@ class NapCatActivity : AppCompatActivity() {
         clearOnlineDetails()
     }
 
-    private fun clearOnlineDetails() {
+    private fun clearContacts() {
         friends = null
         groups = null
         friendsUnavailable = false
         groupsUnavailable = false
+    }
+
+    private fun clearOnlineDetails() {
+        clearContacts()
         networkConfig = null
         networkError = ""
         renderNetwork()
@@ -906,20 +927,27 @@ class NapCatActivity : AppCompatActivity() {
         if (url == qrUrl) return
         qrUrl = url
         qrRender?.cancel()
-        qrBitmap = null
-        binding.qrImage.setImageDrawable(null)
+        setQrBitmap(null)
         if (url.isNotEmpty()) {
             qrError = ""
             qrRender = page?.launch {
-                qrBitmap = withContext(Dispatchers.Default) {
+                val newBitmap = withContext(Dispatchers.Default) {
                     runCatching { NapCatQrRenderer.render(url) }.getOrNull()
                 }
-                if (qrBitmap == null) qrError = "无法生成二维码，请刷新重试。"
-                binding.qrImage.setImageBitmap(qrBitmap)
+                if (newBitmap == null) qrError = "无法生成二维码，请刷新重试。"
+                setQrBitmap(newBitmap)
                 renderQr()
             }
         }
         renderQr()
+    }
+
+    private fun setQrBitmap(newBitmap: Bitmap?) {
+        val prev = qrBitmap
+        if (newBitmap == null) binding.qrImage.setImageDrawable(null)
+        else binding.qrImage.setImageBitmap(newBitmap)
+        qrBitmap = newBitmap
+        if (prev != null && prev !== newBitmap && !prev.isRecycled) prev.recycle()
     }
 
     private fun renderQr() {
@@ -957,8 +985,16 @@ class NapCatActivity : AppCompatActivity() {
     }
 
     private suspend fun saveQr() {
-        val bitmap = qrBitmap ?: return
-        val png = withContext(Dispatchers.Default) { runCatching { NapCatQrRenderer.encodePng(bitmap) }.getOrNull() }
+        val current = qrBitmap ?: return
+        // The displayed bitmap can be recycled while PNG encoding is running.
+        val bitmap = runCatching { current.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        val png = try {
+            bitmap?.let {
+                withContext(Dispatchers.Default) { runCatching { NapCatQrRenderer.encodePng(it) }.getOrNull() }
+            }
+        } finally {
+            bitmap?.recycle()
+        }
         if (png == null) toast("无法生成二维码图片") else exportNapCatQrPng(png)
     }
 

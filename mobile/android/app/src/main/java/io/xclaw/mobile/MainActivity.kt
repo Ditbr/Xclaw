@@ -2,6 +2,7 @@ package io.xclaw.mobile
 
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -432,6 +433,13 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         webView?.onPause()
         super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            runCatching { webView?.clearCache(false) }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

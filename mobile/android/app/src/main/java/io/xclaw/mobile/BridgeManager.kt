@@ -1,9 +1,12 @@
 package io.xclaw.mobile
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -32,6 +35,7 @@ internal interface BridgeEvents {
 }
 
 internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTransport {
+    private val memoryTrimScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ioLock = Mutex()
     private val eventLock = Any()
     private val napCatTargetLock = ReentrantReadWriteLock()
@@ -145,6 +149,17 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
 
     override fun isRunning(): Boolean = mutableState.value.let {
         it.state == "running" && it.proxyOrigin.isNotEmpty()
+    }
+
+    fun trimMemory() {
+        memoryTrimScope.launch {
+            val node = synchronized(eventLock) { bridge }
+            try {
+                node?.trimMemory()
+            } catch (_: Exception) {
+                // Trimming is best effort.
+            }
+        }
     }
 
     override fun fetchDashboardUpdateManifest(refresh: Boolean): String =

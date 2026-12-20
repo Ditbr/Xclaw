@@ -14,9 +14,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xclaw.config import has_api_key
-from xclaw.pipeline.export import cleanup_chat_artifacts
-from xclaw.storage.retrieval import HybridRetriever
-from xclaw.tools.web import web_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,7 +24,7 @@ if TYPE_CHECKING:
     from xclaw.llm.router import ModelRouter
     from xclaw.storage.db import Database
     from xclaw.storage.retrieval import RetrievalHit
-    from xclaw.tools.web import WebSearchHit
+    from xclaw.tools.web import WebSearchHit, WebSearchResponse
 
 logger = logging.getLogger(__name__)
 DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -37,6 +34,26 @@ _ONCE_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
     r"(?::[0-9]{2}(?:[.,][0-9]+)?)?(?:Z|[+-][0-9]{2}(?::?[0-5][0-9])?)?"
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HybridRetriever":
+        from xclaw.storage.retrieval import HybridRetriever
+
+        return HybridRetriever
+    raise AttributeError(name)
+
+
+async def web_search(*args: Any, **kwargs: Any) -> WebSearchResponse:
+    from xclaw.tools.web import web_search as search
+
+    return await search(*args, **kwargs)
+
+
+def cleanup_chat_artifacts(settings: Settings, db: Database, *, now: float) -> int:
+    from xclaw.pipeline.export import cleanup_chat_artifacts as cleanup
+
+    return cleanup(settings, db, now=now)
 
 
 def resolve_timezone(name: str) -> tzinfo:
@@ -235,6 +252,8 @@ class WatchScheduler:
         router: ModelRouter | None = None,
         chat_filter: Callable[[str], bool] | None = None,
     ) -> None:
+        from xclaw.storage.retrieval import HybridRetriever
+
         self._db = db
         self._settings = settings
         self._messenger = messenger

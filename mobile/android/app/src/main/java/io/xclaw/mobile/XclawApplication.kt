@@ -1,6 +1,7 @@
 package io.xclaw.mobile
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,13 @@ class XclawApplication : Application() {
     internal val startupUpdate = _startupUpdate.asStateFlow()
     private var startupUpdateChecked = false
     private var startupUpdateDismissed = false
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            bridgeManager.trimMemory()
+        }
+    }
 
     internal fun checkStartupUpdate(source: String) {
         if (startupUpdateChecked) return

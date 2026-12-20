@@ -797,6 +797,94 @@ func TestStopClosesBothProxies(t *testing.T) {
 	}
 }
 
+func TestTrimMemory(t *testing.T) {
+	t.Run("stopped", func(t *testing.T) {
+		b := NewBridge()
+		b.TrimMemory()
+		if b.GetState() != "stopped" {
+			t.Fatal("trimming changed the stopped bridge state")
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		napcat bool
+	}{
+		{"active", false},
+		{"napcat", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var connections atomic.Int32
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "fixture")
+			}))
+			upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					connections.Add(1)
+				}
+			}
+			upstream.Start()
+			t.Cleanup(upstream.Close)
+
+			b := newNapCatTestBridge(t, upstream.Client())
+			session := b.current()
+			session.proxy = testSession(t, testTarget(t, upstream.URL), "dashboard-token")
+			dashboardHandler := newProxyHandler(session.proxy, session.transport)
+			request := func(handler http.Handler, proxy *proxySession) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodGet, "/api/fixture", nil)
+				req.Host = proxy.host
+				req.AddCookie(&http.Cookie{Name: proxy.cookieName, Value: proxy.secret})
+				res := httptest.NewRecorder()
+				handler.ServeHTTP(res, req)
+				if res.Code != http.StatusOK || res.Body.String() != "fixture" {
+					t.Fatalf("proxy request failed: HTTP %d, body %q", res.Code, res.Body.String())
+				}
+			}
+			var napcat *napcatProxy
+			var napcatSession *proxySession
+			wantConnections := int32(1)
+			if tc.napcat {
+				if err := b.SetNapCatTarget(upstream.URL); err != nil {
+					t.Fatal(err)
+				}
+				napcat = b.currentNapCat()
+				napcatSession = napcat.route.Load().session
+				wantConnections++
+			}
+			requestBoth := func() {
+				request(dashboardHandler, session.proxy)
+				if napcat != nil {
+					request(napcat.http.Handler, napcatSession)
+				}
+			}
+
+			requestBoth()
+			if got := connections.Load(); got != wantConnections {
+				t.Fatalf("initial connections: got %d, want %d", got, wantConnections)
+			}
+			requestBoth()
+			if got := connections.Load(); got != wantConnections {
+				t.Fatalf("requests did not reuse idle connections: got %d, want %d", got, wantConnections)
+			}
+
+			b.TrimMemory()
+			if b.current() != session || b.GetState() != "running" || b.currentNapCat() != napcat {
+				t.Fatal("trimming changed the active bridge")
+			}
+			requestBoth()
+			if got := connections.Load(); got != 2*wantConnections {
+				t.Fatalf("idle connections were not replaced after trimming: got %d, want %d", got, 2*wantConnections)
+			}
+			if napcat != nil {
+				if got, err := b.NapCatAPIRequest("GET", "/api/fixture", "napcat-token", ""); err != nil || got != "fixture" {
+					t.Fatalf("NapCat API request after trimming failed: %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
 func newNapCatTestBridge(t *testing.T, upstreamClient *http.Client) *Bridge {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())

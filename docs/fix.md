@@ -882,6 +882,22 @@
 
 ---
 
+### FIX-051: 服务端轻量飞书传输、看板懒加载及安卓端内存占用优化
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-20
+* **影响位置**：`src/xclaw/channels/feishu_lite.py`、`feishu.py`、`runner.py`、`src/xclaw/channels/__init__.py`、`src/xclaw/cli.py`、`config.py`、`src/xclaw/observability/app.py`、`actions.py`、`hardware.py`、`updates.py`、`src/xclaw/storage/db.py`、`__init__.py`、`backup.py`、`src/xclaw/pipeline/errors.py`、`heartbeat.py`、`watchlist.py`、`src/xclaw/evals/common.py`、`docker-compose.yml`、`deploy/docker-compose.napcat.yml`、`.env.example`、`tests/test_feishu_lite.py`、`tests/test_android_release_notes.py`、`mobile/android/CHANGELOG.md`、`mobile/android/tsbridge/bridge.go`、`bridge_test.go`、`mobile/android/app/src/main/java/io/xclaw/mobile/{XclawApplication,BridgeManager,MainActivity,NapCatActivity}.kt`、`mobile/android/app/src/{tsnet,noTsnet}/java/io/xclaw/mobile/NativeBridge.kt`
+* **现象与复现**：
+  * 2 GiB ECS 上 `xclaw-bot-all-1` 常驻 RSS 约 240 MiB、`xclaw-dashboard-1` 约 95 MiB、`xclaw-napcat-1` 约 257 MiB；实测仅 `import lark_oapi` 就加载 11,137 个模块占用约 175 MiB；`xclaw.cli` 与看板启动期急切导入 `openai` / `evals` / `collectors`；容器未配置 `MALLOC_ARENA_MAX` 与 Node V8 堆上限。
+  * 安卓端内嵌 Go `tsnet` 使用默认 `GOGC=100` 且未设 `GOMEMLIMIT`，未接入 Android `onTrimMemory` 裁剪空闲连接、二维码 Bitmap 与联系人缓存。
+* **根因分析**：
+  * `lark_oapi/__init__.py` 顶层 `from .api import *` 急切导入全部企业 API；CLI 与看板顶层模块存在可延迟加载的传递依赖；Go 移动端未配置软内存上限与 OS 内存归还触发器。
+* **修复方案**：
+  1. **轻量飞书传输层**：新增 `feishu_lite.py`（标准库 `pbbp2` Protobuf 编解码 + `httpx` REST + `websockets` 长连接，默认 `XCLAW_FEISHU_TRANSPORT=lite`，保留 `sdk` 回退），共享 `feishu.py` 事件回调，消除运行时 `lark_oapi` 巨量导入。
+  2. **懒加载与容器内存约束**：`cli.py`、`observability/app.py`、`storage/__init__.py` 等改为按需懒加载；`db.py` 设置 `PRAGMA cache_size = -2000`；`docker-compose.yml` 与 `deploy/docker-compose.napcat.yml` 配置 `MALLOC_ARENA_MAX=2` 与 NapCat `NODE_OPTIONS=--max-old-space-size=256`。
+  3. **安卓端 & Go 内存治理**：`tsbridge` 默认设置 `GOGC=50`、`GOMEMLIMIT=48 MiB` 并导出 `TrimMemory()`；`XclawApplication`、`MainActivity`、`NapCatActivity` 接入 `onTrimMemory` 释放空闲连接、归还 Go 堆、回收二维码 Bitmap 与后台联系人缓存。
+* **修复结果**：本地子进程实测 Bot 启动导入从 217.2 MiB 降至 **67.6 MiB（-69%）**，Dashboard 从 79.0 MiB 降至 **55.9 MiB（-29%）**；Python `pytest` **1,559 passed**，Go 竞态测试与 Android 双源集 **55/55 passed**。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

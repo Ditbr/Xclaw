@@ -848,6 +848,7 @@ def test_runner_shares_loop_and_embeddings_and_isolates_gateway_failures(
     settings.feishu_app_secret = settings.qq_app_secret = "offline"
     settings.onebot_ws_url = "ws://example.test:3001"
     settings.bot_thread_pool_workers = 7
+    settings.feishu_transport = "sdk"
     _, sdk_ws, _ = asyncio.run(feishu._load_feishu_sdk())
     previous_loop = sdk_ws.loop
     previous_signal = signal.getsignal(signal.SIGTERM)

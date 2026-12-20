@@ -152,6 +152,7 @@ class Settings(BaseSettings):
     chat_concurrency: int = Field(default=10, ge=1, le=64)
 
     # Feishu bot (Stage 4)
+    feishu_transport: Literal["lite", "sdk"] = "lite"
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
     feishu_default_chat_id: str = ""

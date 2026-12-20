@@ -7,6 +7,8 @@ services:
     mac_address: "${NAPCAT_MAC_ADDRESS:-02:42:ac:12:00:02}"
     environment:
       - TZ=${TZ:-Asia/Shanghai}
+      - MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
+      - NODE_OPTIONS=${NAPCAT_NODE_OPTIONS:---max-old-space-size=256}
     ports:
       - "127.0.0.1:6099:6099"
     volumes:

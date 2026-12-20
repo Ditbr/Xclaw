@@ -16,6 +16,8 @@ services:
     env_file: &env_file
       - path: .env
         required: false
+    environment: &memory_environment
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
     mem_limit: ${DASHBOARD_MEM_LIMIT:-512m}
     restart: unless-stopped
     healthcheck:
@@ -39,6 +41,7 @@ services:
       - dashboard
     volumes: *workspace
     env_file: *env_file
+    environment: *memory_environment
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve", "--with-heartbeat"]
     mem_limit: ${BOT_MEM_LIMIT:-512m}
@@ -51,6 +54,7 @@ services:
     depends_on: [dashboard]
     volumes: *workspace
     env_file: *env_file
+    environment: *memory_environment
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-qq"]
     mem_limit: ${BOT_MEM_LIMIT:-512m}
@@ -63,6 +67,7 @@ services:
     depends_on: [dashboard]
     volumes: *workspace
     env_file: *env_file
+    environment: *memory_environment
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-onebot"]
     mem_limit: ${BOT_MEM_LIMIT:-512m}
@@ -75,6 +80,7 @@ services:
     depends_on: [dashboard]
     volumes: *workspace
     env_file: *env_file
+    environment: *memory_environment
     extra_hosts: *extra_hosts
     command: ["xclaw", "serve-all", "--with-heartbeat"]
     mem_limit: ${BOT_ALL_MEM_LIMIT:-768m}

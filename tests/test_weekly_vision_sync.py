@@ -903,6 +903,7 @@ async def test_feishu_image_replaces_thinking_card_and_persists_turn(
 
 def test_feishu_websocket_dispatches_post_with_first_image_and_text(runtime, monkeypatch):
     db, vault, settings = runtime
+    settings.feishu_transport = "sdk"
     settings.feishu_app_id = "offline"
     settings.feishu_app_secret = "offline"
     settings.vision_api_key = "offline"

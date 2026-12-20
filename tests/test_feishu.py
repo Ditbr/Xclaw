@@ -1300,6 +1300,7 @@ def test_websocket_dispatch_and_signal_shutdown(
     with_heartbeat = heartbeat_mode != "disabled"
     settings.feishu_app_id = "cli_offline"
     settings.feishu_app_secret = "offline"
+    settings.feishu_transport = "sdk"
     settings.feishu_admin_open_ids = "ou_admin"
     messenger = Messenger()
     monkeypatch.setattr(
@@ -1498,6 +1499,7 @@ def test_websocket_startup_error_closes_provider_and_owned_loop(workspace, monke
     db, settings, _ = workspace
     settings.feishu_app_id = "cli_offline"
     settings.feishu_app_secret = "offline"
+    settings.feishu_transport = "sdk"
     calls = []
     loops = []
 

@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING, Any
 
 from xclaw.channels import core
 from xclaw.channels.core import AssistantService, configure_bot_thread_pool, shared_model_router
+from xclaw.channels.feishu_lite import (
+    FeishuHTTPMessenger,
+    FeishuLiteEventHandler,
+    FeishuLiteWSClient,
+)
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.ingest import IngestError
@@ -269,15 +274,10 @@ class LarkAPIMessenger:
             raise RuntimeError(f"Feishu reply_{msg_type} failed: code={resp.code} msg={resp.msg}")
 
 
-def build_feishu_ws_client(
-    lark: Any,
-    toast_response: Any,
-    app_id: str,
-    app_secret: str,
-    service: AssistantService,
-    reporter: BotRuntimeReporter,
-) -> Any:
-    """Build a Feishu WebSocket client on the running event loop."""
+def build_feishu_event_callbacks(
+    service: AssistantService, reporter: BotRuntimeReporter, *, toast_response: Any,
+) -> tuple[Any, Any]:
+    """Share event dispatch and backpressure across both Feishu transports."""
     event_tasks: set[asyncio.Task[Any]] = set()
 
     def schedule_message(coro: Coroutine[Any, Any, Any]) -> None:
@@ -340,6 +340,21 @@ def build_feishu_ws_client(
             toast = CardToast("warning", "知识库暂不可用，请稍后重试。")
         return toast_response({"toast": {"type": toast.toast_type, "content": toast.content}})
 
+    return on_message, on_card_action
+
+
+def build_feishu_ws_client(
+    lark: Any,
+    toast_response: Any,
+    app_id: str,
+    app_secret: str,
+    service: AssistantService,
+    reporter: BotRuntimeReporter,
+) -> Any:
+    """Build a Feishu WebSocket client on the running event loop."""
+    on_message, on_card_action = build_feishu_event_callbacks(
+        service, reporter, toast_response=toast_response,
+    )
     handler = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message)
@@ -348,6 +363,19 @@ def build_feishu_ws_client(
     )
 
     return lark.ws.Client(app_id, app_secret, event_handler=handler)
+
+
+def build_feishu_lite_ws_client(
+    app_id: str, app_secret: str, service: AssistantService, reporter: BotRuntimeReporter,
+    *, timeout: float = 20.0,
+) -> FeishuLiteWSClient:
+    on_message, on_card_action = build_feishu_event_callbacks(
+        service, reporter, toast_response=dict,
+    )
+    return FeishuLiteWSClient(
+        app_id, app_secret, event_handler=FeishuLiteEventHandler(on_message, on_card_action),
+        timeout=timeout,
+    )
 
 
 async def _load_feishu_sdk() -> tuple[Any, Any, Any]:
@@ -388,9 +416,11 @@ def run_feishu_bot(
     loop = asyncio.new_event_loop()
     try:
         configure_bot_thread_pool(loop, settings)
-        lark, sdk_ws, toast_response = loop.run_until_complete(_load_feishu_sdk())
-        previous_loop = sdk_ws.loop
-        sdk_ws.loop = loop
+        lark = sdk_ws = toast_response = None
+        if settings.feishu_transport == "sdk":
+            lark, sdk_ws, toast_response = loop.run_until_complete(_load_feishu_sdk())
+            previous_loop = sdk_ws.loop
+            sdk_ws.loop = loop
         try:
             _serve_on_loop(
                 loop,
@@ -405,7 +435,8 @@ def run_feishu_bot(
                 interval_minutes=interval_minutes,
             )
         finally:
-            sdk_ws.loop = previous_loop
+            if sdk_ws is not None:
+                sdk_ws.loop = previous_loop
     finally:
         loop.run_until_complete(loop.shutdown_asyncgens())
         loop.run_until_complete(loop.shutdown_default_executor())
@@ -466,7 +497,11 @@ def _serve_on_loop(
                 )
                 await asyncio.sleep(interval * 60)
 
-    messenger = LarkAPIMessenger(app_id, app_secret, timeout=settings.http_timeout_seconds)
+    messenger = (
+        LarkAPIMessenger(app_id, app_secret, timeout=settings.http_timeout_seconds)
+        if settings.feishu_transport == "sdk"
+        else FeishuHTTPMessenger(app_id, app_secret, timeout=settings.http_timeout_seconds)
+    )
     signum: int | None = None
     signals: dict[int, Any] = {}
 
@@ -495,10 +530,18 @@ def _serve_on_loop(
             logger.warning("Feishu WebSocket disconnect failed", exc_info=True)
 
     async def make_ws_client() -> Any:
-        return build_feishu_ws_client(lark, toast_response, app_id, app_secret, service, reporter)
+        if settings.feishu_transport == "sdk":
+            return build_feishu_ws_client(
+                lark, toast_response, app_id, app_secret, service, reporter,
+            )
+        return build_feishu_lite_ws_client(
+            app_id, app_secret, service, reporter, timeout=settings.http_timeout_seconds,
+        )
 
     ws_client = None
     stack = AsyncExitStack()
+    if settings.feishu_transport == "lite":
+        stack.callback(messenger.close)
     try:
         provider = loop.run_until_complete(
             stack.enter_async_context(configured_embeddings(settings, db))

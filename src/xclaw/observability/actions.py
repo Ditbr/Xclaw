@@ -22,22 +22,31 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from xclaw.collectors.registry import create_default_registry, run_collection
 from xclaw.config import Settings, has_api_key, load_effective_sources
-from xclaw.llm.embeddings import configured_embeddings
 from xclaw.models import SourceConfig
 from xclaw.observability.alerts import BEIJING_TIME, PushPlusNotifier
 from xclaw.observability.controls import BotControlsPolicy, update_bot_controls
 from xclaw.observability.queries import LATENCY_BASELINE_KEY, pipeline_health
 from xclaw.observability.runtime import parse_timestamp, sanitize_error, utc_now
-from xclaw.pipeline.heartbeat import Heartbeat, HeartbeatBusy
+from xclaw.pipeline.errors import HeartbeatBusy
 from xclaw.pipeline.watchlist import compute_next_run
-from xclaw.storage.backup import OFFSITE_STATUS_FILENAME, create_workspace_backup
+from xclaw.storage import OFFSITE_STATUS_FILENAME
 from xclaw.storage.db import Database
-from xclaw.storage.retrieval import index_document_chunks
-from xclaw.storage.vault import MarkdownVault
 
 logger = logging.getLogger(__name__)
+
+
+def create_default_registry(settings: Settings):
+    from xclaw.collectors.registry import create_default_registry as create
+
+    return create(settings)
+
+
+def configured_embeddings(settings: Settings, db: Database):
+    from xclaw.llm.embeddings import configured_embeddings as configure
+
+    return configure(settings, db)
+
 
 _ACTIONS_DISABLED = "未开启一键修复（需在服务端设置 XCLAW_DASHBOARD_ENABLE_ACTIONS=true）"
 _TOKEN_REQUIRED = "启用一键修复必须同时配置非空的 XCLAW_DASHBOARD_TOKEN"
@@ -852,6 +861,9 @@ class DashboardActionRunner:
         ]
 
     async def _collect_stale_sources(self, db: Database) -> ActionOutcome:
+        from xclaw.collectors.registry import run_collection
+        from xclaw.storage.vault import MarkdownVault
+
         settings = self._settings
         sources = await asyncio.to_thread(self._sources_to_collect, db)
         if not sources:
@@ -877,6 +889,8 @@ class DashboardActionRunner:
         )
 
     async def _backfill_vectors(self, db: Database) -> ActionOutcome:
+        from xclaw.storage.retrieval import index_document_chunks
+
         settings = self._settings
         missing = await asyncio.to_thread(
             db.list_unembedded_chunks, settings.embed_model, include_inbox=False, limit=1,
@@ -908,6 +922,8 @@ class DashboardActionRunner:
         )
 
     def _create_backup(self, db: Database) -> ActionOutcome:
+        from xclaw.storage.backup import create_workspace_backup
+
         settings = self._settings
         pruned_telemetry = {}
         if settings.db_path.is_file():
@@ -949,6 +965,9 @@ class DashboardActionRunner:
         action_id = "trigger_heartbeat"
         settings = self._settings
         try:
+            from xclaw.pipeline.heartbeat import Heartbeat
+            from xclaw.storage.vault import MarkdownVault
+
             db = Database(settings.db_path)
             heartbeat = Heartbeat(db, MarkdownVault(settings.vault_dir), settings)
             with heartbeat._lock():

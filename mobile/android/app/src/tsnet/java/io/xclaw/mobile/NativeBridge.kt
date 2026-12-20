@@ -49,6 +49,7 @@ internal class NativeBridge {
     fun stopNapCatLogStream() = bridge.stopNapCatLogStream()
     fun logout() = bridge.logout()
     fun stop() = bridge.stop()
+    fun trimMemory() = bridge.trimMemory()
 
     companion object {
         const val available = true

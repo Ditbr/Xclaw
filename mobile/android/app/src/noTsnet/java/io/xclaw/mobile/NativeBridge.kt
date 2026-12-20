@@ -22,6 +22,7 @@ internal class NativeBridge {
     fun stopNapCatLogStream() = Unit
     fun logout(): Unit = missing()
     fun stop(): Unit = missing()
+    fun trimMemory() = Unit
 
     private fun missing(): Nothing = error("此构建缺少 Tailscale 桥接库")
 

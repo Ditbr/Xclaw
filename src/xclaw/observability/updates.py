@@ -19,7 +19,6 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from xclaw.config import Settings
-from xclaw.pipeline.ingest import _is_public, _parse_url, _resolve_public_url
 
 MAX_APK_BYTES = 120 * 1024 * 1024
 SHA256_PATTERN = r"[0-9a-fA-F]{64}"
@@ -40,6 +39,8 @@ class UpdateRelayConflictError(Exception):
 
 
 def _https_url(raw: str) -> httpx.URL:
+    from xclaw.pipeline.ingest import _is_public, _parse_url
+
     url = _parse_url(raw)
     if (
         url.scheme != "https" or url.port is not None or "#" in raw
@@ -170,6 +171,8 @@ class AndroidUpdateRelay:
 
     @asynccontextmanager
     async def _open(self, source: str) -> AsyncIterator[httpx.Response]:
+        from xclaw.pipeline.ingest import _resolve_public_url
+
         for hop in range(_MAX_REDIRECTS + 1):
             url = _https_url(source)
             target, address = await asyncio.to_thread(_resolve_public_url, str(url), None)

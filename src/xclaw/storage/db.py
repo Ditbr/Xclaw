@@ -390,6 +390,7 @@ class Database:
             conn.create_function("qq_name_key", 1, str.lower, deterministic=True)
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA cache_size = -2000;")
             yield conn
             conn.commit()
         except Exception:

@@ -22,11 +22,11 @@ from stat import S_ISREG
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO
 
+from xclaw.storage import OFFSITE_STATUS_FILENAME
 from xclaw.storage.vault_sync import _GIT_REPO_ENV
 
 _ARCHIVE_PATTERN = "xclaw-backup-*.tar.gz"
 _STAGING_PREFIX = ".xclaw-backup-"
-OFFSITE_STATUS_FILENAME = ".offsite-sync.json"
 PBKDF2_ITERATIONS = 200_000
 _MANIFEST_MAX_BYTES = 64 * 1024
 _OPENSSL_PASS_ENV = "XCLAW_BACKUP_OPENSSL_PASS"

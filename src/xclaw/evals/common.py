@@ -9,7 +9,6 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 from xclaw.config import Settings, has_api_key
-from xclaw.llm.embeddings import configured_embeddings
 from xclaw.storage.db import Database
 
 _DATASETS = Path(__file__).with_name("datasets")
@@ -56,6 +55,7 @@ async def providers(
         yield OfflineRouter(db), LocalEmbedding(db, settings.embed_model)
         return
 
+    from xclaw.llm.embeddings import configured_embeddings
     from xclaw.llm.router import ModelRouter
 
     if rag:

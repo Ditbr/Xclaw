@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,19 @@ import (
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
 )
+
+func init() {
+	configureMobileRuntimeMemory()
+}
+
+func configureMobileRuntimeMemory() {
+	if _, ok := os.LookupEnv("GOGC"); !ok {
+		debug.SetGCPercent(50)
+	}
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
+		debug.SetMemoryLimit(48 << 20)
+	}
+}
 
 // StatusListener receives connection events on a background goroutine.
 type StatusListener interface {
@@ -55,6 +70,22 @@ type bridgeSession struct {
 
 // NewBridge creates a stopped bridge.
 func NewBridge() *Bridge { return &Bridge{state: "stopped"} }
+
+// TrimMemory releases idle connections and returns unused heap pages to the OS.
+func (b *Bridge) TrimMemory() {
+	if session := b.current(); session != nil {
+		session.transport.CloseIdleConnections()
+		if proxy := session.napcat.Load(); proxy != nil {
+			if proxy.transport != nil {
+				proxy.transport.CloseIdleConnections()
+			}
+			if proxy.websocket != nil {
+				proxy.websocket.CloseIdleConnections()
+			}
+		}
+	}
+	debug.FreeOSMemory()
+}
 
 // Start opens the loopback proxy, starts tsnet, and monitors its status.
 func (b *Bridge) Start(stateDir, hostname, targetURL, authKey, dashboardToken, dnsServersCSV string, listener StatusListener) error {

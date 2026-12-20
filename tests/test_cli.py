@@ -454,6 +454,7 @@ def test_serve_reports_missing_sdk_and_forwards_heartbeat_options(stage4_cli, mo
     monkeypatch.setenv("XCLAW_FEISHU_APP_ID", "cli_offline")
     monkeypatch.setenv("XCLAW_FEISHU_APP_SECRET", "offline")
     with monkeypatch.context() as missing:
+        missing.setenv("XCLAW_FEISHU_TRANSPORT", "sdk")
         missing.setitem(sys.modules, "lark_oapi", None)
         result = runner.invoke(app, ["serve"])
         assert result.exit_code == 1, result.output
