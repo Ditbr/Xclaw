@@ -82,9 +82,6 @@ class SettingsActivity : AppCompatActivity() {
             if (downloadedApk != null) binding.updateStatus.text = "安装包已通过校验"
         }
         val openUpdate = intent.getBooleanExtra(EXTRA_OPEN_UPDATE, false)
-        if (openUpdate && savedInstanceState == null) {
-            binding.settingsScroll.doOnLayout { binding.settingsScroll.smoothScrollTo(0, binding.updateSourceLayout.top) }
-        }
 
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { app.configStore.load() }
@@ -111,6 +108,9 @@ class SettingsActivity : AppCompatActivity() {
                 }
             }.onFailure { toast("无法读取加密配置") }
             render(manager.state.value)
+            if (openUpdate && savedInstanceState == null) {
+                binding.settingsScroll.doOnLayout { binding.settingsScroll.smoothScrollTo(0, binding.updateCard.top) }
+            }
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) { manager.state.collect(::render) }
@@ -250,13 +250,13 @@ class SettingsActivity : AppCompatActivity() {
         binding.downloadUpdate.isVisible = availableUpdate != null || downloadedApk != null
         binding.downloadUpdate.text = if (downloadedApk == null) "下载并安装" else "安装已校验的更新"
         binding.updateDetails.isVisible = availableUpdate != null
+        binding.updateChangelogBox.isVisible = availableUpdate != null
         binding.updateDetails.text = availableUpdate?.let { (manifest, channel) ->
             val size = Formatter.formatFileSize(this, manifest.sizeBytes)
-            buildString {
-                append("新版本 v${manifest.versionName} · $size")
-                append("\n").append(channel.label)
-                if (manifest.notes.isNotBlank()) append("\n").append(manifest.notes)
-            }
+            "新版本 v${manifest.versionName} (build ${manifest.versionCode}) · $size\n${channel.label}"
+        }
+        binding.updateChangelog.text = availableUpdate?.let {
+            UpdateNotesFormatter.formatDisplayBlock(it.manifest.notes)
         }
     }
 

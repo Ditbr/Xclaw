@@ -1470,7 +1470,30 @@ button.nap-tile[aria-pressed=true] {
 .nap-kv dt { font-size: 11.5px; color: var(--muted); }
 .nap-kv dd { margin: 0; font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere; }
-.nap-notes { white-space: pre-wrap; }
+.nap-changelog-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.nap-changelog-badge {
+  padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 1.6;
+  color: var(--info); background: var(--info-soft); border: 1px solid var(--border);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.nap-changelog {
+  display: grid; gap: 8px; min-width: 0; max-width: 100%; max-height: 240px; overflow-y: auto;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface-2); color: var(--text-2); font-size: 13px; line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.nap-changelog p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.nap-changelog-empty { font-size: 12.5px; color: var(--muted); }
+.nap-changelog-list {
+  display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0;
+}
+.nap-changelog-list li {
+  position: relative; margin: 0; padding-left: 16px; min-width: 0; overflow-wrap: anywhere;
+}
+.nap-changelog-list li::before {
+  content: ""; position: absolute; left: 3px; top: .62em;
+  width: 5px; height: 5px; border-radius: 50%; background: var(--brand);
+}
 .nap-skeleton { display: grid; gap: 8px; padding: 6px 0; }
 .nap-skeleton span {
   display: block; height: 10px; border-radius: 6px;
@@ -7072,6 +7095,26 @@ async function napcatLoadUpdate(refresh) {
     if (napcatState.active) napcatPaintUpdate();
   }
 }
+function parseUpdateNotes(notes) {
+  const blocks = [];
+  let list = null;
+  for (const raw of String(notes || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || /^#{1,6}(?:\s|$)/.test(line)) continue;
+    const bullet = line.match(/^(?:[-*•]|\d+\.)\s+(.*)$/);
+    if (bullet) {
+      if (!list) {
+        list = {type: 'list', items: []};
+        blocks.push(list);
+      }
+      list.items.push(bullet[1].trim());
+      continue;
+    }
+    list = null;
+    blocks.push({type: 'p', text: line});
+  }
+  return blocks;
+}
 function napcatPaintUpdate() {
   const host = napcatState.nodes.updateHost;
   if (!host) return;
@@ -7114,10 +7157,25 @@ function napcatPaintUpdate() {
   const copy = add(hashRow, 'button', '复制', 'btn compact');
   copy.type = 'button';
   copy.onclick = () => copyText(String(manifest.sha256), copy);
-  if (manifest.notes) {
-    const notes = add(body, 'div', undefined, 'nap-block');
-    add(notes, 'h4', '更新说明', 'nap-block-title');
-    add(notes, 'p', manifest.notes, 'nap-note nap-notes');
+  const changelog = add(body, 'div', undefined, 'nap-block');
+  const changelogHead = add(changelog, 'div', undefined, 'nap-changelog-head');
+  add(changelogHead, 'h4', '更新日志', 'nap-block-title');
+  if (manifest.version_name) {
+    add(changelogHead, 'span', 'v' + manifest.version_name, 'nap-changelog-badge');
+  }
+  const changelogBox = add(changelog, 'div', undefined, 'nap-changelog');
+  const blocks = parseUpdateNotes(manifest.notes);
+  if (!blocks.length) {
+    add(changelogBox, 'p', '暂无更新日志', 'nap-changelog-empty');
+  } else {
+    for (const block of blocks) {
+      if (block.type === 'list') {
+        const items = add(changelogBox, 'ul', undefined, 'nap-changelog-list');
+        for (const item of block.items) add(items, 'li', item);
+      } else {
+        add(changelogBox, 'p', block.text);
+      }
+    }
   }
   const actions = add(body, 'div', undefined, 'nap-actions');
   const download = add(actions, 'button',

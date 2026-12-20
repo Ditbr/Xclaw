@@ -867,6 +867,21 @@
 
 ---
 
+### FIX-050: 客户端更新推送与看板新增结构化中文更新日志
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-20
+* **影响位置**：`mobile/android/CHANGELOG.md`、`.github/scripts/android-release-notes.py`、`.github/workflows/android-apk.yml`、`tests/test_android_release_notes.py`、`mobile/android/app/src/main/java/io/xclaw/mobile/UpdateNotesFormatter.kt`、`MainActivity.kt`、`SettingsActivity.kt`、`mobile/android/app/src/main/res/layout/activity_main.xml`、`activity_settings.xml`、`dialog_update_changelog.xml`、`mobile/android/app/src/test/java/io/xclaw/mobile/UpdateNotesFormatterTest.kt`、`src/xclaw/observability/index.html`
+* **现象与复现**：
+  * 此前 Android 发布流水线仅将单行英文 commit 标题写入 `update-manifest.json` 的 `notes` 字段与 GitHub Release 正文；客户端启动更新横幅仅显示「发现新版本 vX.Y.Z」，未展示变更摘要或更新日志弹窗；设置页与看板也仅按纯文本平铺展示更新说明。
+* **根因分析**：
+  * 缺少按版本号维护的客户端更新日志文件与自动提取脚本；Android 启动横幅、设置页更新卡片及看板客户端下载卡片未针对多条项目符号更新日志做结构化解析与展示。
+* **修复方案**：
+  1. **日志源与 CI 流水线**：新增 `mobile/android/CHANGELOG.md`（覆盖 `v0.1.5`–`v0.1.10`）与标准库提取脚本 `.github/scripts/android-release-notes.py`（优先提取对应版本章节，未登记时自动按上一版本 tag 区间提交记录生成分条回退日志），在 `.github/workflows/android-apk.yml` 中同步写入 `update-manifest.json` 与 GitHub Release `### 更新日志` 正文。
+  2. **安卓原生更新推送 UI**：新增 `UpdateNotesFormatter` 统一解析列表项与摘要；升级 `MainActivity` 启动更新提示条展示首条日志预览，点击弹出 Material 3「发现新版本 · 更新日志」弹窗（支持滚动查看后再决定「立即更新」）；升级 `SettingsActivity`「应用更新」卡片增加独立柔和底色更新日志展示区。
+  3. **看板客户端更新卡片**：在 `index.html` 的「Android 客户端免 VPN 更新与下载」卡片新增结构化 `<ul><li>` 更新日志列表与版本徽标（纯 `textContent` 构建，兼容严格 CSP）。
+* **修复结果**：Python 全量 `pytest` **1,532 passed**、`ruff check` / `check-dashboard-frontend.py` / `git diff --check` 全绿；Android 单测 **55/55 passed**（含 8 项 `UpdateNotesFormatterTest` 及 360dp/390dp 布局无截断检查）；双端 390px 预览零报错、零横向溢出。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

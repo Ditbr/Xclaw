@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.format.Formatter
+import android.view.View
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -27,7 +29,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.xclaw.mobile.databinding.ActivityMainBinding
+import io.xclaw.mobile.databinding.DialogUpdateChangelogBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,7 +73,11 @@ class MainActivity : AppCompatActivity() {
         applyLightSystemBars(binding.root)
         downloads = DashboardDownloads(this, savedInstanceState)
         binding.settingsButton.setOnClickListener { openSettings() }
-        binding.openUpdate.setOnClickListener { openSettings(showUpdate = true) }
+        val showChangelog = View.OnClickListener {
+            app.startupUpdate.value?.result?.let(::showUpdateChangelogDialog)
+        }
+        binding.updateNoticeContent.setOnClickListener(showChangelog)
+        binding.openUpdate.setOnClickListener(showChangelog)
         binding.dismissUpdate.setOnClickListener { app.dismissStartupUpdate() }
         binding.refreshButton.setOnClickListener {
             val view = webView
@@ -179,7 +187,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderUpdateNotice(update: StartupUpdate?) {
         binding.updateNotice.isVisible = app.unlocked && !startupFailed && update != null
-        if (update != null) binding.openUpdate.text = "发现新版本 v${update.result.manifest.versionName}"
+        if (update != null) {
+            val manifest = update.result.manifest
+            binding.updateNoticeTitle.text = "发现新版本 v${manifest.versionName}"
+            val preview = UpdateNotesFormatter.bannerPreview(manifest.notes)
+            binding.updateNoticePreview.text = preview
+            binding.updateNoticePreview.isVisible = preview.isNotEmpty()
+        }
+    }
+
+    private fun showUpdateChangelogDialog(update: UpdateCheckResult) {
+        val (manifest, channel) = update
+        val content = DialogUpdateChangelogBinding.inflate(layoutInflater)
+        val size = Formatter.formatFileSize(this, manifest.sizeBytes)
+        content.updateMeta.text = "build ${manifest.versionCode} · $size · ${channel.label}"
+        content.updateChangelog.text = UpdateNotesFormatter.formatDisplayBlock(manifest.notes)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("发现新版本 v${manifest.versionName}")
+            .setView(content.root)
+            .setPositiveButton("立即更新") { _, _ -> openSettings(showUpdate = true) }
+            .setNegativeButton("稍后", null)
+            .show()
     }
 
     private fun render(state: BridgeUiState) {
