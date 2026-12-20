@@ -17,6 +17,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.net.toUri
 import androidx.core.view.isVisible
@@ -47,6 +48,12 @@ class NapCatWebViewActivity : AppCompatActivity() {
     private var failedRevision: Long? = null
     private var token = ""
     private var retrying = false
+    private val settingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            setResult(RESULT_OK, result.data)
+            finish()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,7 +72,7 @@ class NapCatWebViewActivity : AppCompatActivity() {
         binding.saveQrButton.setOnClickListener { saveQr() }
         binding.refreshButton.setOnClickListener { readyView()?.reload() ?: retry() }
         binding.retryButton.setOnClickListener { retry() }
-        binding.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        binding.settingsButton.setOnClickListener { settingsLauncher.launch(Intent(this, SettingsActivity::class.java)) }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

@@ -577,6 +577,125 @@ button.cat-row:hover, button.cat-row:focus-visible {
 .gur-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .gur-empty { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 
+/* ---------- member & personal permission workstation ---------- */
+.mp-body [hidden] { display: none; }
+.mp-stats {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(104px, 100%), 1fr));
+  gap: 10px; min-width: 0;
+}
+.mp-stat {
+  display: grid; gap: 2px; min-width: 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
+}
+.mp-stat-label { font-size: 11.5px; color: var(--muted); }
+.mp-stat-value {
+  font-size: 19px; font-weight: 700; line-height: 1.25; color: var(--tone, var(--text));
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.mp-nav {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px 14px; flex-wrap: wrap; min-width: 0;
+}
+.mp-tabs button { display: inline-flex; align-items: baseline; gap: 6px; padding: 6px 12px; }
+.mp-tab-text { font-size: 13px; }
+.mp-tab-hint { font-size: 11px; color: var(--faint); }
+.mp-tabs button[aria-pressed=true] {
+  color: var(--brand); box-shadow: 0 1px 2px rgba(15, 23, 42, .08), inset 0 0 0 1px #DBEAFE;
+}
+.mp-tabs button[aria-pressed=true] .mp-tab-hint { color: var(--muted); }
+.mp-channels { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.mp-channel {
+  height: 28px; padding: 0 11px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 550;
+}
+.mp-channel:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text-2); }
+.mp-channel[aria-pressed=true] {
+  border-color: var(--brand); background: var(--brand-soft); color: var(--brand);
+  box-shadow: inset 0 0 0 1px var(--brand);
+}
+.mp-tip {
+  padding: 8px 12px; border-radius: 9px; font-size: 12px; line-height: 1.6;
+  background: var(--brand-soft); border: 1px solid #DBEAFE; color: #1E40AF; overflow-wrap: anywhere;
+}
+.mp-section { display: grid; gap: 14px; min-width: 0; }
+.mp-strip { display: grid; gap: 8px; min-width: 0; }
+.mp-search { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mp-search-field {
+  display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0;
+  height: 34px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface);
+}
+.mp-search-field:focus-within {
+  border-color: var(--brand); box-shadow: 0 0 0 3px rgba(22, 93, 255, .12);
+}
+.mp-search-icon { width: 15px; height: 15px; color: var(--faint); }
+.mp-search-field input {
+  flex: 1 1 auto; width: 100%; min-width: 0; border: 0; outline: 0;
+  background: transparent; font-size: 13px; color: var(--text-2);
+}
+.mp-search-field input::placeholder { color: var(--faint); }
+.mp-search .btn { flex: none; }
+.mp-chips, .mp-cards {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+  gap: 8px; min-width: 0;
+}
+.mp-chip, .mp-card, .mp-suggest {
+  display: grid; gap: 4px; align-content: start; justify-items: start;
+  min-width: 0; max-width: 100%; padding: 9px 11px; text-align: left;
+  border: 1px solid var(--border); border-left: 3px solid var(--channel, var(--border-strong));
+  border-radius: 10px; background: var(--surface);
+  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease;
+}
+.mp-chip:hover:not(:disabled), .mp-card:hover:not(:disabled), .mp-suggest:hover:not(:disabled) {
+  border-color: var(--border-strong); background: var(--surface-2); box-shadow: var(--shadow);
+}
+.mp-chip[aria-pressed=true], .mp-card[aria-pressed=true] {
+  border-color: var(--brand); border-left-color: var(--channel, var(--brand));
+  background: var(--brand-soft); box-shadow: inset 0 0 0 1px var(--brand);
+}
+.mp-chip-name { font-size: 12.5px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.mp-chip-meta, .mp-chip-tag, .mp-tag { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.mp-chip-rule { font-size: 11px; font-weight: 600; color: var(--brand); }
+.mp-chip-tag { color: var(--good); }
+.mp-card-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.mp-card-name { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.mp-card-id {
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.mp-card-tags { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.mp-tag {
+  padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface-3);
+}
+.mp-tag.good { color: var(--good); border-color: #A7F3D0; background: var(--good-soft); }
+.mp-tag.info { color: var(--brand); border-color: #DBEAFE; background: var(--brand-soft); }
+.mp-dot {
+  padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  background: var(--brand-soft); border: 1px solid #DBEAFE; color: var(--brand);
+}
+.mp-suggest {
+  border-style: dashed; border-color: var(--brand); border-left-style: solid;
+  background: var(--brand-soft);
+}
+.mp-suggest strong { font-size: 13px; font-weight: 650; color: var(--brand); overflow-wrap: anywhere; }
+.mp-suggest-hint { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.mp-more { font-size: 11.5px; color: var(--faint); overflow-wrap: anywhere; }
+.mp-cross-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 6px 12px; flex-wrap: wrap; min-width: 0;
+}
+.mp-cross-head strong { font-size: 13px; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
+.mp-cross-meta { font-size: 11.5px; color: var(--muted); }
+.mp-flash { animation: mp-flash 1.4s ease; }
+@keyframes mp-flash {
+  from { box-shadow: 0 0 0 0 rgba(22, 93, 255, .35); }
+  to { box-shadow: 0 0 0 10px rgba(22, 93, 255, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mp-chip, .mp-card, .mp-suggest { transition: none; }
+  .mp-flash { animation: none; }
+}
+
 /* ---------- resources ---------- */
 .res-list { display: grid; gap: 14px; }
 .res-card { display: grid; gap: 7px; }
@@ -1055,6 +1174,12 @@ body.detail-lock { overflow: hidden; }
 @container content (max-width: 900px) {
   .ctrl-cards, .gur-list { grid-template-columns: minmax(0, 1fr); }
 }
+@container content (max-width: 620px) {
+  .mp-chips, .mp-cards { grid-template-columns: minmax(0, 1fr); }
+  .mp-nav { align-items: stretch; }
+  .mp-tabs { width: 100%; }
+  .mp-tabs button { flex: 1 1 auto; justify-content: center; }
+}
 @container content (max-width: 820px) {
   .ctrl-form { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1168,6 +1293,16 @@ body.tools-open .tools-scrim { display: block; }
   .checks, .trend-grid, .cat-cards, .bot-cards, .ops-grid, .ctrl-cards, .ctrl-form, .gur-list {
     grid-template-columns: minmax(0, 1fr);
   }
+  .mp-chips, .mp-cards { grid-template-columns: minmax(0, 1fr); }
+  .mp-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .mp-stat { padding: 8px 10px; gap: 1px; }
+  .mp-stat-label { font-size: 11px; }
+  .mp-stat-value { font-size: 15px; }
+  .mp-nav { align-items: stretch; }
+  .mp-tabs { width: 100%; }
+  .mp-tabs button { flex: 1 1 auto; justify-content: center; min-height: 34px; }
+  .mp-channel { min-height: 32px; }
+  .mp-search-field { height: 38px; }
   .health, .health.stacked {
     grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 12px;
   }
@@ -1678,6 +1813,7 @@ const iconPaths = {
   coins: 'M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3ZM4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
   clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 7v5l3 2',
   users: 'M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM21 19v-1a4 4 0 0 0-3-3.87M16.5 4.13a4 4 0 0 1 0 6.87',
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM21 21l-4.35-4.35',
   trace: 'M4 6h16M4 12h10M4 18h7M18 12l2 2-2 2'
 };
 
@@ -2564,7 +2700,8 @@ function buildControlsForm(controls, reason) {
       paused_channels: [...(latest.paused_channels ?? [])],
       onebot_mode_override: latest.onebot_mode_override ?? null,
       media_admin_only: box.checked,
-      group_user_rules: [...(latest.group_user_rules ?? [])]
+      group_user_rules: [...(latest.group_user_rules ?? [])],
+      private_user_rules: [...(latest.private_user_rules ?? [])]
     };
     let valid = true;
     for (const [key] of allowFields) {
@@ -2613,23 +2750,88 @@ function renderControlsPanel(parent, controls) {
   parent.append(parts.node);
 }
 
-/* ---------- group member rules ---------- */
-let groupUserParts = null;
-let groupUserFormNode = null;
-let groupUserDirty = false;
-let groupUserBusy = false;
-let groupUserFeedback = null;
+/* ---------- member & personal permission workstation ---------- */
+let permParts = null;
+let permData = null;
+let permGroupFormNode = null;
+let permPrivateFormNode = null;
+let permGroupDirty = false;
+let permPrivateDirty = false;
+let permBusy = false;
+let permFeedback = null;
+let permPending = null;
+const permState = {
+  tab: 'group', channel: '', groupKey: '', groupQuery: '', memberQuery: '',
+  personQuery: '', person: null
+};
+const permChannels = ['onebot', 'qq', 'feishu'];
+const permChannelChoices = [
+  ['', '全部渠道'], ['onebot', 'QQ 小号'], ['qq', 'QQ 官方'], ['feishu', '飞书']
+];
+const permIdPattern = channel => channel === 'onebot' ? onebotIdPattern : chatIdPattern;
+const permIdHint = channel => channel === 'onebot'
+  ? '需为 5–20 位纯数字（首位不能为 0）。'
+  : '需为 3–128 位字母、数字或 : _ - 。';
+function permIdValid(channel, value) {
+  const text = String(value ?? '').trim();
+  return Boolean(text) && permIdPattern(channel).test(text);
+}
+function permSuggestChannel(query, filter) {
+  if (filter) return filter;
+  return onebotIdPattern.test(String(query ?? '').trim()) ? 'onebot' : 'qq';
+}
+const permMatch = (query, ...fields) => {
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) return true;
+  return fields.some(field => String(field ?? '').toLowerCase().includes(needle));
+};
+function permDirectory(controls) {
+  return {
+    groupRules: controls?.effective?.group_user_rules ?? [],
+    privateRules: controls?.effective?.private_user_rules ?? [],
+    members: controls?.known_group_members ?? [],
+    groups: controls?.known_groups ?? [],
+    users: controls?.known_private_users ?? []
+  };
+}
+const permGroupKey = (channel, groupId) => channel + '/' + groupId;
+const permRuleKey = (channel, groupId, userId) => channel + '/' + groupId + '/' + userId;
+function permFindGroupRule(controls, channel, groupId, userId) {
+  return permDirectory(controls).groupRules.find(rule =>
+    rule.channel === channel && rule.group_id === groupId && rule.user_id === userId) ?? null;
+}
+function permFindPrivateRule(controls, channel, userId) {
+  return permDirectory(controls).privateRules.find(rule =>
+    rule.channel === channel && rule.user_id === userId) ?? null;
+}
+const permRuleEndpoint = scope => scope === 'group'
+  ? 'bot-controls/group-users' : 'bot-controls/private-users';
+function permRulePath(scope, rule) {
+  return scope === 'group'
+    ? permRuleEndpoint(scope) + '/' + encoded(rule.channel) + '/' + encoded(rule.group_id) +
+      '/' + encoded(rule.user_id)
+    : permRuleEndpoint(scope) + '/' + encoded(rule.channel) + '/' + encoded(rule.user_id);
+}
+function permScrollTo(node) {
+  if (!node) return;
+  const run = () => {
+    if (!node.isConnected) return;
+    node.scrollIntoView({behavior:'smooth', block:'center'});
+    node.classList.add('mp-flash');
+    window.setTimeout(() => node.classList.remove('mp-flash'), 1500);
+  };
+  // deferred so it wins over the route scroll restore that follows a view redraw
+  window.requestAnimationFrame(() => window.requestAnimationFrame(() => window.setTimeout(run, 0)));
+}
 
 const stripGroupPrefix = value =>
   String(value ?? '').trim().replace(/^(?:(?:onebot|qq):group:)+/, '');
-function groupUserIdError(channel, value, name) {
-  if (!value) return name + '不能为空。';
-  const valid = (channel === 'onebot' ? onebotIdPattern : chatIdPattern).test(value);
-  return valid ? '' : (channel === 'onebot'
-    ? '需为 5–20 位纯数字（首位不能为 0）。'
-    : '需为 3–128 位字母、数字或 : _ - 。');
+function userIdError(channel, value, name) {
+  const text = String(value ?? '').trim();
+  if (!text) return name + '不能为空。';
+  return permIdPattern(channel).test(text) ? '' : permIdHint(channel);
 }
-function groupUserRuleBody(rule) {
+function userRuleBody(rule) {
   return {
     channel: rule.channel,
     group_id: rule.group_id,
@@ -2643,38 +2845,43 @@ function groupUserRuleBody(rule) {
     media_daily_limit: rule.media_daily_limit ?? null
   };
 }
+function privateRuleBody(rule) {
+  const body = userRuleBody(rule);
+  delete body.group_id;
+  return body;
+}
 /* returns true on success, false on failure, null while another write is running */
-async function groupUserWrite(method, path, body, title) {
-  if (groupUserBusy) return null;
-  groupUserBusy = true;
+async function permWrite(method, path, body, title) {
+  if (permBusy) return null;
+  permBusy = true;
   try {
     const result = await apiRequest(method, path, body);
     controlsState = result;
     clearMonitoringCache();
-    groupUserFeedback = {tone:'good', title, message: result.summary || '已立即生效。'};
+    permFeedback = {tone:'good', title, message: result.summary || '已立即生效。'};
     return true;
   } catch (error) {
-    groupUserFeedback = {tone:'bad', title: title + '失败', message: error.message};
+    permFeedback = {tone:'bad', title: title + '失败', message: error.message};
     return false;
   } finally {
-    groupUserBusy = false;
+    permBusy = false;
   }
 }
-function renderGroupUserBanner(host) {
+function permRenderBanner(host) {
   host.replaceChildren();
-  const note = groupUserFeedback;
+  const note = permFeedback;
   if (!note) return;
   const banner = add(host, 'div', undefined, 'ctrl-banner ' + (note.tone || 'info'));
   banner.setAttribute('role', note.tone === 'bad' ? 'alert' : 'status');
   add(banner, 'strong', note.title);
   add(banner, 'p', note.message);
 }
-function groupUserRefresh() {
-  if (groupUserParts) renderGroupUserBanner(groupUserParts.bannerHost);
+function permRefresh() {
+  if (permParts) permRenderBanner(permParts.bannerHost);
   if (Object.hasOwn(monitoring, current)) refreshMonitoring(current);
   else retry?.();
 }
-function groupUserRuleMarks(rule) {
+function permRuleMarks(rule) {
   const marks = [];
   if (rule.muted) marks.push(['已屏蔽（忽略全部消息）', 'bad']);
   for (const [key, label] of [['allow_media', '生图'], ['allow_web_tools', '联网'],
@@ -2691,82 +2898,398 @@ function groupUserRuleMarks(rule) {
   }
   return marks.length ? marks : [['跟随全局默认', 'plain']];
 }
-function renderGroupUserList(host, controls, reason) {
+function permSelectedGroup() {
+  const key = permState.groupKey;
+  const at = key.indexOf('/');
+  return at < 0
+    ? {channel: '', groupId: ''}
+    : {channel: key.slice(0, at), groupId: key.slice(at + 1)};
+}
+function permSearchBar(host, {label, placeholder, value, onInput}) {
+  const bar = add(host, 'div', undefined, 'mp-search');
+  const field = add(bar, 'label', undefined, 'mp-search-field');
+  icon(field, 'search', 'mp-search-icon');
+  const input = add(field, 'input');
+  input.type = 'text';
+  input.autocomplete = 'off';
+  input.placeholder = placeholder;
+  input.setAttribute('aria-label', label);
+  input.value = value;
+  const clear = add(bar, 'button', '清空', 'btn compact');
+  clear.type = 'button';
+  clear.hidden = !input.value;
+  input.oninput = () => { clear.hidden = !input.value; onInput(input.value); };
+  clear.onclick = () => {
+    input.value = '';
+    clear.hidden = true;
+    onInput('');
+    input.focus();
+  };
+  return {input, clear};
+}
+function permPaintStats(host, controls) {
   host.replaceChildren();
-  const rules = controls?.effective?.group_user_rules ?? [];
-  if (!rules.length) {
-    add(host, 'p', '暂未配置群内单用户规则，可在下方按群号与用户 ID 新增。', 'gur-empty');
-    return;
-  }
-  for (const rule of rules) {
-    const card = add(host, 'section', undefined, 'gur-card');
-    card.style.setProperty('--channel', channelColor(rule.channel));
-    const head = add(card, 'div', undefined, 'gur-head');
-    pill(head, channelLabel(rule.channel), 'plain');
-    if (rule.label) add(head, 'strong', rule.label);
-    add(card, 'p', '群 ' + rule.group_id + ' · 用户 ' + rule.user_id, 'gur-ids');
-    const badges = add(card, 'div', undefined, 'gur-badges');
-    for (const [text, tone] of groupUserRuleMarks(rule)) pill(badges, text, tone);
-    const actions = add(card, 'div', undefined, 'ctrl-actions');
-    const paintActions = () => {
-      actions.replaceChildren();
-      const edit = add(actions, 'button', '编辑', 'btn compact');
-      edit.type = 'button';
-      const mute = add(actions, 'button', rule.muted ? '解除屏蔽' : '屏蔽', 'btn compact');
-      mute.type = 'button';
-      const remove = add(actions, 'button', '删除', 'btn compact');
-      remove.type = 'button';
-      for (const button of [edit, mute, remove]) {
-        if (reason) {
-          button.disabled = true;
-          button.title = reason;
-        }
-      }
-      edit.onclick = () => {
-        if (!groupUserFormNode?.fill) return;
-        groupUserDirty = true;
-        groupUserFormNode.fill(rule);
-        groupUserFormNode.scrollIntoView({behavior:'smooth', block:'center'});
-      };
-      mute.onclick = async () => {
-        const done = await groupUserWrite('PUT', 'bot-controls/group-users',
-          groupUserRuleBody({...rule, muted: !rule.muted}),
-          rule.muted ? '已解除屏蔽' : '已屏蔽该成员');
-        if (done === null) return;
-        groupUserRefresh();
-      };
-      remove.onclick = () => {
-        actions.replaceChildren();
-        const bar = add(actions, 'div', undefined, 'ctrl-confirm');
-        add(bar, 'span', '确认删除该成员规则？删除后该成员恢复跟随全局默认。');
-        const yes = add(bar, 'button', '确认删除', 'btn compact primary');
-        yes.type = 'button';
-        yes.onclick = async () => {
-          const done = await groupUserWrite('DELETE', 'bot-controls/group-users/' +
-            encoded(rule.channel) + '/' + encoded(rule.group_id) + '/' + encoded(rule.user_id),
-            undefined, '已删除成员规则');
-          if (done === null) return;
-          groupUserRefresh();
-        };
-        const no = add(bar, 'button', '取消', 'btn compact');
-        no.type = 'button';
-        no.onclick = paintActions;
-      };
-    };
-    paintActions();
+  const dir = permDirectory(controls);
+  const muted = [...dir.groupRules, ...dir.privateRules].filter(rule => rule.muted).length;
+  for (const [label, value, tone] of [
+    ['群规则', dir.groupRules.length, 'info'],
+    ['个人规则', dir.privateRules.length, 'info'],
+    ['已屏蔽', muted, muted ? 'bad' : 'neutral'],
+    ['活跃群', dir.groups.length, 'neutral'],
+    ['活跃用户', dir.users.length, 'neutral']
+  ]) {
+    const box = add(host, 'div', undefined, 'mp-stat ' + tone);
+    add(box, 'span', label, 'mp-stat-label');
+    add(box, 'strong', num(value), 'mp-stat-value');
   }
 }
+function permRuleCard(host, rule, {scope, reason, form}) {
+  const card = add(host, 'section', undefined, 'gur-card');
+  card.style.setProperty('--channel', channelColor(rule.channel));
+  const head = add(card, 'div', undefined, 'gur-head');
+  pill(head, channelLabel(rule.channel), 'plain');
+  if (rule.label) add(head, 'strong', rule.label);
+  add(card, 'p', scope === 'group'
+    ? '群 ' + rule.group_id + ' · QQ/ID ' + rule.user_id
+    : '私聊 · QQ/ID ' + rule.user_id, 'gur-ids');
+  const badges = add(card, 'div', undefined, 'gur-badges');
+  for (const [text, tone] of permRuleMarks(rule)) pill(badges, text, tone);
+  const actions = add(card, 'div', undefined, 'ctrl-actions');
+  const paintActions = () => {
+    actions.replaceChildren();
+    const edit = add(actions, 'button', '编辑', 'btn compact');
+    edit.type = 'button';
+    const mute = add(actions, 'button', rule.muted
+      ? (scope === 'group' ? '解除屏蔽' : '解除屏蔽私聊')
+      : (scope === 'group' ? '屏蔽' : '屏蔽私聊'), 'btn compact');
+    mute.type = 'button';
+    const remove = add(actions, 'button', '删除', 'btn compact');
+    remove.type = 'button';
+    for (const button of [edit, mute, remove]) {
+      if (reason) {
+        button.disabled = true;
+        button.title = reason;
+      }
+    }
+    edit.onclick = () => {
+      if (!form) return;
+      form.load(rule);
+      permScrollTo(form);
+    };
+    mute.onclick = async () => {
+      const body = scope === 'group' ? userRuleBody({...rule, muted: !rule.muted})
+        : privateRuleBody({...rule, muted: !rule.muted});
+      const done = await permWrite('PUT', permRuleEndpoint(scope), body,
+        rule.muted ? '已解除屏蔽' : '已屏蔽该用户');
+      if (done === null) return;
+      permRefresh();
+    };
+    remove.onclick = () => {
+      actions.replaceChildren();
+      const bar = add(actions, 'div', undefined, 'ctrl-confirm');
+      add(bar, 'span', '确认删除该规则？删除后该用户恢复跟随全局默认。');
+      const yes = add(bar, 'button', '确认删除', 'btn compact primary');
+      yes.type = 'button';
+      yes.onclick = async () => {
+        const done = await permWrite('DELETE', permRulePath(scope, rule), undefined, '已删除规则');
+        if (done === null) return;
+        permRefresh();
+      };
+      const no = add(bar, 'button', '取消', 'btn compact');
+      no.type = 'button';
+      no.onclick = paintActions;
+    };
+  };
+  paintActions();
+}
+function permSelectGroup(group) {
+  permState.groupKey = group ? permGroupKey(group.channel, group.group_id) : '';
+  if (group && permGroupFormNode && !permGroupFormNode.editing()) {
+    permGroupFormNode.prefill({channel: group.channel, group_id: group.group_id});
+  }
+  permPaintAll();
+}
+function permPickMember(member, rule) {
+  permState.groupKey = permGroupKey(member.channel, member.group_id);
+  if (rule) permGroupFormNode?.load(rule);
+  else permGroupFormNode?.prefill({
+    channel: member.channel, group_id: member.group_id, user_id: member.user_id,
+    label: String(member.display_name ?? '').slice(0, 40)
+  });
+  permPaintAll();
+  permScrollTo(permGroupFormNode);
+}
+function permPickPerson(person) {
+  permState.person = {channel: person.channel, user_id: person.user_id};
+  const rule = permFindPrivateRule(permData, person.channel, person.user_id);
+  if (rule) permPrivateFormNode?.load(rule);
+  else permPrivateFormNode?.prefill({
+    channel: person.channel, user_id: person.user_id,
+    label: String(person.display_name ?? '').slice(0, 40)
+  });
+  permPaintAll();
+  permScrollTo(permPrivateFormNode);
+}
+function permJumpToGroupRule(rule, focus) {
+  const channel = rule?.channel ?? focus.channel;
+  const userId = rule?.user_id ?? focus.user_id;
+  permState.tab = 'group';
+  permState.channel = channel;
+  permState.groupKey = rule ? permGroupKey(rule.channel, rule.group_id) : '';
+  permState.groupQuery = '';
+  permState.memberQuery = userId;
+  permSyncInputs();
+  permPaintAll();
+  if (rule) permGroupFormNode?.load(rule);
+  else permGroupFormNode?.prefill({channel, user_id: userId});
+  permScrollTo(permGroupFormNode);
+}
+function permPaintGroups(host, controls) {
+  host.replaceChildren();
+  const dir = permDirectory(controls);
+  const query = permState.groupQuery.trim();
+  const strip = add(host, 'div', undefined, 'mp-chips');
+  const all = add(strip, 'button', undefined, 'mp-chip');
+  all.type = 'button';
+  all.setAttribute('aria-pressed', String(permState.groupKey === ''));
+  add(all, 'span', '全部群', 'mp-chip-name');
+  add(all, 'span', '不限群号，跨群浏览成员与规则', 'mp-chip-meta');
+  all.onclick = () => permSelectGroup(null);
+  const matches = dir.groups.filter(group =>
+    (!permState.channel || group.channel === permState.channel) &&
+    permMatch(query, group.group_id));
+  for (const group of matches.slice(0, 40)) {
+    const key = permGroupKey(group.channel, group.group_id);
+    const chip = add(strip, 'button', undefined, 'mp-chip');
+    chip.type = 'button';
+    chip.style.setProperty('--channel', channelColor(group.channel));
+    chip.setAttribute('aria-pressed', String(permState.groupKey === key));
+    add(chip, 'span', '群 ' + group.group_id, 'mp-chip-name');
+    add(chip, 'span', channelLabel(group.channel) + ' · ' + num(group.member_count) + ' 成员',
+      'mp-chip-meta');
+    if (group.rule_count > 0) add(chip, 'span', num(group.rule_count) + ' 条规则', 'mp-chip-rule');
+    if (group.allowlisted) add(chip, 'span', '白名单群', 'mp-chip-tag');
+    chip.onclick = () => permSelectGroup(group);
+  }
+  if (!matches.length) {
+    add(host, 'p', query ? '没有匹配的群，可直接用下方入口按新群号配置。'
+      : '暂无群记录；有人在群里发言后会自动出现在这里。', 'gur-empty');
+  }
+  const groupId = stripGroupPrefix(query);
+  const channel = permSuggestChannel(groupId, permState.channel);
+  const listed = dir.groups.some(group => group.group_id === groupId &&
+    (!permState.channel || group.channel === permState.channel));
+  if (groupId && permIdValid(channel, groupId) && !listed) {
+    const card = add(host, 'button', undefined, 'mp-suggest');
+    card.type = 'button';
+    add(card, 'strong', '+ 输入新群号 ' + groupId);
+    add(card, 'span', channelLabel(channel) + ' · 点击后选中该群并在下方表单预填群号',
+      'mp-suggest-hint');
+    card.onclick = () => permSelectGroup({channel, group_id: groupId});
+  }
+}
+function permPaintMembers(host, controls) {
+  host.replaceChildren();
+  const dir = permDirectory(controls);
+  const query = permState.memberQuery.trim();
+  const selected = permSelectedGroup();
+  const matches = dir.members.filter(member =>
+    (!permState.channel || member.channel === permState.channel) &&
+    (!selected.groupId || (member.channel === selected.channel &&
+      member.group_id === selected.groupId)) &&
+    permMatch(query, member.user_id, member.display_name));
+  if (!matches.length) {
+    add(host, 'p', query
+      ? '没有匹配的成员；若是新 QQ 号，可用下方入口直接配置。'
+      : '暂无群成员记录；也可以直接输入 QQ 号新增规则。', 'gur-empty');
+  } else {
+    const grid = add(host, 'div', undefined, 'mp-cards');
+    for (const member of matches.slice(0, 12)) {
+      const rule = permFindGroupRule(controls, member.channel, member.group_id, member.user_id);
+      const card = add(grid, 'button', undefined, 'mp-card');
+      card.type = 'button';
+      card.style.setProperty('--channel', channelColor(member.channel));
+      const head = add(card, 'span', undefined, 'mp-card-head');
+      add(head, 'span', member.display_name || member.user_id, 'mp-card-name');
+      if (rule) add(head, 'span', rule.muted ? '已屏蔽' : '已配置', 'mp-dot');
+      add(card, 'span', 'QQ/ID ' + member.user_id, 'mp-card-id');
+      const tags = add(card, 'span', undefined, 'mp-card-tags');
+      add(tags, 'span', channelLabel(member.channel), 'mp-tag');
+      if (!selected.groupId) add(tags, 'span', '群 ' + member.group_id, 'mp-tag');
+      card.onclick = () => permPickMember(member, rule);
+    }
+    if (matches.length > 12) {
+      add(host, 'p', '仅显示前 12 位，继续输入 QQ 号或昵称可精确筛选。', 'mp-more');
+    }
+  }
+  const channel = permSuggestChannel(query, permState.channel || selected.channel);
+  const groupId = selected.groupId || stripGroupPrefix(permState.groupQuery);
+  const known = matches.some(member => member.user_id === query && member.channel === channel) ||
+    dir.groupRules.some(rule => rule.channel === channel && rule.user_id === query &&
+      (!groupId || rule.group_id === groupId));
+  if (query && permIdValid(channel, query) && !known) {
+    const card = add(host, 'button', undefined, 'mp-suggest');
+    card.type = 'button';
+    add(card, 'strong', '使用新 QQ 号 ' + query + ' 新增群规则');
+    add(card, 'span', channelLabel(channel) + (groupId ? ' · 群 ' + groupId : '') +
+      ' · 点击后在下方表单预填' + (groupId ? '' : '，请补全群号'), 'mp-suggest-hint');
+    card.onclick = () => {
+      if (groupId && permIdValid(channel, groupId)) {
+        permState.groupKey = permGroupKey(channel, groupId);
+      }
+      permGroupFormNode?.prefill({
+        channel, group_id: groupId && permIdValid(channel, groupId) ? groupId : undefined,
+        user_id: query
+      });
+      permPaintAll();
+      permScrollTo(permGroupFormNode);
+    };
+  }
+}
+function permPaintGroupRules(host, controls, reason) {
+  host.replaceChildren();
+  const dir = permDirectory(controls);
+  const selected = permSelectedGroup();
+  const rules = dir.groupRules.filter(rule =>
+    (!permState.channel || rule.channel === permState.channel) &&
+    (!selected.groupId || (rule.channel === selected.channel &&
+      rule.group_id === selected.groupId)) &&
+    permMatch(permState.memberQuery, rule.user_id, rule.label));
+  if (!rules.length) {
+    add(host, 'p', '当前筛选下暂未配置群成员规则，可在上方搜索 QQ 号后新增。', 'gur-empty');
+    return;
+  }
+  const list = add(host, 'div', undefined, 'gur-list');
+  for (const rule of rules) {
+    permRuleCard(list, rule, {scope:'group', reason, form: permGroupFormNode});
+  }
+}
+function permPaintPersons(host, controls) {
+  host.replaceChildren();
+  const dir = permDirectory(controls);
+  const query = permState.personQuery.trim();
+  const matches = dir.users.filter(user =>
+    (!permState.channel || user.channel === permState.channel) &&
+    permMatch(query, user.user_id, user.display_name));
+  if (!matches.length) {
+    add(host, 'p', query
+      ? '没有匹配的个人；若是新 QQ 号，可用下方入口直接配置。'
+      : '暂无个人记录；有人私聊或在群里发言后会自动出现在这里。', 'gur-empty');
+  } else {
+    const grid = add(host, 'div', undefined, 'mp-cards');
+    for (const user of matches.slice(0, 18)) {
+      const active = permState.person?.channel === user.channel &&
+        permState.person?.user_id === user.user_id;
+      const card = add(grid, 'button', undefined, 'mp-card');
+      card.type = 'button';
+      card.style.setProperty('--channel', channelColor(user.channel));
+      card.setAttribute('aria-pressed', String(Boolean(active)));
+      const head = add(card, 'span', undefined, 'mp-card-head');
+      add(head, 'span', user.display_name || user.user_id, 'mp-card-name');
+      if (active) add(head, 'span', '当前选中', 'mp-dot');
+      add(card, 'span', 'QQ/ID ' + user.user_id, 'mp-card-id');
+      const tags = add(card, 'span', undefined, 'mp-card-tags');
+      add(tags, 'span', channelLabel(user.channel), 'mp-tag');
+      if (user.has_private_rule) add(tags, 'span', '私聊规则', 'mp-tag good');
+      if (user.group_rule_count > 0) {
+        add(tags, 'span', num(user.group_rule_count) + ' 条群规则', 'mp-tag info');
+      }
+      if (user.has_private_session) add(tags, 'span', '私聊活跃', 'mp-tag');
+      if (user.groups?.length) add(tags, 'span', '在 ' + num(user.groups.length) + ' 个群', 'mp-tag');
+      card.onclick = () => permPickPerson(user);
+    }
+    if (matches.length > 18) {
+      add(host, 'p', '仅显示前 18 位，继续输入 QQ 号或昵称可精确筛选。', 'mp-more');
+    }
+  }
+  const channel = permSuggestChannel(query, permState.channel);
+  const known = matches.some(user => user.user_id === query && user.channel === channel) ||
+    dir.privateRules.some(rule => rule.channel === channel && rule.user_id === query);
+  if (query && permIdValid(channel, query) && !known) {
+    const card = add(host, 'button', undefined, 'mp-suggest');
+    card.type = 'button';
+    add(card, 'strong', '直接使用 QQ 号 ' + query + ' 配置个人权限');
+    add(card, 'span', channelLabel(channel) + ' · 点击后在下方表单预填并可立即保存',
+      'mp-suggest-hint');
+    card.onclick = () => permPickPerson({channel, user_id: query, display_name: ''});
+  }
+}
+function permPaintPrivateRules(host, controls, reason) {
+  host.replaceChildren();
+  const dir = permDirectory(controls);
+  const person = permState.person;
+  const rules = dir.privateRules.filter(rule =>
+    (!permState.channel || rule.channel === permState.channel) &&
+    (!person || (rule.channel === person.channel && rule.user_id === person.user_id)) &&
+    permMatch(permState.personQuery, rule.user_id, rule.label));
+  if (!rules.length) {
+    add(host, 'p', '当前筛选下暂未配置个人（私聊）规则，可在下方按 QQ 号新增。', 'gur-empty');
+    return;
+  }
+  const list = add(host, 'div', undefined, 'gur-list');
+  for (const rule of rules) {
+    permRuleCard(list, rule, {scope:'private', reason, form: permPrivateFormNode});
+  }
+}
+function permPaintCrossGroup(host, controls, reason) {
+  host.replaceChildren();
+  const dir = permDirectory(controls);
+  const query = permState.personQuery.trim();
+  const guessed = permSuggestChannel(query, permState.channel);
+  const focus = permState.person ??
+    (permIdValid(guessed, query) ? {channel: guessed, user_id: query} : null);
+  if (!focus) {
+    add(host, 'p', '在上方选择或输入一个 QQ 号后，这里会列出该用户在所有群中的规则。', 'gur-empty');
+    return;
+  }
+  const rules = dir.groupRules.filter(rule =>
+    rule.channel === focus.channel && rule.user_id === focus.user_id);
+  const head = add(host, 'div', undefined, 'mp-cross-head');
+  add(head, 'strong', channelLabel(focus.channel) + ' · QQ/ID ' + focus.user_id);
+  add(head, 'span', rules.length ? '共 ' + rules.length + ' 条群规则' : '该 QQ 号暂未配置群规则',
+    'mp-cross-meta');
+  if (rules.length) {
+    const list = add(host, 'div', undefined, 'gur-list');
+    for (const rule of rules) {
+      const card = add(list, 'section', undefined, 'gur-card');
+      card.style.setProperty('--channel', channelColor(rule.channel));
+      const row = add(card, 'div', undefined, 'gur-head');
+      pill(row, channelLabel(rule.channel), 'plain');
+      if (rule.label) add(row, 'strong', rule.label);
+      add(card, 'p', '群 ' + rule.group_id + ' · QQ/ID ' + rule.user_id, 'gur-ids');
+      const badges = add(card, 'div', undefined, 'gur-badges');
+      for (const [text, tone] of permRuleMarks(rule)) pill(badges, text, tone);
+      const actions = add(card, 'div', undefined, 'ctrl-actions');
+      const edit = add(actions, 'button', '编辑该群规则', 'btn compact');
+      edit.type = 'button';
+      if (reason) {
+        edit.disabled = true;
+        edit.title = reason;
+      }
+      edit.onclick = () => permJumpToGroupRule(rule);
+    }
+  }
+  const create = add(host, 'button', '+ 为该 QQ 号新增群规则', 'btn compact');
+  create.type = 'button';
+  if (reason) {
+    create.disabled = true;
+    create.title = reason;
+  }
+  create.onclick = () => permJumpToGroupRule(null, focus);
+}
 
-function buildGroupUserForm(controls, reason) {
+function buildPermRuleForm(scope, reason) {
+  const isGroup = scope === 'group';
   const form = document.createElement('form');
   form.className = 'ctrl-form';
-  const members = controls?.known_group_members ?? [];
+  const prefix = isGroup ? 'mp-group' : 'mp-private';
   const validators = {};
   const triState = {};
   const triPainters = {};
   const idInputs = {};
   const limitInputs = {};
-  const markDirty = () => { groupUserDirty = true; };
+  const setDirty = value => { if (isGroup) permGroupDirty = value; else permPrivateDirty = value; };
+  const markDirty = () => setDirty(true);
   const clearErrors = () => {
     for (const field of form.querySelectorAll('.ctrl-field.is-invalid')) field.classList.remove('is-invalid');
     for (const error of form.querySelectorAll('.ctrl-error')) {
@@ -2776,39 +3299,22 @@ function buildGroupUserForm(controls, reason) {
   };
   let editingKey = null;
 
-  let quickSelect = null;
-  if (members.length) {
-    const field = add(form, 'label', undefined, 'ctrl-field ctrl-span');
-    add(field, 'span', '从近期活跃群成员快速填充', 'ctrl-label');
-    quickSelect = add(field, 'select');
-    quickSelect.id = 'gur-quick-fill';
-    quickSelect.disabled = Boolean(reason);
-    if (reason) quickSelect.title = reason;
-    add(quickSelect, 'option', '选择成员后自动填入下方表单').value = '';
-    members.forEach((member, index) => {
-      const name = member.display_name ? member.display_name + '（' + member.user_id + '）' : member.user_id;
-      add(quickSelect, 'option', channelLabel(member.channel) + ' · 群 ' + member.group_id + ' · ' + name)
-        .value = String(index);
-    });
-    add(field, 'span', '仅填充表单，不会自动保存；保存后立即生效。', 'ctrl-hint');
-  }
-
   const channelField = add(form, 'label', undefined, 'ctrl-field');
   add(channelField, 'span', '渠道', 'ctrl-label');
   const channelSelect = add(channelField, 'select');
-  channelSelect.id = 'gur-channel';
+  channelSelect.id = prefix + '-channel';
   channelSelect.name = 'channel';
-  for (const [value, text] of [['onebot', 'QQ 小号'], ['qq', 'QQ 官方'], ['feishu', '飞书']]) {
-    add(channelSelect, 'option', text).value = value;
-  }
+  for (const value of permChannels) add(channelSelect, 'option', channelLabel(value)).value = value;
   channelSelect.value = 'onebot';
   channelSelect.disabled = Boolean(reason);
   if (reason) channelSelect.title = reason;
-  add(channelField, 'span', '规则只作用于所选渠道的群聊消息。', 'ctrl-hint');
+  add(channelField, 'span', isGroup ? '规则只作用于所选渠道的群聊消息。'
+    : '规则只作用于所选渠道的私聊消息。', 'ctrl-hint');
 
   const idFields = [
-    ['group_id', '群号', 'gur-group', '可直接粘贴 onebot:group:12345 或 qq:group:abc', true],
-    ['user_id', '用户 ID', 'gur-user', '该成员在所选渠道的稳定 ID', false]
+    ...(isGroup ? [['group_id', '群号', prefix + '-group', '可直接粘贴 onebot:group:12345 或 qq:group:abc', true]]
+      : []),
+    ['user_id', 'QQ 号 / 用户 ID', prefix + '-user', '该用户在所选渠道的稳定 ID', false]
   ];
   for (const [key, label, id, placeholder, strip] of idFields) {
     const field = add(form, 'label', undefined, 'ctrl-field');
@@ -2821,14 +3327,13 @@ function buildGroupUserForm(controls, reason) {
     input.autocomplete = 'off';
     input.disabled = Boolean(reason);
     if (reason) input.title = reason;
-    add(field, 'span', strip
-      ? '自动剥离 onebot:group: / qq:group: 前缀 · onebot 为 5–20 位纯数字，QQ 官方与飞书为 3–128 位字母、数字或 : _ -'
-      : 'onebot 为 5–20 位纯数字，QQ 官方与飞书为 3–128 位字母、数字或 : _ -', 'ctrl-hint');
+    add(field, 'span', (strip ? '自动剥离 onebot:group: / qq:group: 前缀 · ' : '') +
+      'onebot 为 5–20 位纯数字，QQ 官方与飞书为 3–128 位字母、数字或 : _ -', 'ctrl-hint');
     const error = add(field, 'span', undefined, 'ctrl-error');
     error.hidden = true;
     idInputs[key] = input;
     validators[key] = () => {
-      const message = groupUserIdError(channelSelect.value, input.value.trim(), label);
+      const message = userIdError(channelSelect.value, input.value, label);
       field.classList.toggle('is-invalid', Boolean(message));
       error.hidden = !message;
       error.textContent = message;
@@ -2850,13 +3355,13 @@ function buildGroupUserForm(controls, reason) {
   add(labelField, 'span', '备注昵称', 'ctrl-label');
   const labelInput = add(labelField, 'input');
   labelInput.type = 'text';
-  labelInput.id = 'gur-label';
+  labelInput.id = prefix + '-label';
   labelInput.name = 'label';
   labelInput.maxLength = 40;
   labelInput.placeholder = '可选，最多 40 字';
   labelInput.disabled = Boolean(reason);
   if (reason) labelInput.title = reason;
-  add(labelField, 'span', '仅用于在列表中识别该成员。', 'ctrl-hint');
+  add(labelField, 'span', '仅用于在列表中识别该用户。', 'ctrl-hint');
   const labelError = add(labelField, 'span', undefined, 'ctrl-error');
   labelError.hidden = true;
   validators.label = () => {
@@ -2873,12 +3378,14 @@ function buildGroupUserForm(controls, reason) {
   const muteRow = add(muteField, 'span', undefined, 'ctrl-check');
   const muteBox = add(muteRow, 'input');
   muteBox.type = 'checkbox';
-  muteBox.id = 'gur-muted';
+  muteBox.id = prefix + '-muted';
   muteBox.name = 'muted';
   muteBox.disabled = Boolean(reason);
   if (reason) muteBox.title = reason;
-  add(muteRow, 'span', '群内完全屏蔽该用户');
-  add(muteField, 'span', '开启后忽略该成员在群内的全部消息，优先级高于下方各项权限。', 'ctrl-hint');
+  add(muteRow, 'span', isGroup ? '群内完全屏蔽该用户' : '私聊完全屏蔽该用户');
+  add(muteField, 'span', isGroup
+    ? '开启后忽略该用户在群内的全部消息，优先级高于下方各项权限。'
+    : '开启后忽略该用户的全部私聊消息，优先级高于下方各项权限。', 'ctrl-hint');
   muteBox.onchange = markDirty;
 
   const triFields = [
@@ -2923,7 +3430,7 @@ function buildGroupUserForm(controls, reason) {
     add(field, 'span', label, 'ctrl-label');
     const input = add(field, 'input');
     input.type = 'number';
-    input.id = 'gur-' + key;
+    input.id = prefix + '-' + key;
     input.name = key;
     input.min = String(min);
     input.max = String(max);
@@ -2948,7 +3455,7 @@ function buildGroupUserForm(controls, reason) {
   }
 
   const bar = add(form, 'div', undefined, 'ctrl-bar ctrl-span');
-  const save = add(bar, 'button', '保存成员规则', 'btn primary');
+  const save = add(bar, 'button', '保存规则', 'btn primary');
   save.type = 'submit';
   const clear = add(bar, 'button', '清空', 'btn');
   clear.type = 'button';
@@ -2959,14 +3466,19 @@ function buildGroupUserForm(controls, reason) {
     clear.title = reason;
   }
   const paintMode = () => {
-    save.textContent = editingKey ? '更新成员规则' : '保存成员规则';
+    save.textContent = editingKey
+      ? (isGroup ? '更新成员规则' : '更新个人规则')
+      : (isGroup ? '保存成员规则' : '保存个人规则');
     clear.textContent = editingKey ? '取消编辑' : '清空';
   };
 
-  form.fill = rule => {
-    editingKey = rule ? rule.channel + '/' + rule.group_id + '/' + rule.user_id : null;
+  form.editing = () => editingKey !== null;
+  form.load = rule => {
+    editingKey = !rule ? null : isGroup
+      ? permRuleKey(rule.channel, rule.group_id, rule.user_id)
+      : rule.channel + '/' + rule.user_id;
     channelSelect.value = rule?.channel ?? 'onebot';
-    idInputs.group_id.value = rule?.group_id ?? '';
+    if (isGroup) idInputs.group_id.value = stripGroupPrefix(rule?.group_id ?? '');
     idInputs.user_id.value = rule?.user_id ?? '';
     labelInput.value = rule?.label ?? '';
     muteBox.checked = Boolean(rule?.muted);
@@ -2977,46 +3489,43 @@ function buildGroupUserForm(controls, reason) {
     for (const [key] of limitFields) {
       limitInputs[key].value = rule?.[key] == null ? '' : String(rule[key]);
     }
-    if (quickSelect) quickSelect.value = '';
     clearErrors();
     paintMode();
+    markDirty();
+  };
+  form.prefill = values => {
+    editingKey = null;
+    if (values.channel) channelSelect.value = values.channel;
+    if (isGroup && values.group_id !== undefined) {
+      idInputs.group_id.value = stripGroupPrefix(values.group_id);
+    }
+    if (values.user_id !== undefined) idInputs.user_id.value = values.user_id;
+    if (values.label !== undefined) labelInput.value = String(values.label ?? '').slice(0, 40);
+    clearErrors();
+    paintMode();
+    markDirty();
   };
 
-  if (quickSelect) {
-    quickSelect.onchange = () => {
-      const member = quickSelect.value === '' ? null : members[Number(quickSelect.value)];
-      if (!member) return;
-      channelSelect.value = member.channel;
-      idInputs.group_id.value = stripGroupPrefix(member.group_id);
-      idInputs.user_id.value = member.user_id;
-      labelInput.value = (member.display_name ?? '').slice(0, 40);
-      editingKey = null;
-      clearErrors();
-      paintMode();
-      markDirty();
-    };
-  }
-
   clear.onclick = () => {
-    form.fill(null);
-    groupUserDirty = false;
+    form.load(null);
+    setDirty(false);
   };
 
   form.onsubmit = async event => {
     event.preventDefault();
-    if (groupUserBusy) return;
-    idInputs.group_id.value = stripGroupPrefix(idInputs.group_id.value);
+    if (permBusy) return;
+    if (isGroup) idInputs.group_id.value = stripGroupPrefix(idInputs.group_id.value);
     idInputs.user_id.value = idInputs.user_id.value.trim();
     const body = {
       channel: channelSelect.value,
-      group_id: validators.group_id(),
       user_id: validators.user_id(),
       label: validators.label(),
       muted: muteBox.checked
     };
+    if (isGroup) body.group_id = validators.group_id();
     let valid = true;
     for (const key of ['group_id', 'user_id', 'label']) {
-      if (body[key] === null) valid = false;
+      if (key in body && body[key] === null) valid = false;
     }
     for (const [key] of triFields) body[key] = triState[key];
     for (const [key] of limitFields) {
@@ -3025,47 +3534,223 @@ function buildGroupUserForm(controls, reason) {
       body[key] = value ?? null;
     }
     if (!valid) {
-      groupUserFeedback = {tone:'bad', title:'保存失败', message:'表单存在非法输入，请修正后重试。'};
-      if (groupUserParts) renderGroupUserBanner(groupUserParts.bannerHost);
+      permFeedback = {tone:'bad', title:'保存失败', message:'表单存在非法输入，请修正后重试。'};
+      if (permParts) permRenderBanner(permParts.bannerHost);
       return;
     }
     save.disabled = true;
-    const done = await groupUserWrite('PUT', 'bot-controls/group-users', body,
-      editingKey ? '已更新成员规则' : '已新增成员规则');
+    const done = await permWrite('PUT', permRuleEndpoint(scope), body, editingKey
+      ? (isGroup ? '已更新群成员规则' : '已更新个人规则')
+      : (isGroup ? '已新增群成员规则' : '已新增个人规则'));
     save.disabled = Boolean(reason);
     if (done === null) return;
-    if (done) groupUserDirty = false;
-    groupUserRefresh();
+    if (done) setDirty(false);
+    permRefresh();
   };
   return form;
 }
 
-function buildGroupUserPanel() {
-  const node = panel(document.createDocumentFragment(), '群内成员单独权限控制', 'panel',
-    '针对指定群内的单个成员单独屏蔽、放行/限制生图、联网、定时任务与独立限额，立即生效');
-  const body = add(node, 'div', undefined, 'gur-body');
+function buildPermPanel() {
+  const node = panel(document.createDocumentFragment(), '成员与个人权限控制', 'panel',
+    '按群或按个人集中管理 QQ 号权限：屏蔽、生图、联网、定时任务与独立限额，保存后立即生效');
+  const body = add(node, 'div', undefined, 'gur-body mp-body');
   const bannerHost = add(body, 'div', undefined, 'ctrl-feedback');
   const noteHost = add(body, 'div');
-  const blockA = add(body, 'div', undefined, 'gur-block');
-  add(blockA, 'h4', '已配置规则');
-  const listHost = add(blockA, 'div', undefined, 'gur-list');
-  const blockB = add(body, 'div', undefined, 'gur-block');
-  add(blockB, 'h4', '新增 / 编辑成员规则');
-  const formHost = add(blockB, 'div');
-  return {node, bannerHost, noteHost, listHost, formHost};
+  const statsHost = add(body, 'div', undefined, 'mp-stats');
+  const nav = add(body, 'div', undefined, 'mp-nav');
+  const tabGroup = add(nav, 'div', undefined, 'ctrl-segments mp-tabs');
+  tabGroup.setAttribute('role', 'group');
+  tabGroup.setAttribute('aria-label', '权限分类');
+  const tabs = {};
+  for (const [key, text, hint] of [['group', '按群', '群 → QQ 号'], ['private', '按个人', '个人 → QQ 号']]) {
+    const button = add(tabGroup, 'button');
+    button.type = 'button';
+    add(button, 'span', text, 'mp-tab-text');
+    add(button, 'span', hint, 'mp-tab-hint');
+    button.onclick = () => { permState.tab = key; permPaintAll(); };
+    tabs[key] = button;
+  }
+  const channelGroup = add(nav, 'div', undefined, 'mp-channels');
+  channelGroup.setAttribute('role', 'group');
+  channelGroup.setAttribute('aria-label', '渠道筛选');
+  const channelButtons = {};
+  for (const [value, text] of permChannelChoices) {
+    const button = add(channelGroup, 'button', text, 'mp-channel');
+    button.type = 'button';
+    button.onclick = () => {
+      permState.channel = value;
+      permState.groupKey = '';
+      permState.person = null;
+      permPaintAll();
+    };
+    channelButtons[value] = button;
+  }
+  add(body, 'p',
+    'QQ 小号管理员也可以直接在私聊中用 /grouprule、/groupjob 或自然语言配置群规则与群定时任务。',
+    'mp-tip');
+
+  const groupSection = add(body, 'div', undefined, 'mp-section');
+  const groupDirBlock = add(groupSection, 'div', undefined, 'gur-block');
+  add(groupDirBlock, 'h4', '① 选择群');
+  const inputs = {};
+  inputs.group = permSearchBar(groupDirBlock, {
+    label: '搜索群号', placeholder: '输入群号筛选群（支持直接输入新群号）',
+    value: permState.groupQuery,
+    onInput: value => { permState.groupQuery = value; permPaintGroups(permParts.groupStripHost, permData); }
+  });
+  const groupStripHost = add(groupDirBlock, 'div', undefined, 'mp-strip');
+  const memberBlock = add(groupSection, 'div', undefined, 'gur-block');
+  add(memberBlock, 'h4', '② 群成员 QQ 号快捷搜索与填充');
+  inputs.member = permSearchBar(memberBlock, {
+    label: '搜索群成员 QQ 号或昵称',
+    placeholder: '输入 QQ 号或昵称快捷搜索成员（支持直接输入新 QQ 号）',
+    value: permState.memberQuery,
+    onInput: value => {
+      permState.memberQuery = value;
+      permPaintMembers(permParts.memberHost, permData);
+      permPaintGroupRules(permParts.groupListHost, permData, controlsBlockReason(permData));
+    }
+  });
+  const memberHost = add(memberBlock, 'div', undefined, 'mp-strip');
+  const groupListBlock = add(groupSection, 'div', undefined, 'gur-block');
+  add(groupListBlock, 'h4', '已配置群成员规则');
+  const groupListHost = add(groupListBlock, 'div', undefined, 'mp-strip');
+  const groupFormBlock = add(groupSection, 'div', undefined, 'gur-block');
+  add(groupFormBlock, 'h4', '新增 / 编辑群成员规则');
+  const groupFormHost = add(groupFormBlock, 'div');
+
+  const privateSection = add(body, 'div', undefined, 'mp-section');
+  const personBlock = add(privateSection, 'div', undefined, 'gur-block');
+  add(personBlock, 'h4', '① 个人 QQ 号快捷搜索');
+  inputs.person = permSearchBar(personBlock, {
+    label: '搜索个人 QQ 号或昵称',
+    placeholder: '输入 QQ 号或昵称快捷搜索个人（私聊与跨群规则一站管理）',
+    value: permState.personQuery,
+    onInput: value => {
+      permState.personQuery = value;
+      permPaintPersons(permParts.personHost, permData);
+      permPaintPrivateRules(permParts.privateListHost, permData, controlsBlockReason(permData));
+      permPaintCrossGroup(permParts.crossHost, permData, controlsBlockReason(permData));
+    }
+  });
+  const personHost = add(personBlock, 'div', undefined, 'mp-strip');
+  const privateListBlock = add(privateSection, 'div', undefined, 'gur-block');
+  add(privateListBlock, 'h4', '已配置个人（私聊）规则');
+  const privateListHost = add(privateListBlock, 'div', undefined, 'mp-strip');
+  const privateFormBlock = add(privateSection, 'div', undefined, 'gur-block');
+  add(privateFormBlock, 'h4', '新增 / 编辑个人（私聊）规则');
+  const privateFormHost = add(privateFormBlock, 'div');
+  const crossBlock = add(privateSection, 'div', undefined, 'gur-block');
+  add(crossBlock, 'h4', '跨群规则关联');
+  const crossHost = add(crossBlock, 'div', undefined, 'mp-strip');
+
+  return {
+    node, bannerHost, noteHost, statsHost, tabs, channelButtons, inputs,
+    groupSection, privateSection, groupStripHost, memberHost, groupListHost, groupFormHost,
+    personHost, privateListHost, privateFormHost, crossHost
+  };
 }
-function renderGroupUserPanel(parent, controls) {
-  const parts = groupUserParts || (groupUserParts = buildGroupUserPanel());
-  if (controls) controlsState = controls;
+function permSyncInputs() {
+  if (!permParts) return;
+  const values = {
+    group: permState.groupQuery, member: permState.memberQuery, person: permState.personQuery
+  };
+  for (const [key, field] of Object.entries(permParts.inputs)) {
+    field.input.value = values[key];
+    field.clear.hidden = !values[key];
+  }
+}
+function permPaintAll() {
+  if (!permParts) return;
+  const controls = permData;
   const reason = controlsBlockReason(controls);
+  permPaintStats(permParts.statsHost, controls);
+  for (const [key, button] of Object.entries(permParts.tabs)) {
+    button.setAttribute('aria-pressed', String(permState.tab === key));
+  }
+  for (const [value, button] of Object.entries(permParts.channelButtons)) {
+    button.setAttribute('aria-pressed', String(permState.channel === value));
+  }
+  permParts.groupSection.hidden = permState.tab !== 'group';
+  permParts.privateSection.hidden = permState.tab !== 'private';
+  if (!permGroupDirty || !permGroupFormNode) permGroupFormNode = buildPermRuleForm('group', reason);
+  if (!permPrivateDirty || !permPrivateFormNode) {
+    permPrivateFormNode = buildPermRuleForm('private', reason);
+  }
+  permParts.groupFormHost.replaceChildren(permGroupFormNode);
+  permParts.privateFormHost.replaceChildren(permPrivateFormNode);
+  permPaintGroups(permParts.groupStripHost, controls);
+  permPaintMembers(permParts.memberHost, controls);
+  permPaintGroupRules(permParts.groupListHost, controls, reason);
+  permPaintPersons(permParts.personHost, controls);
+  permPaintPrivateRules(permParts.privateListHost, controls, reason);
+  permPaintCrossGroup(permParts.crossHost, controls, reason);
+}
+function permApplyPending() {
+  const target = permPending;
+  if (!target || !permParts) return;
+  permPending = null;
+  const isGroup = target.scope === 'group';
+  permState.tab = target.scope;
+  permState.channel = target.channel;
+  permState.groupQuery = '';
+  permState.groupKey = isGroup ? permGroupKey(target.channel, target.group_id) : '';
+  permState.memberQuery = isGroup ? target.user_id : '';
+  permState.personQuery = isGroup ? '' : target.user_id;
+  permState.person = isGroup ? null : {channel: target.channel, user_id: target.user_id};
+  permSyncInputs();
+  permPaintAll();
+  if (isGroup && !target.user_id) {
+    permGroupFormNode?.prefill({
+      channel: target.channel, group_id: target.group_id, user_id: '', label: ''
+    });
+    permScrollTo(permParts.node);
+    return;
+  }
+  const existing = isGroup
+    ? permFindGroupRule(permData, target.channel, target.group_id, target.user_id)
+    : permFindPrivateRule(permData, target.channel, target.user_id);
+  const form = isGroup ? permGroupFormNode : permPrivateFormNode;
+  if (existing) form?.load(existing);
+  else form?.prefill(isGroup
+    ? {channel: target.channel, group_id: target.group_id, user_id: target.user_id, label: target.label}
+    : {channel: target.channel, user_id: target.user_id, label: target.label});
+  permScrollTo(form ?? permParts.node);
+}
+function renderPermPanel(parent, controls) {
+  const parts = permParts || (permParts = buildPermPanel());
+  if (controls) controlsState = controls;
+  permData = controls ?? controlsState ?? null;
+  const reason = controlsBlockReason(permData);
   parts.noteHost.replaceChildren();
   if (reason) add(parts.noteHost, 'p', reason, 'ctrl-note');
-  renderGroupUserBanner(parts.bannerHost);
-  renderGroupUserList(parts.listHost, controls, reason);
-  if (!groupUserDirty || !groupUserFormNode) groupUserFormNode = buildGroupUserForm(controls, reason);
-  parts.formHost.replaceChildren(groupUserFormNode);
+  permRenderBanner(parts.bannerHost);
+  permPaintAll();
   parent.append(parts.node);
+  if (permPending) permApplyPending();
 }
+window.__xclawOpenPermissionRule = payload => {
+  try {
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const scope = data.scope === 'private' ? 'private' : 'group';
+    const channel = permChannels.includes(data.channel) ? data.channel : 'onebot';
+    const userId = String(data.user_id ?? '').trim();
+    const groupId = stripGroupPrefix(String(data.group_id ?? ''));
+    const label = String(data.label ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (scope === 'private') {
+      if (!permIdValid(channel, userId)) return false;
+    } else {
+      if (!permIdValid(channel, groupId)) return false;
+      if (userId && !permIdValid(channel, userId)) return false;
+    }
+    permPending = {scope, channel, group_id: groupId, user_id: userId, label};
+    if (current === 'bots' && permParts) permApplyPending();
+    else if (current !== 'bots') selectView('bots');
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 function botCard(parent, bot, allBots, controls) {
   const {runtime:r, sessions:s, messages:m, traces:t} = bot;
@@ -3227,7 +3912,7 @@ function renderBots(parent, payload) {
     sub:'累计成本 ' + usd(s.traces.cost_usd_total) + ' · 未归属链路 ' +
       num(s.unattributed_traces_24h)});
   renderControlsPanel(parent, controls);
-  renderGroupUserPanel(parent, controls);
+  renderPermPanel(parent, controls);
   comparison(panel(parent,'运行与活动对比','panel','全部会话 ID 已脱敏展示'),data.bots);
   const charts = add(parent,'div',undefined,'grid');
   const chartLeft = add(charts,'div',undefined,'span-6 stack');

@@ -38,7 +38,12 @@ from xclaw.config import (
 from xclaw.llm.image_gen import MAX_IMAGE_EDIT_BYTES, ImageTimeoutError, edit_image_bytes
 from xclaw.llm.vision import _MAX_IMAGE_BYTES, analyze_image
 from xclaw.models import DocumentRecord
-from xclaw.observability.controls import BotControlsPolicy, load_bot_controls
+from xclaw.observability.controls import (
+    BotControlsPolicy,
+    GroupUserRule,
+    PrivateUserRule,
+    load_bot_controls,
+)
 from xclaw.observability.runtime import BotRuntimeReporter, classify_channel
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_chat_artifact
 from xclaw.pipeline.ingest import (
@@ -791,7 +796,11 @@ class _SlidingWindow:
 
 _PAUSED_MESSAGE = "当前通道已在控制台暂停响应，请在看板恢复后再试。"
 _MEDIA_ADMIN_MESSAGE = "图片与文件生成当前仅限管理员使用。"
-_GROUP_MEDIA_RESTRICTED_MESSAGE = "当前群内已限制你的生图/文件生成权限。"
+
+
+def _restricted_message(rule: GroupUserRule | PrivateUserRule, permission: str) -> str:
+    scope = "私聊" if isinstance(rule, PrivateUserRule) else "群内"
+    return f"当前{scope}已限制你的{permission}权限。"
 
 
 class AssistantService:
@@ -1064,7 +1073,7 @@ class AssistantService:
     ) -> bool:
         if self._is_controls_admin(sender_open_id):
             return True
-        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        rule = policy.find_user_rule(chat_id, sender_open_id)
         if rule is not None and rule.allow_media is not None:
             return rule.allow_media
         return not policy.media_admin_only
@@ -1091,7 +1100,7 @@ class AssistantService:
         policy = policy if policy is not None else self._current_policy()
         channel = classify_channel(chat_id)
         admin = self._is_controls_admin(sender_open_id)
-        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        rule = policy.find_user_rule(chat_id, sender_open_id)
         if rule is not None and rule.muted and not admin:
             return False
         if channel in policy.paused_channels:
@@ -1122,9 +1131,13 @@ class AssistantService:
     ) -> bool:
         if self._is_controls_admin(sender_open_id):
             return True
-        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        rule = policy.find_user_rule(chat_id, sender_open_id)
         override = rule.chat_rate_limit_per_hour if rule is not None else None
-        key = self._quota_key(chat_id, sender_open_id, group_override=override is not None)
+        key = (
+            (f"{classify_channel(chat_id)}:private", sender_open_id.strip())
+            if isinstance(rule, PrivateUserRule) and override is not None
+            else self._quota_key(chat_id, sender_open_id, group_override=override is not None)
+        )
         limit = policy.chat_rate_limit_per_hour if override is None else override
         if self._chat_quota.allow_and_count(key, limit):
             return True
@@ -1138,9 +1151,13 @@ class AssistantService:
     ) -> AbstractContextManager[None]:
         if self._is_controls_admin(sender_open_id):
             return nullcontext()
-        rule = policy.find_group_user_rule(chat_id, sender_open_id)
+        rule = policy.find_user_rule(chat_id, sender_open_id)
         override = rule.media_daily_limit if rule is not None else None
-        key = self._quota_key(chat_id, sender_open_id, group_override=override is not None)
+        key = (
+            (f"{classify_channel(chat_id)}:private", sender_open_id.strip())
+            if isinstance(rule, PrivateUserRule) and override is not None
+            else self._quota_key(chat_id, sender_open_id, group_override=override is not None)
+        )
         limit = policy.media_daily_limit if override is None else override
         return self._daily_media_quota.reserve(key, limit)
 
@@ -1348,9 +1365,9 @@ class AssistantService:
             return intercepted
         edit_prompt = _extract_image_edit_prompt(prompt)
         if edit_prompt and not self._is_media_allowed(chat_id, sender_open_id, policy):
-            rule = policy.find_group_user_rule(chat_id, sender_open_id)
+            rule = policy.find_user_rule(chat_id, sender_open_id)
             await self._send_text(
-                message_id, _GROUP_MEDIA_RESTRICTED_MESSAGE
+                message_id, _restricted_message(rule, "生图/文件生成")
                 if rule is not None and rule.allow_media is False else _MEDIA_ADMIN_MESSAGE,
             )
             return True
@@ -1507,10 +1524,10 @@ class AssistantService:
             return intercepted
         rule = (
             None if self._is_controls_admin(sender_open_id)
-            else policy.find_group_user_rule(chat_id, sender_open_id)
+            else policy.find_user_rule(chat_id, sender_open_id)
         )
         if cmd in _JOB_COMMANDS and rule is not None and rule.allow_watchlist is False:
-            await self._send_text(message_id, "当前群内已限制你的定时任务权限。")
+            await self._send_text(message_id, _restricted_message(rule, "定时任务"))
             return True
         is_admin = self._is_admin(sender_open_id)
         ingest_link = bool(
@@ -1520,12 +1537,12 @@ class AssistantService:
             rule is not None and rule.allow_web_tools is False
             and (cmd in {"/web", "/ingest"} or ingest_link)
         ):
-            await self._send_text(message_id, "当前群内已限制你的联网工具权限。")
+            await self._send_text(message_id, _restricted_message(rule, "联网工具"))
             return True
         image_edit = cmd.lower() in _IMAGE_EDIT_COMMANDS
         if image_edit and not self._is_media_allowed(chat_id, sender_open_id, policy):
             await self._send_text(
-                message_id, _GROUP_MEDIA_RESTRICTED_MESSAGE
+                message_id, _restricted_message(rule, "生图/文件生成")
                 if rule is not None and rule.allow_media is False else _MEDIA_ADMIN_MESSAGE,
             )
             return True
@@ -1981,7 +1998,7 @@ class AssistantService:
     async def _deliver_command_card(
         self, chat_id: str, message_id: str, card: dict[str, Any]
     ) -> None:
-        if chat_id and not self._prefer_passive_replies:
+        if chat_id and (not self._prefer_passive_replies or not message_id):
             await asyncio.to_thread(self._send_card, chat_id, card)
             self._record_reply()
         else:
@@ -2209,7 +2226,7 @@ class AssistantService:
         behavior = self._behavior
         rule = (
             None if self._is_controls_admin(sender_open_id)
-            else policy.find_group_user_rule(chat_id, sender_open_id)
+            else policy.find_user_rule(chat_id, sender_open_id)
         )
         web_allowed = behavior.enable_web_tools and (
             rule is None or rule.allow_web_tools is not False

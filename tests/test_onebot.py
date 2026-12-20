@@ -22,7 +22,12 @@ from xclaw import cli
 from xclaw.channels import core, feishu, onebot
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.image_gen import GeneratedImage
-from xclaw.observability.controls import BotControlsPolicy, save_bot_controls
+from xclaw.observability.controls import (
+    BotControlsPolicy,
+    GroupUserRule,
+    load_bot_controls,
+    save_bot_controls,
+)
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, MAX_ARTIFACT_BYTES
 from xclaw.storage.db import Database
@@ -199,7 +204,7 @@ async def test_onebot_mode_switch_keeps_inflight_message_behavior(workspace, wir
     assert not full.image_prompt_with_caption and casual.image_prompt_with_caption
 
 
-async def test_casual_chat_uses_only_media_tools(workspace, wire):
+async def test_casual_chat_uses_media_and_scoped_management_tools(workspace, wire):
     db, settings, _ = workspace
     messenger, socket = wire
     settings.onebot_admin_user_ids = str(USER)
@@ -215,7 +220,8 @@ async def test_casual_chat_uses_only_media_tools(workspace, wire):
         "generate_image", "edit_image", "generate_file", "get_group_members",
     }
     assert {tool["function"]["name"] for tool in router.requests[1][1]["tools"]} == {
-        "generate_image", "edit_image", "generate_file",
+        "generate_image", "edit_image", "generate_file", "list_onebot_groups",
+        "list_onebot_group_members", "manage_onebot_group_rules", "manage_onebot_group_jobs",
     }
     prompt = messages[0]["content"]
     for guidance in ("像朋友", "简短直接", "一到三句", "Markdown 标题", "Unicode", "[[at:me]]"):
@@ -1121,3 +1127,224 @@ def test_cli_serve_onebot_forwards_options(workspace, monkeypatch):
     result = CliRunner().invoke(cli.app, ["serve-onebot", "--with-heartbeat", "--interval", "7"])
     assert result.exit_code == 0
     run.assert_called_once_with(settings, db, vault, with_heartbeat=True, interval_minutes=7)
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_onebot_admin_private_rule_commands(workspace, wire, mode):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    settings.onebot_admin_user_ids = "10001"
+    settings.onebot_allowed_groups = "12345,12346"
+    messenger, socket = wire
+    router = ScriptedRouter([])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    counter = 0
+
+    async def command(body, *, user=10001, group=None):
+        nonlocal counter
+        counter += 1
+        if group:
+            body = f"[CQ:at,qq={BOT}] {body}"
+        assert await service.handle_event(message(counter, body, user=user, group=group))
+        return replies(socket)[-1]
+
+    assert "/grouprule" in await command("/grule")
+    assert await command("/grouprule list", user=10002) == "该操作仅限 QQ 小号管理员私聊执行。"
+    assert await command("/grule list", group=12345) == "请私聊机器人执行群规则管理命令。"
+    assert "已保存" in await command(
+        '/grouprule set 12345 10002 mute=1 media=deny web=off jobs=allow '
+        'rate=5 media_limit=2 label="测试 用户"'
+    )
+    assert "已保存" in await command("/grule set 12345 10002 mute=false media=default")
+    [rule] = load_bot_controls(db).group_user_rules
+    assert rule.label == "测试 用户" and not rule.muted and rule.allow_media is None
+    assert rule.allow_web_tools is False and rule.allow_watchlist is True
+    assert rule.chat_rate_limit_per_hour == 5 and rule.media_daily_limit == 2
+    assert "10002" in await command("/grule list 12345")
+    assert "10002" not in await command("/grule list 12346")
+    assert "参数无效" in await command("/grule set 12345 10002 rate=501")
+    assert "无效" in await command("/grule set 12345 10002 media=bogus")
+    assert load_bot_controls(db).group_user_rules == [rule]
+
+    assert "已保存" in await command("/grule user set 10002 mute=on jobs=deny rate=0")
+    assert "已保存" in await command("/grule user set 10002 web=deny mute=off")
+    [private] = load_bot_controls(db).private_user_rules
+    assert not private.muted and private.chat_rate_limit_per_hour == 0
+    assert private.allow_watchlist is private.allow_web_tools is False
+    assert "10002" in await command("/grule user list")
+    summary = await command("/grule list")
+    assert "12345" in summary and "私聊用户规则共 1 条" in summary
+    assert "12346" in await command("/grule allow list")
+    assert "12347" in await command("/grule allow add 12347")
+    assert load_bot_controls(db).onebot_allowed_groups == ["12345", "12346", "12347"]
+    assert "12346" not in await command("/grule allow remove 12346")
+    assert load_bot_controls(db).onebot_allowed_groups == ["12345", "12347"]
+    assert "已删除" in await command("/grule user del 10002")
+    assert "已删除" in await command("/grule rm 12345 10002")
+    assert "未找到" in await command("/grule delete 12345 10002")
+    assert not load_bot_controls(db).group_user_rules
+    assert not load_bot_controls(db).private_user_rules
+    assert not await service.handle_event(message(counter, "/grule allow add 55555", user=10001))
+    assert "55555" not in load_bot_controls(db).onebot_allowed_groups
+    assert not router.requests
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_onebot_admin_private_group_job_commands_and_delivery(workspace, wire, mode):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    settings.onebot_admin_user_ids = "10001"
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger, router=ScriptedRouter([]))
+    counter = 0
+
+    async def command(body, *, user=10001, group=None):
+        nonlocal counter
+        counter += 1
+        if group:
+            body = f"[CQ:at,qq={BOT}] {body}"
+        assert await service.handle_event(message(counter, body, user=user, group=group))
+        return replies(socket)[-1]
+
+    assert "/groupjob" in await command("/gjob help")
+    assert await command("/groupjob list", user=10002) == "该操作仅限 QQ 小号管理员私聊执行。"
+    assert await command("/gjob list", group=12345) == "请私聊机器人执行群任务管理命令。"
+    assert "已创建" in await command("/groupjob remind 12345 09:00 开会提醒")
+    assert "已创建" in await command("/gjob watch 12346 MON 09:00 项目更新")
+    [reminder, watch] = db.list_watch_jobs()
+    assert (reminder["chat_id"], reminder["kind"], reminder["created_by"]) == (
+        "onebot:group:12345", "reminder", "10001",
+    )
+    assert watch["chat_id"] == "onebot:group:12346" and watch["schedule_kind"] == "weekly"
+    assert "开会提醒" in await command("/gjob list")
+    assert "项目更新" not in await command("/gjob list 12345")
+    job_id = reminder["id"]
+    assert "未找到" in await command(f"/gjob pause 12346 {job_id}")
+    assert "已暂停" in await command(f"/gjob pause 12345 {job_id}")
+    assert not db.get_watch_job(job_id)["enabled"]
+    assert "已恢复" in await command(f"/gjob resume 12345 {job_id}")
+    assert db.get_watch_job(job_id)["enabled"]
+    assert "目标群" in await command(f"/gjob run 12345 {job_id}")
+    await service.drain()
+    group_sends = [params for action, params in socket.requests if action == "send_group_msg"]
+    assert group_sends[-1]["group_id"] == 12345
+    assert "开会提醒" in str(group_sends[-1]["message"])
+    assert "已删除" in await command(f"/gjob del 12345 {job_id}")
+    assert "已删除" in await command(f"/gjob delete 12346 {watch['id']}")
+    assert not db.list_watch_jobs(include_disabled=True)
+    assert "参数无效" in await command("/gjob remind 1234 09:00 test")
+    assert service._watch_chat_enabled("onebot:group:12345")
+    assert service._watch_chat_enabled("onebot:private:10001") is (mode == "full")
+    assert not service._watch_chat_enabled("qq:group:12345")
+
+    now = datetime.now(UTC)
+    due = (now - timedelta(minutes=1)).isoformat()
+    scheduled = db.create_watch_job(
+        chat_id="onebot:group:12345", kind="reminder", title="scheduled",
+        query_or_message="scheduled", schedule_kind="once", schedule_value=due, next_run_at=due,
+    )
+    assert await service._service._watch_scheduler.tick(now=now) == 1
+    assert not db.get_watch_job(scheduled["id"])["enabled"]
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_onebot_admin_tools_registration_lookup_and_execution(workspace, wire, mode):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    settings.onebot_admin_user_ids = "10001"
+    settings.onebot_allowed_groups = "12347"
+    messenger, socket = wire
+    db.set_qq_group_member_name("onebot:12345", "10002", "张三")
+    save_bot_controls(db, BotControlsPolicy(group_user_rules=[
+        GroupUserRule(group_id="12348", user_id="10003"),
+    ]))
+    socket.respond = lambda action, params: {
+        "get_group_list": [{"group_id": 12345, "group_name": "项目组"}],
+        "get_group_member_list": [{"user_id": 10002, "nickname": "QQ 昵称", "card": "群名片"}],
+    }.get(action, {})
+    router = ScriptedRouter([
+        call_chunks("list_onebot_groups", '{"query":"项目"}', "groups"),
+        call_chunks("list_onebot_group_members", '{"group_id":"12345","query":"张三"}', "members"),
+        call_chunks("manage_onebot_group_rules", json.dumps({
+            "action": "upsert_group_user", "group_id": "12345", "user_id": "10002",
+            "allow_media": False, "chat_rate_limit_per_hour": 5,
+        }), "rule"),
+        [choice({"content": "已配置。"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    admin_tools = {
+        "list_onebot_groups", "list_onebot_group_members",
+        "manage_onebot_group_rules", "manage_onebot_group_jobs",
+    }
+    for chat, user, allowed in (
+        ("onebot:private:10001", "10001", True),
+        ("onebot:private:10002", "10002", False),
+        ("onebot:group:12345", "10001", False), ("qq:private:10001", "10001", False),
+    ):
+        registry = ToolRegistry()
+        service._register_tools(registry, chat, user)
+        names = {tool["function"]["name"] for tool in registry.schemas()}
+        assert names & admin_tools == (admin_tools if allowed else set())
+        assert ("QQ 小号管理员" in service._group_prompt_context(chat, user)) is allowed
+
+    assert await service.handle_event(message(1, "把项目组张三禁掉生图，限流 5 次", user=10001))
+    assert {tool["function"]["name"] for tool in router.requests[0][1]["tools"]} >= admin_tools
+    [rule] = [rule for rule in load_bot_controls(db).group_user_rules if rule.group_id == "12345"]
+    assert rule.allow_media is False and rule.chat_rate_limit_per_hour == 5
+    results = [
+        json.loads(entry["content"]) for entry in router.requests[-1][0] if entry["role"] == "tool"
+    ]
+    assert all(result["ok"] for result in results)
+    assert results[0]["result"]["groups"][0]["group_name"] == "项目组"
+    assert results[1]["result"]["members"][0]["user_id"] == "10002"
+
+    registry = ToolRegistry()
+    service._register_tools(registry, "onebot:private:10001", "10001")
+
+    async def call(tool, **args):
+        result = await registry.call(tool, args)
+        assert result["ok"], result
+        return result["result"]
+
+    socket.failed_actions.update({"get_group_list", "get_group_member_list"})
+    groups = await call("list_onebot_groups")
+    assert groups["source"] == "local_cache"
+    assert {g["group_id"] for g in groups["groups"]} == {"12345", "12347", "12348"}
+    members = await call("list_onebot_group_members", group_id="12345", query="张三", refresh=True)
+    assert members["source"] == "local_cache" and members["members"][0]["alias"] == "张三"
+    rules_tool = "manage_onebot_group_rules"
+    await call(rules_tool, action="upsert_group_user", group_id="12345",
+               user_id="10002", allow_media=None)
+    await call(rules_tool, action="upsert_private_user", user_id="10002", allow_web_tools=False)
+    payload = await call(rules_tool, action="list")
+    assert payload["private_user_rules"][0]["allow_web_tools"] is False
+    assert payload["group_user_rules"][-1]["chat_rate_limit_per_hour"] == 5
+    assert payload["group_user_rules"][-1]["allow_media"] is None
+    await call(rules_tool, action="allow_group_add", group_id="12349")
+    await call(rules_tool, action="allow_group_remove", group_id="12347")
+    assert load_bot_controls(db).onebot_allowed_groups == ["12349"]
+    await call(rules_tool, action="delete_group_user", group_id="12345", user_id="10002")
+    await call(rules_tool, action="delete_private_user", user_id="10002")
+    assert not load_bot_controls(db).private_user_rules
+
+    jobs_tool = "manage_onebot_group_jobs"
+    job = await call(jobs_tool, action="create_reminder", group_id="12345",
+                     schedule_kind="daily", schedule_value="09:00", query_or_message="LLM 提醒")
+    watch = await call(jobs_tool, action="create_watch", group_id="12345",
+                       schedule_kind="weekly", schedule_value="MON 12:00", query_or_message="新闻")
+    assert db.get_watch_job(job["id"])["created_by"] == "10001"
+    assert len((await call(jobs_tool, action="list"))["jobs"]) == 2
+    assert not (await registry.call(jobs_tool, {
+        "action": "delete", "group_id": "12346", "job_id": job["id"],
+    }))["ok"]
+    await call(jobs_tool, action="pause", group_id="12345", job_id=job["id"])
+    assert not db.get_watch_job(job["id"])["enabled"]
+    await call(jobs_tool, action="resume", group_id="12345", job_id=job["id"])
+    await call(jobs_tool, action="run", group_id="12345", job_id=job["id"])
+    await service.drain()
+    assert any(action == "send_group_msg" and params["group_id"] == 12345
+               for action, params in socket.requests)
+    for job_id in (job["id"], watch["id"]):
+        await call(jobs_tool, action="delete", group_id="12345", job_id=job_id)
+    assert not db.list_watch_jobs(include_disabled=True)
+    assert not (await registry.call(jobs_tool, {"action": "list", "group_id": "bad"}))["ok"]

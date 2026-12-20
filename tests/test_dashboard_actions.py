@@ -344,10 +344,10 @@ def test_known_group_members_are_read_only_recent_normalized_suggestions(workspa
                 ("onebot:54321", "98765", "", "Observed", "2026-01-03T00:00:00Z"),
                 ("qq:group:abc", "user-1", "QQ member", "", "2026-01-02T00:00:00Z"),
                 ("def", "user-2", "Native QQ", "", "2026-01-01T00:00:00Z"),
-                *(("archive", f"user-{i:03}", "", "", "2025-12-01T00:00:00Z") for i in range(100)),
+                *(("archive", f"user-{i:03}", "", "", "2025-12-01T00:00:00Z") for i in range(320)),
             ])
         members = suggestions()
-        assert len(members) == 100
+        assert len(members) == 300
         assert members[:4] == [
             {"channel": "onebot", "group_id": "12345", "user_id": "67890", "display_name": "Alias"},
             {
@@ -1379,3 +1379,99 @@ async def test_resume_can_omit_signal_handling(workspace, monkeypatch):
         "previous-run", handle_signals=False,
     )
     assert result.run_id == "previous-run"
+
+
+def test_private_users_api_capacity_and_redacted_audit(workspace):
+    settings, db = workspace
+    path = "/api/bot-controls/private-users"
+    user, label = "98765432198", "私人备注"
+    with dashboard(settings, db) as client:
+        body = {"user_id": f"onebot:private:{user}", "label": label, "muted": True}
+        response = client.put(path, json=body)
+        assert response.is_success and response.json()["ok"]
+        [rule] = response.json()["effective"]["private_user_rules"]
+        assert rule["user_id"] == user and rule["muted"]
+        assert client.put(path, json={"user_id": user, "allow_web_tools": False}).is_success
+        assert not load_bot_controls(db).private_user_rules[0].muted
+        assert client.put(path, json={"user_id": "bad"}).status_code == 422
+        assert client.delete(f"{path}/onebot/bad").status_code == 422
+        assert client.delete(f"{path}/qq/{user}").status_code == 404
+        assert client.delete(f"{path}/onebot/onebot:private:{user}").is_success
+        assert client.delete(f"{path}/onebot/{user}").status_code == 404
+        audit = client.get("/api/actions").json()["recent_audit"]
+        assert [
+            (row["action_id"], row["details"]["private_user_rule_count"]) for row in audit
+        ] == [
+            ("delete_private_user_rule", 0), ("upsert_private_user_rule", 1),
+            ("upsert_private_user_rule", 1),
+        ]
+        assert user not in audit_path(settings).read_text()
+        assert label not in audit_path(settings).read_text()
+
+        rules = [{"user_id": str(uid)} for uid in range(10000, 10199)]
+        assert client.put("/api/bot-controls", json={"private_user_rules": rules}).is_success
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(
+                lambda uid: client.put(path, json={"user_id": uid}).status_code, ("10199", "10200"),
+            ))
+        assert sorted(statuses) == [200, 422]
+        assert len(load_bot_controls(db).private_user_rules) == 200
+        assert client.put(path, json={**rules[0], "muted": True}).is_success
+
+
+def test_structured_directory_aggregation_and_sorting(workspace):
+    settings, db = workspace
+    settings.onebot_allowed_groups = "99999"
+    settings.onebot_allowed_users = "88888"
+    with db.connect() as conn:
+        conn.executemany("""
+            INSERT INTO qq_group_members
+                (group_openid, member_openid, display_name, observed_name, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, [
+            ("onebot:12345", "67890", "Old", "", "2026-01-01T00:00:00Z"),
+            ("onebot:group:12346", "67890", "", "Latest", "2026-01-02T00:00:00Z"),
+            ("onebot:12345", "67891", "Peer", "", "2026-01-03T00:00:00Z"),
+            ("qq:group:12345", "67890", "Other channel", "", "2026-01-04T00:00:00Z"),
+        ])
+        conn.executemany("""
+            INSERT INTO chat_messages (chat_id, role, content, created_at)
+            VALUES (?, 'user', 'message', ?)
+        """, [
+            ("onebot:private:67890", "2026-01-06T00:00:00Z"),
+            ("qq:private:uid_123", "2026-01-07T00:00:00Z"),
+            ("onebot:group:12347", "2026-01-05T00:00:00Z"),
+            ("oc_feishu", "2026-01-05T00:00:00Z"),
+        ])
+    with dashboard(settings, db) as client:
+        payload = client.put("/api/bot-controls", json={
+            "group_user_rules": [
+                {"group_id": "12345", "user_id": "67890"},
+                {"group_id": "12348", "user_id": "67890"},
+            ],
+            "private_user_rules": [{"user_id": "77777", "label": "Private rule"}],
+        }).json()
+        groups = payload["known_groups"]
+        assert [(g["channel"], g["group_id"]) for g in groups] == [
+            ("onebot", "12345"), ("onebot", "12348"), ("qq", "12345"),
+            ("onebot", "12346"), ("onebot", "12347"), ("feishu", "oc_feishu"),
+            ("onebot", "99999"),
+        ]
+        assert groups[0] == {
+            "channel": "onebot", "group_id": "12345", "member_count": 2, "rule_count": 1,
+            "allowlisted": False, "last_active_at": "2026-01-03T00:00:00Z",
+        }
+        assert groups[-1]["allowlisted"]
+        users = payload["known_private_users"]
+        assert [(u["channel"], u["user_id"]) for u in users] == [
+            ("onebot", "77777"), ("onebot", "67890"), ("qq", "uid_123"),
+            ("qq", "67890"), ("onebot", "67891"), ("onebot", "88888"),
+        ]
+        assert users[1] == {
+            "channel": "onebot", "user_id": "67890", "display_name": "Latest",
+            "groups": ["12345", "12346", "12348"], "has_private_session": True,
+            "allowlisted": False, "group_rule_count": 2, "has_private_rule": False,
+            "last_active_at": "2026-01-06T00:00:00Z",
+        }
+        assert users[0]["has_private_rule"] and users[0]["display_name"] == "Private rule"
+        assert users[-1]["allowlisted"]

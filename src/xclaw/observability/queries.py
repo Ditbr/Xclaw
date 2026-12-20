@@ -636,22 +636,19 @@ def _chat_activity(
     }
 
 
-def _known_group_members(db: Database) -> list[dict[str, str]]:
-    with db.connect() as conn:
-        columns = _columns(conn, "qq_group_members")
-        if not columns:
-            return []
-        name = (
-            "COALESCE(NULLIF(display_name, ''), observed_name)"
-            if "observed_name" in columns else "display_name"
-        )
-        rows = conn.execute(f"""
-            SELECT group_openid, member_openid, {name} AS display_name
-            FROM qq_group_members
-            ORDER BY updated_at DESC, group_openid, member_openid
-            LIMIT 100
-        """).fetchall()
-
+def _directory_member_rows(conn: Connection) -> list[dict[str, Any]]:
+    columns = _columns(conn, "qq_group_members")
+    if not columns:
+        return []
+    name = (
+        "COALESCE(NULLIF(display_name, ''), observed_name)"
+        if "observed_name" in columns else "display_name"
+    )
+    rows = conn.execute(f"""
+        SELECT group_openid, member_openid, {name} AS display_name, updated_at
+        FROM qq_group_members
+        ORDER BY updated_at DESC, group_openid, member_openid
+    """).fetchall()
     members = []
     for row in rows:
         group = row["group_openid"]
@@ -663,9 +660,102 @@ def _known_group_members(db: Database) -> list[dict[str, str]]:
             group = group.removeprefix("qq:group:")
         members.append({
             "channel": channel, "group_id": group, "user_id": row["member_openid"],
-            "display_name": row["display_name"],
+            "display_name": row["display_name"], "last_active_at": row["updated_at"],
         })
     return members
+
+
+def _known_directory(db: Database, effective: dict[str, Any]) -> dict[str, Any]:
+    with db.connect() as conn:
+        members = _directory_member_rows(conn)
+        sessions = conn.execute("""
+            SELECT chat_id, MAX(created_at) AS last_active_at FROM chat_messages
+            GROUP BY chat_id
+        """).fetchall() if _table_exists(conn, "chat_messages") else []
+
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    users: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def group(channel: str, group_id: str) -> dict[str, Any]:
+        return groups.setdefault((channel, group_id), {
+            "channel": channel, "group_id": group_id, "members": set(),
+            "rule_count": 0, "allowlisted": False, "last_active_at": None,
+        })
+
+    def user(channel: str, user_id: str) -> dict[str, Any]:
+        return users.setdefault((channel, user_id), {
+            "channel": channel, "user_id": user_id, "display_name": "", "groups": set(),
+            "has_private_session": False, "allowlisted": False,
+            "group_rule_count": 0, "has_private_rule": False, "last_active_at": None,
+        })
+
+    def touch(entry: dict[str, Any], timestamp: str) -> None:
+        if timestamp > (entry["last_active_at"] or ""):
+            entry["last_active_at"] = timestamp
+
+    for member in members:
+        channel, group_id, user_id = (member[key] for key in ("channel", "group_id", "user_id"))
+        g, u = group(channel, group_id), user(channel, user_id)
+        g["members"].add(user_id)
+        u["groups"].add(group_id)
+        if not u["display_name"]:
+            u["display_name"] = member["display_name"]
+        touch(g, member["last_active_at"])
+        touch(u, member["last_active_at"])
+
+    for row in sessions:
+        chat_id, timestamp = row["chat_id"], row["last_active_at"]
+        channel = classify_channel(chat_id)
+        if channel == "feishu":
+            touch(group(channel, chat_id), timestamp)
+        elif chat_id.startswith(f"{channel}:group:"):
+            touch(group(channel, chat_id.split(":", 2)[2]), timestamp)
+        elif chat_id.startswith(("onebot:private:", "qq:private:", "qq:c2c:")):
+            u = user(channel, chat_id.split(":", 2)[2])
+            u["has_private_session"] = True
+            touch(u, timestamp)
+
+    for group_id in effective["onebot_allowed_groups"]:
+        group("onebot", group_id)["allowlisted"] = True
+    for user_id in effective["onebot_allowed_users"]:
+        user("onebot", user_id)["allowlisted"] = True
+    for rule in effective["group_user_rules"]:
+        channel, group_id, user_id = (rule[key] for key in ("channel", "group_id", "user_id"))
+        group(channel, group_id)["rule_count"] += 1
+        u = user(channel, user_id)
+        u["groups"].add(group_id)
+        u["group_rule_count"] += 1
+        if not u["display_name"]:
+            u["display_name"] = rule["label"]
+    for rule in effective["private_user_rules"]:
+        u = user(rule["channel"], rule["user_id"])
+        u["has_private_rule"] = True
+        if not u["display_name"]:
+            u["display_name"] = rule["label"]
+
+    for g in groups.values():
+        g["member_count"] = len(g.pop("members"))
+    for u in users.values():
+        u["groups"] = sorted(u["groups"])
+
+    # Stable sorting keeps IDs ascending within otherwise equal priority and activity.
+    group_list = sorted(groups.values(), key=lambda g: (g["group_id"], g["channel"]))
+    group_list.sort(key=lambda g: (
+        g["rule_count"], g["member_count"], g["last_active_at"] or "",
+    ), reverse=True)
+    user_list = sorted(users.values(), key=lambda u: (u["user_id"], u["channel"]))
+    user_list.sort(key=lambda u: (
+        u["has_private_rule"], u["group_rule_count"], u["has_private_session"],
+        u["last_active_at"] or "",
+    ), reverse=True)
+    return {
+        "known_group_members": [
+            {key: value for key, value in member.items() if key != "last_active_at"}
+            for member in members[:300]
+        ],
+        "known_groups": group_list[:200],
+        "known_private_users": user_list[:300],
+    }
 
 
 def bot_controls_payload(db: Database, settings: Settings) -> dict[str, Any]:
@@ -682,7 +772,7 @@ def bot_controls_payload(db: Database, settings: Settings) -> dict[str, Any]:
         }
         for channel, runtime in runtimes.items()
     ]
-    resolved["known_group_members"] = _known_group_members(db)
+    resolved.update(_known_directory(db, effective))
     return resolved
 
 

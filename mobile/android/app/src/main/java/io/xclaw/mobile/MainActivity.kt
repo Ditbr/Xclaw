@@ -13,11 +13,14 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricPrompt
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.core.os.BundleCompat
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -42,6 +45,14 @@ class MainActivity : AppCompatActivity() {
     private var webView: WebView? = null
     private var webOrigin = ""
     private var webRevision = -1L
+    private var dashboardPageReady = false
+    private var pendingPermissionJump: PermissionJumpTarget? = null
+    private val napCatLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        handlePermissionJumpResult(it)
+    }
+    private val settingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        handlePermissionJumpResult(it)
+    }
     private var readingConfig = false
     private var pendingBridgeState: BridgeUiState? = null
     private var startupFailed = false
@@ -49,6 +60,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingPermissionJump = savedInstanceState?.let {
+            PermissionJumpTarget.fromIntent(BundleCompat.getParcelable(it, STATE_PERMISSION_JUMP, Intent::class.java))
+        }
         binding = ActivityMainBinding.inflate(layoutInflater)
         sessionCard = SessionLoadingCard(binding.stateCard)
         setContentView(binding.root)
@@ -60,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         binding.refreshButton.setOnClickListener {
             val view = webView
             if (view != null && !sessionCard.isShowing) {
+                dashboardPageReady = false
                 view.reload()
             } else {
                 hideDashboard()
@@ -262,7 +277,7 @@ class MainActivity : AppCompatActivity() {
                 if (mainFrame && source.toString() == origin && view === webView && view.isAttachedToWindow &&
                     isDashboardPage(view.url, origin) && message.data == "open_napcat" && app.unlocked
                 ) {
-                    startActivity(Intent(this@MainActivity, NapCatActivity::class.java))
+                    napCatLauncher.launch(Intent(this@MainActivity, NapCatActivity::class.java))
                 }
             }
         }
@@ -283,6 +298,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (webView === view) dashboardPageReady = false
                 if (!ConfigValidator.isAllowedWebViewUrl(url, origin)) {
                     view.stopLoading()
                     openExternal(url)
@@ -296,8 +312,27 @@ class MainActivity : AppCompatActivity() {
                     sessionCard.hide()
                     downloads.onPageFinished(view)
                     syncWebViewAppCapabilities(view, manager.state.value.napcatConfigured)
+                    if (isDashboardPage(url, origin) && isDashboardPage(view.url, webOrigin)) {
+                        dashboardPageReady = true
+                        dispatchPermissionJump()
+                    }
                 }
             }
+        }
+    }
+
+    private fun handlePermissionJumpResult(result: ActivityResult) {
+        if (result.resultCode != RESULT_OK) return
+        pendingPermissionJump = PermissionJumpTarget.fromIntent(result.data) ?: return
+        dispatchPermissionJump()
+    }
+
+    private fun dispatchPermissionJump() {
+        val target = pendingPermissionJump ?: return
+        val view = webView ?: return
+        if (dashboardPageReady && view.isAttachedToWindow && isDashboardPage(view.url, webOrigin)) {
+            view.evaluateJavascript(target.toBridgeScript(), null)
+            pendingPermissionJump = null
         }
     }
 
@@ -316,6 +351,7 @@ class MainActivity : AppCompatActivity() {
         url.toUri().path != "/__xclaw_app/bootstrap"
 
     private fun hideDashboard() {
+        dashboardPageReady = false
         val view = webView ?: return
         webView = null
         binding.webContainer.removeView(view)
@@ -325,7 +361,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openSettings(showUpdate: Boolean = false) {
         if (app.unlocked) {
-            startActivity(Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_UPDATE, showUpdate))
+            settingsLauncher.launch(Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_UPDATE, showUpdate))
         }
     }
 
@@ -362,6 +398,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         webView?.onResume()
+        dispatchPermissionJump()
     }
 
     override fun onStop() {
@@ -371,11 +408,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         downloads.saveState(outState)
+        pendingPermissionJump?.let { outState.putParcelable(STATE_PERMISSION_JUMP, it.toIntent()) }
         super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
         hideDashboard()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val STATE_PERMISSION_JUMP = "pendingPermissionJump"
     }
 }

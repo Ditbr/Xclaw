@@ -42,6 +42,12 @@ class SettingsActivity : AppCompatActivity() {
     private val installPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (packageManager.canRequestPackageInstalls()) installDownloadedApk()
     }
+    private val napCatLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            setResult(RESULT_OK, result.data)
+            finish()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,7 +67,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.save.setOnClickListener { save() }
         binding.testConnection.setOnClickListener { testConnection() }
         binding.testNapcat.setOnClickListener { testNapCat() }
-        binding.openNapcat.setOnClickListener { startActivity(Intent(this, NapCatActivity::class.java)) }
+        binding.openNapcat.setOnClickListener { napCatLauncher.launch(Intent(this, NapCatActivity::class.java)) }
         binding.napcatUrl.doAfterTextChanged { render(manager.state.value) }
         binding.napcatToken.doAfterTextChanged { render(manager.state.value) }
         binding.logout.setOnClickListener { confirmLogout() }

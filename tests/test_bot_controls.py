@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from xclaw.observability.controls import BotControlsPolicy, GroupUserRule
+from xclaw.observability.controls import BotControlsPolicy, GroupUserRule, PrivateUserRule
 
 
 @pytest.mark.parametrize(("fields", "key"), [
@@ -76,3 +76,54 @@ def test_find_group_user_rule_matches_groups_by_channel_and_sender():
         assert policy.find_group_user_rule(chat, " ") is None
     for chat in ("onebot:private:12345", "qq:c2c:12345", "onebot:12345", "qq:group:", "other", ""):
         assert policy.find_group_user_rule(chat, "67890") is None
+
+
+@pytest.mark.parametrize(("channel", "user_id", "normalized"), [
+    ("onebot", " onebot:private:12345 ", "12345"),
+    ("qq", "qq:private:uid_123", "uid_123"),
+    ("feishu", " ou_user ", "ou_user"),
+])
+def test_private_rule_normalization(channel, user_id, normalized):
+    rule = PrivateUserRule(channel=channel, user_id=user_id, label=" 备注\n第二行 ")
+    assert rule.key == (channel, normalized)
+    assert rule.label == "备注 第二行"
+    assert PrivateUserRule.model_validate_json(rule.model_dump_json()) == rule
+    assert rule.muted is False
+    assert rule.allow_media is rule.allow_web_tools is rule.allow_watchlist is None
+    assert rule.chat_rate_limit_per_hour is rule.media_daily_limit is None
+
+
+@pytest.mark.parametrize("fields", [
+    {"user_id": "1234"}, {"user_id": "01234"}, {"user_id": "１２３４５"},
+    {"user_id": "123456789012345678901"}, {"channel": "other"},
+    {"channel": "qq", "user_id": "a/b"}, {"channel": "feishu", "user_id": "a"},
+    {"label": "a" * 41}, {"chat_rate_limit_per_hour": -1}, {"chat_rate_limit_per_hour": 501},
+    {"media_daily_limit": -1}, {"media_daily_limit": 101}, {"group_id": "12345"},
+])
+def test_private_rule_validation(fields):
+    with pytest.raises(ValidationError):
+        PrivateUserRule.model_validate({"user_id": "12345", **fields})
+
+
+def test_private_rule_capacity_and_lookup_precedence():
+    rules = [PrivateUserRule(user_id=str(user)) for user in range(10000, 10201)]
+    with pytest.raises(ValidationError, match="at most 200"):
+        BotControlsPolicy(private_user_rules=rules)
+    with pytest.raises(ValidationError, match="Duplicate private user rule"):
+        BotControlsPolicy(private_user_rules=[
+            rules[0], PrivateUserRule(user_id="onebot:private:10000"),
+        ])
+    onebot, qq, feishu = [
+        PrivateUserRule(channel=channel, user_id="12345") for channel in ("onebot", "qq", "feishu")
+    ]
+    group = GroupUserRule(channel="feishu", group_id="oc_group", user_id="12345")
+    policy = BotControlsPolicy(private_user_rules=[onebot, qq, feishu], group_user_rules=[group])
+    assert policy.find_user_rule("onebot:private:12345", " 12345 ") == onebot
+    assert policy.find_user_rule("qq:private:12345", "12345") == qq
+    assert policy.find_user_rule("qq:c2c:12345", "12345") == qq
+    assert policy.find_user_rule("oc_private", "12345") == feishu
+    assert policy.find_user_rule("oc_group", "12345") == group
+    for chat in ("onebot:group:12345", "qq:group:12345", ""):
+        assert policy.find_user_rule(chat, "12345") is None
+    assert policy.find_user_rule("onebot:private:12345", "") is None
+    assert BotControlsPolicy.model_validate({"group_user_rules": []}).private_user_rules == []

@@ -58,6 +58,7 @@ from xclaw.observability.controls import (
     BotChannelControlRequest,
     BotControlsPolicy,
     GroupUserRule,
+    PrivateUserRule,
 )
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
@@ -664,6 +665,44 @@ def create_dashboard_app(
 
         summary = persist_bot_controls(
             settings, "delete_group_user_rule", "删除群成员权限", update,
+        )
+        return {"ok": True, "summary": summary, **bot_controls()}
+
+    @api.put("/bot-controls/private-users", dependencies=[Depends(authorize_write)])
+    def upsert_private_user_rule(body: PrivateUserRule):
+        def update(policy: BotControlsPolicy) -> BotControlsPolicy:
+            rules = {rule.key: rule for rule in policy.private_user_rules}
+            rules[body.key] = body
+            try:
+                return BotControlsPolicy.model_validate({
+                    **policy.model_dump(), "private_user_rules": list(rules.values()),
+                })
+            except ValidationError as error:
+                raise HTTPException(422, "At most 200 private user rules are allowed") from error
+
+        summary = persist_bot_controls(
+            settings, "upsert_private_user_rule", "保存私聊用户权限", update,
+        )
+        return {"ok": True, "summary": summary, **bot_controls()}
+
+    @api.delete(
+        "/bot-controls/private-users/{channel}/{user_id}",
+        dependencies=[Depends(authorize_write)],
+    )
+    def delete_private_user_rule(channel: BotChannel, user_id: str):
+        try:
+            target = PrivateUserRule(channel=channel, user_id=user_id)
+        except ValidationError as error:
+            raise HTTPException(422, "Invalid user ID") from error
+
+        def update(policy: BotControlsPolicy) -> BotControlsPolicy:
+            rules = [rule for rule in policy.private_user_rules if rule.key != target.key]
+            if len(rules) == len(policy.private_user_rules):
+                raise HTTPException(404, "Private user rule not found")
+            return policy.model_copy(update={"private_user_rules": rules})
+
+        summary = persist_bot_controls(
+            settings, "delete_private_user_rule", "删除私聊用户权限", update,
         )
         return {"ok": True, "summary": summary, **bot_controls()}
 

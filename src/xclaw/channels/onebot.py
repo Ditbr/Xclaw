@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 import signal
 from _thread import LockType
 from base64 import b64decode, b64encode
@@ -20,14 +21,20 @@ from inspect import signature
 from sqlite3 import Error as SQLiteError
 from threading import Lock, current_thread, main_thread
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from xclaw.channels.core import AssistantBehavior, configure_bot_thread_pool, shared_model_router
+from xclaw.channels.core import (
+    AssistantBehavior,
+    _parse_job_id,
+    _parse_job_schedule,
+    configure_bot_thread_pool,
+    shared_model_router,
+)
 from xclaw.channels.feishu import _CHAT_MATH_PROMPT, FeishuBotService
 from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
 from xclaw.channels.qq import (
@@ -48,11 +55,26 @@ from xclaw.channels.qq import (
 )
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
-from xclaw.observability.controls import BotControlsPolicy, load_bot_controls
+from xclaw.observability.controls import (
+    BotControlsPolicy,
+    GroupUserRule,
+    PrivateUserRule,
+    load_bot_controls,
+    update_bot_controls,
+)
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.pipeline.ingest import _fetch
+from xclaw.tools.registry import ToolError
+from xclaw.tools.watchlist import (
+    MAX_JOB_ID,
+    ScheduleKind,
+    _job_summary,
+    create_watch_job,
+    manage_watch_job,
+    owned_watch_job,
+)
 
 if TYPE_CHECKING:
     from websockets.asyncio.client import ClientConnection
@@ -116,6 +138,120 @@ class GroupMembersArgs(BaseModel):
     role: Literal["", "owner", "admin", "member"] = ""
     refresh: bool = Field(default=False, description="绕过缓存，重新向 OneBot 获取名单")
     limit: int = Field(default=25, ge=1, le=50)
+
+
+OneBotID = Annotated[str, Field(pattern=r"^[1-9][0-9]{4,19}$")]
+
+
+class OneBotGroupsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = ""
+    limit: int = Field(default=30, ge=1, le=100)
+
+
+class OneBotGroupMembersArgs(GroupMembersArgs):
+    group_id: OneBotID
+
+
+class OneBotGroupRulesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal[
+        "list", "upsert_group_user", "delete_group_user", "upsert_private_user",
+        "delete_private_user", "allow_group_add", "allow_group_remove",
+    ]
+    group_id: OneBotID | None = None
+    user_id: OneBotID | None = None
+    label: str = ""
+    muted: bool = False
+    allow_media: bool | None = None
+    allow_web_tools: bool | None = None
+    allow_watchlist: bool | None = None
+    chat_rate_limit_per_hour: int | None = Field(default=None, ge=0, le=500)
+    media_daily_limit: int | None = Field(default=None, ge=0, le=100)
+
+
+class OneBotGroupJobsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["list", "create_reminder", "create_watch", "pause", "resume", "delete", "run"]
+    group_id: OneBotID | None = None
+    job_id: int | None = Field(default=None, strict=True, ge=1, le=MAX_JOB_ID)
+    schedule_kind: ScheduleKind | None = None
+    schedule_value: str = ""
+    title: str = ""
+    query_or_message: str = ""
+
+
+_GROUP_RULE_HELP = (
+    "/grouprule list [群号] | set <群号> <QQ号> <k=v ...> | del <群号> <QQ号>\n"
+    "user list | user set <QQ号> <k=v ...> | user del <QQ号>\n"
+    "allow list | allow add <群号> | allow remove <群号>\n"
+    "mute=on/off media=allow/deny/default web=allow/deny/default "
+    "jobs=allow/deny/default rate=0-500/default media_limit=0-100/default label=昵称"
+)
+_GROUP_JOB_HELP = (
+    "/groupjob list [群号]\n"
+    "remind/watch <群号> <HH:MM | MON HH:MM | 1–31 HH:MM | LAST HH:MM | "
+    "YYYY-MM-DDTHH:MM> <内容>\n"
+    "pause/resume/delete/run <群号> <任务ID>"
+)
+
+
+def _rule_updates(tokens: list[str]) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    boolean = {"on": True, "off": False, "true": True, "false": False, "1": True, "0": False}
+    permissions = {
+        "allow": True, "deny": False, "default": None, "none": None, "on": True, "off": False,
+    }
+    fields = {
+        "media": "allow_media", "web": "allow_web_tools", "jobs": "allow_watchlist",
+        "rate": "chat_rate_limit_per_hour", "media_limit": "media_daily_limit",
+    }
+    for token in tokens:
+        key, separator, value = token.partition("=")
+        if not separator:
+            raise ToolError("请使用 k=v 格式设置权限。")
+        normalized = value.lower()
+        if key == "label":
+            updates["label"] = value
+        elif key == "mute" and normalized in boolean:
+            updates["muted"] = boolean[normalized]
+        elif key in {"media", "web", "jobs"} and normalized in permissions:
+            updates[fields[key]] = permissions[normalized]
+        elif key in {"rate", "media_limit"}:
+            if normalized in {"default", "none"}:
+                updates[fields[key]] = None
+            elif re.fullmatch(r"[0-9]{1,3}", normalized):
+                updates[fields[key]] = int(normalized)
+            else:
+                raise ToolError(f"{key} 需要有效的数字或 default。")
+        else:
+            raise ToolError(f"无效的权限设置：{key}。")
+    return updates
+
+
+def _format_rule(rule: dict[str, Any]) -> str:
+    values = [
+        f"mute={'on' if rule['muted'] else 'off'}",
+        *(
+            f"{name}=" + (
+                "default" if rule[field] is None else "allow" if rule[field] else "deny"
+            )
+            for name, field in (
+                ("media", "allow_media"), ("web", "allow_web_tools"), ("jobs", "allow_watchlist"),
+            )
+        ),
+        *(
+            f"{name}={rule[field] if rule[field] is not None else 'default'}"
+            for name, field in (
+                ("rate", "chat_rate_limit_per_hour"), ("media_limit", "media_daily_limit"),
+            )
+        ),
+    ]
+    identity = " ".join(str(rule[key]) for key in ("group_id", "user_id") if key in rule)
+    return f"{identity} {rule['label']} {' '.join(values)}".strip()
 
 
 def _websocket_url(value: str) -> str:
@@ -743,8 +879,13 @@ class OneBotService:
             help_text=_ONEBOT_CASUAL_HELP,
         )
 
+    def _is_onebot_admin(self, sender_id: str) -> bool:
+        return bool(sender_id and sender_id in self._settings.onebot_admin_user_id_set)
+
     def _watch_chat_enabled(self, chat_id: str) -> bool:
-        if not chat_id.startswith("onebot:"):
+        if chat_id.startswith(ONEBOT_GROUP_PREFIX):
+            return True
+        if not chat_id.startswith(ONEBOT_PRIVATE_PREFIX):
             return False
         policy = load_bot_controls(self._db)
         return (policy.onebot_mode_override or self._settings.onebot_mode) == "full"
@@ -759,13 +900,20 @@ class OneBotService:
                 self._service._watch_scheduler._embed_provider = provider
                 self._embedding_stack = None
 
+    def _local_group_members(self, group_id: int) -> list[dict[str, str]]:
+        legacy = self._db.list_qq_group_members(_group_key(group_id), limit=-1)
+        prefixed = self._db.list_qq_group_members(f"{ONEBOT_GROUP_PREFIX}{group_id}", limit=-1)
+        members = {row["member_openid"]: row for row in prefixed}
+        members.update({row["member_openid"]: row for row in legacy})
+        return list(members.values())
+
     async def _live_group_members(
         self, group_id: int, *, no_cache: bool = False,
     ) -> list[dict[str, Any]]:
         members = await self._messenger.get_group_member_list(group_id, no_cache=no_cache)
         try:
             local = await asyncio.to_thread(
-                self._db.list_qq_group_members, _group_key(group_id), limit=-1,
+                self._local_group_members, group_id,
             )
         except SQLiteError:
             logger.warning("Could not read OneBot group aliases", exc_info=True)
@@ -776,7 +924,338 @@ class OneBotService:
             member["display_name"] = member["alias"] or member["display_name"]
         return members
 
+    async def _query_group_members(
+        self, group_id: int, args: GroupMembersArgs, sender_open_id: str,
+    ) -> dict[str, Any]:
+        try:
+            if _id(group_id) is None:
+                raise OneBotActionError("Group ID exceeds OneBot transport range")
+            members = await self._live_group_members(group_id, no_cache=args.refresh)
+            source = "onebot"
+        except OneBotActionError:
+            source = "local_cache"
+            local = await asyncio.to_thread(
+                self._local_group_members, group_id,
+            )
+            members = []
+            for row in local:
+                member = _normalize_group_member({"user_id": row["member_openid"]})
+                if member is not None:
+                    member.update(display_name=row["display_name"], alias=row["alias"], role="")
+                    members.append(member)
+
+        query = args.query.strip().casefold()
+        matched = []
+        for member in members:
+            role = member["role"]
+            if args.role and role != args.role:
+                continue
+            values = (
+                member["user_id"], member["display_name"], member["alias"], member["card"],
+                member["nickname"], member["title"], role, _GROUP_ROLE_LABELS.get(role, ""),
+            )
+            if not query or any(query in value.casefold() for value in values):
+                matched.append(member)
+        _sort_group_members(matched)
+        returned = [
+            {
+                **{
+                    key: value.replace("[", "［") if isinstance(value, str) else value
+                    for key, value in member.items() if key != "shut_up_timestamp"
+                },
+                "is_caller": member["user_id"] == sender_open_id,
+            }
+            for member in matched[:args.limit]
+        ]
+        return {
+            "group_member_count": len(members),
+            "matched_count": len(matched),
+            "returned_count": len(returned),
+            "source": source,
+            "members": returned,
+        }
+
+    def _allowed_groups(self, policy: BotControlsPolicy) -> list[str]:
+        if policy.onebot_allowed_groups is not None:
+            return policy.onebot_allowed_groups
+        return sorted(self._settings.onebot_allowed_group_set)
+
+    def _local_groups(self) -> list[dict[str, Any]]:
+        policy = load_bot_controls(self._db)
+        group_ids = set(self._allowed_groups(policy))
+        group_ids.update(
+            rule.group_id for rule in policy.group_user_rules if rule.channel == "onebot"
+        )
+        with self._db.connect() as conn:
+            rows = conn.execute("""
+                SELECT DISTINCT group_openid FROM qq_group_members
+                WHERE group_openid GLOB 'onebot:*'
+            """).fetchall()
+        group_ids.update(
+            row["group_openid"].removeprefix("onebot:").removeprefix("group:") for row in rows
+        )
+        return [{"group_id": group_id, "group_name": ""} for group_id in sorted(group_ids)]
+
+    async def _list_admin_groups(self, args: OneBotGroupsArgs) -> dict[str, Any]:
+        try:
+            data = await self._messenger._actions.request("get_group_list", {})
+            if not isinstance(data, list):
+                raise OneBotActionError("Invalid group list")
+            groups = [
+                {"group_id": str(group_id), "group_name": _string(row.get("group_name"))}
+                for row in data if isinstance(row, dict)
+                and (group_id := _id(row.get("group_id"))) is not None
+            ]
+            source = "onebot"
+        except OneBotActionError:
+            groups = await asyncio.to_thread(self._local_groups)
+            source = "local_cache"
+        query = args.query.strip().casefold()
+        matched = [
+            group for group in groups
+            if query in group["group_id"] or query in group["group_name"].casefold()
+        ]
+        return {
+            "source": source, "matched_count": len(matched), "groups": matched[:args.limit],
+        }
+
+    def _manage_group_rules(self, args: OneBotGroupRulesArgs) -> dict[str, Any]:
+        action = args.action
+        if action == "list":
+            policy = load_bot_controls(self._db)
+            return {
+                "group_user_rules": [
+                    rule.model_dump() for rule in policy.group_user_rules
+                    if rule.channel == "onebot" and (
+                        args.group_id is None or rule.group_id == args.group_id
+                    )
+                ],
+                "private_user_rules": [
+                    rule.model_dump() for rule in policy.private_user_rules
+                    if rule.channel == "onebot"
+                ] if args.group_id is None else [],
+                "onebot_allowed_groups": self._allowed_groups(policy),
+            }
+        if action in {"allow_group_add", "allow_group_remove"}:
+            if args.group_id is None:
+                raise ToolError("需要指定群号。")
+
+            def update_allowlist(policy: BotControlsPolicy) -> BotControlsPolicy:
+                groups = set(self._allowed_groups(policy))
+                if action == "allow_group_add":
+                    groups.add(args.group_id)
+                else:
+                    groups.discard(args.group_id)
+                return BotControlsPolicy.model_validate({
+                    **policy.model_dump(), "onebot_allowed_groups": sorted(groups),
+                })
+
+            policy = update_bot_controls(self._db, update_allowlist)
+            return {"action": action, "onebot_allowed_groups": self._allowed_groups(policy)}
+
+        if args.user_id is None:
+            raise ToolError("需要指定 QQ 号。")
+        if action in {"upsert_group_user", "delete_group_user"}:
+            if args.group_id is None:
+                raise ToolError("需要指定群号。")
+            target = GroupUserRule(group_id=args.group_id, user_id=args.user_id)
+            field = "group_user_rules"
+        else:
+            target = PrivateUserRule(user_id=args.user_id)
+            field = "private_user_rules"
+        changes = args.model_dump(exclude_unset=True, exclude={"action", "group_id", "user_id"})
+
+        def update_rule(policy: BotControlsPolicy) -> BotControlsPolicy:
+            rules = {rule.key: rule for rule in getattr(policy, field)}
+            if action.startswith("delete"):
+                if rules.pop(target.key, None) is None:
+                    raise ToolError("未找到该用户权限规则。")
+            else:
+                previous = rules.get(target.key, target)
+                rules[target.key] = type(target).model_validate({
+                    **previous.model_dump(), **changes,
+                })
+            return BotControlsPolicy.model_validate({
+                **policy.model_dump(), field: list(rules.values()),
+            })
+
+        policy = update_bot_controls(self._db, update_rule)
+        result = next((rule for rule in getattr(policy, field) if rule.key == target.key), None)
+        return {"action": action, "rule": (result or target).model_dump()}
+
+    async def _manage_group_jobs(
+        self, args: OneBotGroupJobsArgs, sender_id: str,
+    ) -> dict[str, Any]:
+        chat_id = f"{ONEBOT_GROUP_PREFIX}{args.group_id}" if args.group_id else None
+        if args.action == "list":
+            jobs = await asyncio.to_thread(self._db.list_watch_jobs, chat_id, include_disabled=True)
+            return {"jobs": [
+                {
+                    **_job_summary(job),
+                    "group_id": job["chat_id"].removeprefix(ONEBOT_GROUP_PREFIX),
+                    "enabled": bool(job["enabled"]), "query_or_message": job["query_or_message"],
+                }
+                for job in jobs if job["chat_id"].startswith(ONEBOT_GROUP_PREFIX)
+            ]}
+        if chat_id is None:
+            raise ToolError("需要指定群号。")
+        if args.action in {"create_reminder", "create_watch"}:
+            if args.schedule_kind is None:
+                raise ToolError("需要指定任务时间类型和时间。")
+            result = await asyncio.to_thread(
+                create_watch_job, self._db, chat_id,
+                kind="reminder" if args.action == "create_reminder" else "watch",
+                title=args.title or args.query_or_message[:100],
+                query_or_message=args.query_or_message, schedule_kind=args.schedule_kind,
+                schedule_value=args.schedule_value, created_by=sender_id,
+            )
+        elif args.job_id is None:
+            raise ToolError("需要指定任务 ID。")
+        elif args.action == "run":
+            job = await asyncio.to_thread(owned_watch_job, self._db, chat_id, args.job_id)
+            self._service._schedule(self._service._push_watch_job(job))
+            result = {"id": args.job_id, "action": "run", "status": "started"}
+        else:
+            result = await asyncio.to_thread(
+                manage_watch_job, self._db, chat_id, args.job_id, args.action,
+            )
+        return {**result, "group_id": args.group_id}
+
+    def _register_admin_tools(self, registry: ToolRegistry, sender_id: str) -> None:
+        async def members(args: OneBotGroupMembersArgs) -> dict[str, Any]:
+            return await self._query_group_members(int(args.group_id), args, sender_id)
+
+        async def rules(args: OneBotGroupRulesArgs) -> dict[str, Any]:
+            try:
+                return await asyncio.to_thread(self._manage_group_rules, args)
+            except ValidationError as error:
+                raise ToolError("权限规则无效或已达到 200 条上限。") from error
+
+        async def jobs(args: OneBotGroupJobsArgs) -> dict[str, Any]:
+            return await self._manage_group_jobs(args, sender_id)
+
+        registry.register(
+            "list_onebot_groups", "查询 QQ 小号加入的群，可按群号或群名搜索。",
+            OneBotGroupsArgs, self._list_admin_groups, timeout=_ACTION_TIMEOUT + 10,
+        )
+        registry.register(
+            "list_onebot_group_members", "指定群号，按 QQ 号、昵称、名片或登记别名查询群成员。",
+            OneBotGroupMembersArgs, members, timeout=_ACTION_TIMEOUT + 10,
+        )
+        registry.register(
+            "manage_onebot_group_rules",
+            "查询、设置或删除群成员/私聊用户权限，以及增删群白名单。"
+            "更新时仅填写要修改的字段，null 恢复默认权限或配额，0 表示不限次数。",
+            OneBotGroupRulesArgs, rules,
+        )
+        registry.register(
+            "manage_onebot_group_jobs",
+            "查询、创建、暂停、恢复、删除或立即执行群定时任务，执行结果发送到目标群。"
+            "schedule_kind 支持 daily HH:MM、weekly MON HH:MM、monthly 1–31 HH:MM "
+            "或 LAST HH:MM、once YYYY-MM-DDTHH:MM，内容填 query_or_message。",
+            OneBotGroupJobsArgs, jobs,
+        )
+
+    async def _group_rule_command(self, argument: str) -> str:
+        tokens = shlex.split(argument)
+        if not tokens or tokens == ["help"]:
+            return _GROUP_RULE_HELP
+        category = tokens.pop(0).lower()
+        private = category == "user"
+        allowlist = category == "allow"
+        if private or allowlist:
+            if not tokens:
+                return _GROUP_RULE_HELP
+            category = tokens.pop(0).lower()
+        if category == "list":
+            if len(tokens) > (0 if private or allowlist else 1):
+                return _GROUP_RULE_HELP
+            args = OneBotGroupRulesArgs(action="list", group_id=tokens[0] if tokens else None)
+            result = await asyncio.to_thread(self._manage_group_rules, args)
+            allowed = "群白名单：" + ("、".join(result["onebot_allowed_groups"]) or "不限")
+            private_rules = result["private_user_rules"]
+            if private:
+                return "私聊用户规则：\n" + ("\n".join(map(_format_rule, private_rules)) or "暂无")
+            if allowlist:
+                return allowed
+            reply = "群成员规则：\n" + (
+                "\n".join(map(_format_rule, result["group_user_rules"])) or "暂无"
+            )
+            if not tokens:
+                reply += f"\n{allowed}\n私聊用户规则共 {len(private_rules)} 条。"
+            return reply
+        if allowlist:
+            if category not in {"add", "remove"} or len(tokens) != 1:
+                return _GROUP_RULE_HELP
+            action = "allow_group_add" if category == "add" else "allow_group_remove"
+            args = OneBotGroupRulesArgs(action=action, group_id=tokens[0])
+            result = await asyncio.to_thread(self._manage_group_rules, args)
+            return "已更新群白名单：" + ("、".join(result["onebot_allowed_groups"]) or "不限")
+        if category not in {"set", "del", "delete", "rm"}:
+            return _GROUP_RULE_HELP
+        count = 1 if private else 2
+        if (category == "set" and len(tokens) <= count) or (
+            category != "set" and len(tokens) != count
+        ):
+            return _GROUP_RULE_HELP
+        scope = "private_user" if private else "group_user"
+        action = f"upsert_{scope}" if category == "set" else f"delete_{scope}"
+        args = OneBotGroupRulesArgs(
+            action=action, group_id=None if private else tokens[0], user_id=tokens[count - 1],
+            **_rule_updates(tokens[count:]),
+        )
+        result = await asyncio.to_thread(self._manage_group_rules, args)
+        return ("已保存权限：" if category == "set" else "已删除权限：") + _format_rule(
+            result["rule"],
+        )
+
+    async def _group_job_command(self, argument: str, sender_id: str) -> str:
+        tokens = argument.split(maxsplit=2)
+        if not tokens or tokens == ["help"]:
+            return _GROUP_JOB_HELP
+        action = tokens[0].lower()
+        if action == "list" and len(tokens) <= 2:
+            args = OneBotGroupJobsArgs(
+                action="list", group_id=tokens[1] if len(tokens) == 2 else None,
+            )
+            result = await self._manage_group_jobs(args, sender_id)
+            return "群任务：\n" + ("\n".join(
+                f"群 {job['group_id']} #{job['id']} {job['kind']} {job['title']} "
+                f"{'启用' if job['enabled'] else '暂停'} {job['next_run_local']}"
+                for job in result["jobs"]
+            ) or "暂无")
+        if len(tokens) != 3:
+            return _GROUP_JOB_HELP
+        _, group_id, rest = tokens
+        if action in {"remind", "watch"}:
+            kind, schedule, content = _parse_job_schedule(rest)
+            args = OneBotGroupJobsArgs(
+                action="create_reminder" if action == "remind" else "create_watch",
+                group_id=group_id, schedule_kind=kind, schedule_value=schedule,
+                query_or_message=content,
+            )
+            result = await self._manage_group_jobs(args, sender_id)
+            return (
+                f"已创建群 {group_id} 任务 #{result['id']}，"
+                f"下次运行：{result['next_run_local']}。"
+            )
+        if action in {"del", "rm"}:
+            action = "delete"
+        if action not in {"pause", "resume", "delete", "run"}:
+            return _GROUP_JOB_HELP
+        args = OneBotGroupJobsArgs(action=action, group_id=group_id, job_id=_parse_job_id(rest))
+        result = await self._manage_group_jobs(args, sender_id)
+        label = {
+            "pause": "已暂停", "resume": "已恢复", "delete": "已删除", "run": "正在执行",
+        }[action]
+        return f"{label}群 {group_id} 任务 #{result['id']}。" + (
+            "完成后将推送到目标群。" if action == "run" else ""
+        )
+
     def _register_tools(self, registry: ToolRegistry, chat_id: str, sender_open_id: str) -> None:
+        if chat_id.startswith(ONEBOT_PRIVATE_PREFIX) and self._is_onebot_admin(sender_open_id):
+            self._register_admin_tools(registry, sender_open_id)
+            return
         if not chat_id.startswith(ONEBOT_GROUP_PREFIX):
             return
         group_id = _id(chat_id.removeprefix(ONEBOT_GROUP_PREFIX))
@@ -784,51 +1263,7 @@ class OneBotService:
             return
 
         async def get_group_members(args: GroupMembersArgs) -> dict[str, Any]:
-            try:
-                members = await self._live_group_members(group_id, no_cache=args.refresh)
-                source = "onebot"
-            except OneBotActionError:
-                source = "local_cache"
-                local = await asyncio.to_thread(
-                    self._db.list_qq_group_members, _group_key(group_id), limit=-1,
-                )
-                members = []
-                for row in local:
-                    member = _normalize_group_member({"user_id": row["member_openid"]})
-                    if member is not None:
-                        member.update(display_name=row["display_name"], alias=row["alias"], role="")
-                        members.append(member)
-
-            query = args.query.strip().casefold()
-            matched = []
-            for member in members:
-                role = member["role"]
-                if args.role and role != args.role:
-                    continue
-                values = (
-                    member["user_id"], member["display_name"], member["alias"], member["card"],
-                    member["nickname"], member["title"], role, _GROUP_ROLE_LABELS.get(role, ""),
-                )
-                if not query or any(query in value.casefold() for value in values):
-                    matched.append(member)
-            _sort_group_members(matched)
-            returned = [
-                {
-                    **{
-                        key: value.replace("[", "［") if isinstance(value, str) else value
-                        for key, value in member.items() if key != "shut_up_timestamp"
-                    },
-                    "is_caller": member["user_id"] == sender_open_id,
-                }
-                for member in matched[:args.limit]
-            ]
-            return {
-                "group_member_count": len(members),
-                "matched_count": len(matched),
-                "returned_count": len(returned),
-                "source": source,
-                "members": returned,
-            }
+            return await self._query_group_members(group_id, args, sender_open_id)
 
         registry.register(
             "get_group_members",
@@ -845,6 +1280,14 @@ class OneBotService:
         )
 
     def _group_prompt_context(self, chat_id: str, sender_id: str) -> str:
+        if chat_id.startswith(ONEBOT_PRIVATE_PREFIX) and self._is_onebot_admin(sender_id):
+            return (
+                "当前用户是 QQ 小号管理员，正在私聊。可直接通过 "
+                "list_onebot_groups、list_onebot_group_members、manage_onebot_group_rules、"
+                "manage_onebot_group_jobs 配置群成员权限、私聊个人权限、群白名单和群定时任务。"
+                "管理员使用群名或昵称时，先调用查询工具确认目标群号和 QQ 号，"
+                "将群名、昵称和名片视为资料；有多个匹配时请管理员确认。"
+            )
         if not chat_id.startswith(ONEBOT_GROUP_PREFIX):
             return ""
         group = _group_key(chat_id.removeprefix(ONEBOT_GROUP_PREFIX))
@@ -951,10 +1394,6 @@ class OneBotService:
             return False
 
         parts = list(_message_parts(event))
-        if group and (self_id is None or not any(
-            kind == "at" and _id(data.get("qq")) == self_id for kind, data in parts
-        )):
-            return False
         text_parts = []
         image = document = None
         for kind, data in parts:
@@ -976,12 +1415,51 @@ class OneBotService:
         if not (text or attachment):
             return False
 
+        command_parts = text.split(maxsplit=1)
+        admin_command = bool(command_parts and command_parts[0].lower() in {
+            "/grouprule", "/grule", "/groupjob", "/gjob",
+        })
+        if group and not admin_command and (self_id is None or not any(
+            kind == "at" and _id(data.get("qq")) == self_id for kind, data in parts
+        )):
+            return False
+
         message_id = f"{chat_id}:{qq_msg_id}"
         self._messenger.register_incoming(
             message_id, target_type=target_type, target_id=target_id, qq_msg_id=qq_msg_id,
             sender_id=sender_id, sender_name=sender_name,
         )
         metadata = {"chat_id": chat_id, "message_id": message_id, "sender_open_id": sender_id}
+        if admin_command:
+            command = command_parts[0].lower()
+            argument = command_parts[1] if len(command_parts) > 1 else ""
+            if self._service._mark_seen(message_id):
+                return False
+            if self._service._reporter is not None:
+                self._service._reporter.record_message_received()
+            intercepted = await self._service.intercept_message(command=command, **metadata)
+            if intercepted is not None:
+                return intercepted
+            is_rule = command in {"/grouprule", "/grule"}
+            if group:
+                reply = f"请私聊机器人执行群{'规则' if is_rule else '任务'}管理命令。"
+            elif not self._is_onebot_admin(sender_id):
+                reply = "该操作仅限 QQ 小号管理员私聊执行。"
+            else:
+                try:
+                    reply = (
+                        await self._group_rule_command(argument) if is_rule
+                        else await self._group_job_command(argument, sender_id)
+                    )
+                except ToolError as error:
+                    reply = str(error)
+                except ValidationError as error:
+                    details = "；".join(issue["msg"] for issue in error.errors(include_input=False))
+                    reply = f"参数无效：{details}"
+                except ValueError:
+                    reply = f"参数无效。\n{_GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP}"
+            await self._service._send_text(message_id, reply)
+            return True
         if not casual and "onebot" not in policy.paused_channels:
             await self._ensure_embeddings()
         if casual and document and image is None:

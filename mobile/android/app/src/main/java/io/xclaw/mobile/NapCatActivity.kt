@@ -14,6 +14,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -57,6 +58,12 @@ class NapCatActivity : AppCompatActivity() {
     private lateinit var binding: ActivityNapcatBinding
     private lateinit var stateCard: SessionLoadingCard
     private lateinit var logs: NapCatLogPanel
+    private val permissionJumpLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            setResult(RESULT_OK, result.data)
+            finish()
+        }
+    }
 
     private val reload = MutableStateFlow(0)
     private val requestLock = Mutex()
@@ -119,8 +126,8 @@ class NapCatActivity : AppCompatActivity() {
             authenticationError = ::handleAuthenticationError,
         )
         binding.backButton.setOnClickListener { finish() }
-        binding.openWebui.setOnClickListener { startActivity(Intent(this, NapCatWebViewActivity::class.java)) }
-        binding.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        binding.openWebui.setOnClickListener { permissionJumpLauncher.launch(Intent(this, NapCatWebViewActivity::class.java)) }
+        binding.settingsButton.setOnClickListener { permissionJumpLauncher.launch(Intent(this, SettingsActivity::class.java)) }
         binding.refreshButton.setOnClickListener { reloadPage() }
         binding.authButton.setOnClickListener { page?.launch { submitAuthentication() } }
         binding.refreshQrButton.setOnClickListener { page?.launch { refreshQr() } }
@@ -130,8 +137,8 @@ class NapCatActivity : AppCompatActivity() {
         }
         binding.cancelAutoLoginButton.setOnClickListener { page?.launch { updateAutoLogin("") } }
         binding.restartButton.setOnClickListener { confirmRestart() }
-        binding.friendsButton.setOnClickListener { friends?.let { showContacts("好友", "QQ 号", it) } }
-        binding.groupsButton.setOnClickListener { groups?.let { showContacts("群聊", "群号", it) } }
+        binding.friendsButton.setOnClickListener { friends?.let { showContacts("好友", "QQ 号", it, "private") } }
+        binding.groupsButton.setOnClickListener { groups?.let { showContacts("群聊", "群号", it, "group") } }
         binding.consoleLevel.addOnButtonCheckedListener { _, id, checked ->
             if (checked && !renderingRuntime) {
                 consoleLevels.getOrNull(consoleButtons.indexOf(id))?.let { level ->
@@ -567,7 +574,7 @@ class NapCatActivity : AppCompatActivity() {
         button.isEnabled = contacts != null
     }
 
-    private fun showContacts(title: String, idLabel: String, contacts: List<NapCatContactItem>) {
+    private fun showContacts(title: String, idLabel: String, contacts: List<NapCatContactItem>, scope: String) {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
@@ -622,9 +629,35 @@ class NapCatActivity : AppCompatActivity() {
             .create()
         list.setOnItemClickListener { _, _, position, _ ->
             val item = adapter.getItem(position) ?: return@setOnItemClickListener
-            copyNapCatText(idLabel, item.id)
-            toast("已复制$idLabel")
-            popup.dismiss()
+            showManagementDialog(MaterialAlertDialogBuilder(this)
+                .setTitle(item.name)
+                .setItems(arrayOf("复制$idLabel", "去看板配置权限")) { _, choice ->
+                    when (choice) {
+                        0 -> {
+                            copyNapCatText(idLabel, item.id)
+                            toast("已复制$idLabel")
+                        }
+                        1 -> {
+                            val target = runCatching {
+                                if (scope == "group") {
+                                    PermissionJumpTarget(scope = scope, groupId = item.id, label = item.name)
+                                } else {
+                                    PermissionJumpTarget(scope = scope, userId = item.id, label = item.name)
+                                }
+                            }.getOrNull()
+                            if (target == null) {
+                                toast("${idLabel}格式无效，无法配置权限")
+                                showManagementDialog(popup)
+                            } else {
+                                setResult(RESULT_OK, target.toIntent())
+                                finish()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton("取消") { _, _ -> showManagementDialog(popup) }
+                .setOnCancelListener { showManagementDialog(popup) }
+                .create())
         }
         showManagementDialog(popup)
         popup.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)

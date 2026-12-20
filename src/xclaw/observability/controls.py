@@ -56,6 +56,39 @@ class GroupUserRule(BaseModel):
         return self.channel, self.group_id, self.user_id
 
 
+class PrivateUserRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel: BotChannel = "onebot"
+    user_id: str
+    label: str = Field(default="", max_length=40)
+    muted: bool = False
+    allow_media: bool | None = None
+    allow_web_tools: bool | None = None
+    allow_watchlist: bool | None = None
+    chat_rate_limit_per_hour: int | None = Field(default=None, ge=0, le=500)
+    media_daily_limit: int | None = Field(default=None, ge=0, le=100)
+
+    @field_validator("user_id")
+    @classmethod
+    def normalize_id(cls, value: str, info: ValidationInfo) -> str:
+        channel = info.data.get("channel", "onebot")
+        value = re.sub(r"^(?:(?:onebot|qq):private:)+", "", value.strip())
+        pattern = _ONEBOT_ID if channel == "onebot" else _CHAT_ID
+        if not pattern.fullmatch(value):
+            raise ValueError(f"Invalid user_id for channel {channel}.")
+        return value
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def normalize_label(cls, value: Any) -> Any:
+        return GroupUserRule.normalize_label(value)
+
+    @property
+    def key(self) -> tuple[BotChannel, str]:
+        return self.channel, self.user_id
+
+
 class BotControlsPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -71,6 +104,15 @@ class BotControlsPolicy(BaseModel):
     media_max_images_per_turn: int = Field(default=2, ge=1, le=4)
     media_max_files_per_turn: int = Field(default=3, ge=1, le=5)
     group_user_rules: list[GroupUserRule] = Field(default_factory=list, max_length=200)
+
+    private_user_rules: list[PrivateUserRule] = Field(default_factory=list, max_length=200)
+
+    @field_validator("private_user_rules")
+    @classmethod
+    def unique_private_users(cls, rules: list[PrivateUserRule]) -> list[PrivateUserRule]:
+        if len({rule.key for rule in rules}) != len(rules):
+            raise ValueError("Duplicate private user rule for (channel, user_id).")
+        return rules
 
     @field_validator("group_user_rules")
     @classmethod
@@ -92,6 +134,30 @@ class BotControlsPolicy(BaseModel):
         else:
             key = ("feishu", chat_id, user_id)
         return next((rule for rule in self.group_user_rules if rule.key == key), None)
+
+    def find_private_user_rule(self, chat_id: str, sender_open_id: str) -> PrivateUserRule | None:
+        user_id = sender_open_id.strip()
+        if not chat_id or not user_id:
+            return None
+        if chat_id.startswith("onebot:private:"):
+            channel = "onebot"
+        elif chat_id.startswith(("qq:private:", "qq:c2c:")):
+            channel = "qq"
+        elif chat_id.startswith(("onebot:", "qq:")):
+            return None
+        else:
+            channel = "feishu"
+        return next(
+            (rule for rule in self.private_user_rules if rule.key == (channel, user_id)), None,
+        )
+
+    def find_user_rule(
+        self, chat_id: str, sender_open_id: str,
+    ) -> GroupUserRule | PrivateUserRule | None:
+        return (
+            self.find_group_user_rule(chat_id, sender_open_id)
+            or self.find_private_user_rule(chat_id, sender_open_id)
+        )
 
     @field_validator("paused_channels")
     @classmethod

@@ -850,6 +850,23 @@
 
 ---
 
+### FIX-049: QQ 小号管理员私聊管理群规则与群任务、看板二级分类权限工作台及安卓端直达联动
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-20
+* **影响位置**：`src/xclaw/observability/controls.py`、`src/xclaw/observability/app.py`、`src/xclaw/observability/actions.py`、`src/xclaw/observability/queries.py`、`src/xclaw/observability/index.html`、`src/xclaw/channels/core.py`、`src/xclaw/channels/onebot.py`、`tests/test_bot_controls.py`、`tests/test_channel_core.py`、`tests/test_dashboard_actions.py`、`tests/test_onebot.py`、`mobile/android/app/build.gradle.kts`、`mobile/android/app/src/main/java/io/xclaw/mobile/PermissionJumpTarget.kt`、`NapCatActivity.kt`、`MainActivity.kt`、`NapCatWebViewActivity.kt`、`SettingsActivity.kt`、`mobile/android/app/src/test/java/io/xclaw/mobile/PermissionJumpTargetTest.kt`
+* **现象与复现**：
+  * QQ 小号管理员无法在私聊机器人的场景下远程配置指定群的成员权限规则、群白名单或群定时提醒/主题关注任务。
+  * 看板权限面板原先仅支持群成员单级平铺下拉选择，缺少按「群 / 个人 → QQ 号」二级分类、输入 QQ 号实时快捷搜索、个人私聊单用户权限及跨群规则聚合视图；安卓端原生 NapCat 好友/群聊弹窗仅支持复制号码，无法一键跳转看板配置对应权限。
+* **根因分析**：
+  * `OneBotService` 此前未在管理员私聊上下文注册群规则/群任务管理命令与 AI 工具，且 `casual` 模式下 `_watch_chat_enabled` 一律屏蔽 OneBot 定时任务执行。
+  * `BotControlsPolicy` 缺少 `PrivateUserRule` 与面向目录检索的 `known_groups` / `known_private_users` 聚合输出。
+* **修复方案**：
+  1. **QQ 小号管理员私聊管群与个人规则**：`controls.py` / `core.py` 新增 `PrivateUserRule` 与 `find_user_rule`（群聊优先匹配群规则，私聊匹配个人规则，管理员豁免）；`app.py` / `actions.py` 新增 `PUT/DELETE /api/bot-controls/private-users` 与脱敏计数审计；`queries.py` 输出 `known_groups`、`known_private_users` 并将 `known_group_members` 扩容至 300 条。`onebot.py` 新增管理员私聊专用命令 `/grouprule`（`/grule`）、`/groupjob`（`/gjob`）以及 4 个 AI 工具（`list_onebot_groups`、`list_onebot_group_members`、`manage_onebot_group_rules`、`manage_onebot_group_jobs`），在 `casual` 与 `full` 模式均可用，同时允许 `onebot:group:*` 群任务在 `casual` 模式下按时触发。
+  2. **看板二级分类权限工作台**：`index.html` 升级「成员与个人权限控制」面板，提供 5 项概览统计（390px 移动端紧凑 3 列网格）、渠道筛选、二级分类切换（**按群：`群 → QQ 号`** 与 **按个人：`个人 → QQ 号`**）、实时 QQ 号快捷搜索与未入库新 QQ 号一键联想、跨群规则聚合总览、全局表单并发防覆盖（保留最新 `group_user_rules` 与 `private_user_rules`）及 `window.__xclawOpenPermissionRule` 安全定位钩子。
+  3. **安卓端直达联动**：新增 `PermissionJumpTarget` 严格校验与安全 JS 载荷序列化；`NapCatActivity` 好友/群聊弹窗新增「去看板配置权限」操作；`MainActivity`（含经由 `SettingsActivity` 打开路径）通过 `ActivityResult` 回跳并派发至看板 WebView 自动定位对应二级分类与群号/QQ 号。
+* **修复结果**：Python 全量 `pytest` **1,514 passed**、`ruff check` / `check-dashboard-frontend.py` / `git diff --check` 全绿；Android 单测 **47/47 passed**（含新增 7 项 `PermissionJumpTargetTest`）；桌面端与 390px 双屏移动端实测零控制台错误、零横向溢出。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

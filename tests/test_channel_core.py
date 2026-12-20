@@ -28,7 +28,12 @@ from xclaw.channels.qq import QQBotService
 from xclaw.config import Settings
 from xclaw.llm import router as llm_router
 from xclaw.llm.image_gen import GeneratedImage
-from xclaw.observability.controls import BotControlsPolicy, GroupUserRule, save_bot_controls
+from xclaw.observability.controls import (
+    BotControlsPolicy,
+    GroupUserRule,
+    PrivateUserRule,
+    save_bot_controls,
+)
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.heartbeat import Heartbeat
 from xclaw.storage.db import Database
@@ -1025,3 +1030,113 @@ def test_casual_onebot_only_skips_embeddings(workspace, settings, monkeypatch):
     assert sorted(path.name for path in (settings.data_dir / "runtime").iterdir()) == [
         "bot_onebot.json",
     ]
+
+
+async def test_private_user_permissions_live_and_admin_exempt(workspace, settings, monkeypatch):
+    db, _ = workspace
+    messenger = MediaMessenger()
+    router = ScriptedRouter([[choice({"content": "done"}, "stop")] for _ in range(3)])
+    service = AssistantService(
+        db, settings, messenger, router=router, admin_open_ids=frozenset({"67891"}),
+    )
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edit.png"))
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+
+    async def text(message_id, sender="67890", body="hello", chat=None):
+        return await service.handle_text_message(
+            chat_id=chat or f"onebot:private:{sender}", message_id=message_id,
+            sender_open_id=sender, text=body,
+        )
+
+    save_bot_controls(db, BotControlsPolicy(private_user_rules=[
+        PrivateUserRule(user_id="67890", muted=True),
+    ]))
+    assert not await text("muted")
+    assert not await service.handle_image_message(
+        chat_id="onebot:private:67890", message_id="muted-image", sender_open_id="67890",
+        image_key="key",
+    )
+    assert not await service.handle_file_message(
+        chat_id="onebot:private:67890", message_id="muted-file", sender_open_id="67890",
+        file_key="key", file_name="file.pdf",
+    )
+    assert not messenger.downloads and not router.requests
+    save_bot_controls(db, BotControlsPolicy(private_user_rules=[
+        PrivateUserRule(
+            user_id=user, muted=user == "67891", allow_media=False,
+            allow_watchlist=False, allow_web_tools=False,
+        ) for user in ("67890", "67891")
+    ]))
+    assert await text("restricted")
+    assert await text("admin", sender="67891")
+    assert await text("group", chat="onebot:group:12345")
+    gated = {"generate_image", "edit_image", "generate_file", "web_search", "create_watch_job"}
+    assert [
+        {tool["function"]["name"] for tool in options["tools"]} & gated
+        for _, options in router.requests
+    ] == [set(), gated, gated]
+    for cmd, permission in (
+        ("/edit remove background", "生图/文件生成"), ("/web test", "联网工具"),
+        ("/remind 09:00 test", "定时任务"), ("/jobs", "定时任务"),
+    ):
+        assert await text(cmd, body=cmd)
+        assert messenger.texts[-1] == (cmd, f"当前私聊已限制你的{permission}权限。")
+    assert await service.handle_image_message(
+        chat_id="onebot:private:67890", message_id="denied-image", sender_open_id="67890",
+        image_key="key", prompt="/edit blue",
+    )
+    assert messenger.texts[-1][1] == "当前私聊已限制你的生图/文件生成权限。"
+    edit.assert_not_awaited()
+    assert await text("admin-job", sender="67891", body="/remind 09:00 test")
+    assert db.list_watch_jobs("onebot:private:67891")[0]["created_by"] == "67891"
+
+
+async def test_private_user_quota_overrides_and_media_reservations(
+    workspace, settings, monkeypatch,
+):
+    db, _ = workspace
+    messenger = MediaMessenger()
+    service = AssistantService(
+        db, settings, messenger, router=ScriptedRouter([]), admin_open_ids=frozenset({"67891"}),
+    )
+    generate = AsyncMock(return_value=GeneratedImage(b"generated", "image/png", "gen.png"))
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edit.png"))
+    monkeypatch.setattr(media, "generate_image_bytes", generate)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+    results = {}
+
+    async def run(self, question, registry, **kwargs):
+        results[question] = await registry.call("generate_image", {"prompt": question})
+        return SimpleNamespace(text="done")
+
+    monkeypatch.setattr(core.AgentLoop, "run", run)
+    save_bot_controls(db, BotControlsPolicy(
+        media_admin_only=True, chat_rate_limit_per_hour=1, media_daily_limit=1,
+        private_user_rules=[
+            PrivateUserRule(
+                user_id=user, allow_media=True, chat_rate_limit_per_hour=rate,
+                media_daily_limit=limit,
+            ) for user, rate, limit in (("67890", 4, 2), ("67891", 1, 1), ("67892", 0, 0))
+        ],
+    ))
+
+    async def draw(message_id, sender="67890"):
+        assert await service.handle_text_message(
+            chat_id=f"onebot:private:{sender}", message_id=message_id,
+            sender_open_id=sender, text=message_id,
+        )
+        return results.get(message_id)
+
+    assert (await draw("first"))["ok"]
+    assert await service.handle_image_message(
+        chat_id="onebot:private:67890", message_id="edit", sender_open_id="67890",
+        image_key="key", prompt="/edit make it blue",
+    )
+    edit.assert_awaited_once()
+    assert not (await draw("over-media"))["ok"]
+    assert not (await draw("fourth"))["ok"]
+    assert await draw("over-rate") is None
+    assert "4 次/小时" in messenger.texts[-1][1]
+    for sender in ("67891", "67892"):
+        assert (await draw(f"{sender}-first", sender))["ok"]
+        assert (await draw(f"{sender}-second", sender))["ok"]
