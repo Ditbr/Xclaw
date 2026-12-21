@@ -68,6 +68,10 @@ class NapCatActivity : AppCompatActivity() {
     private var quickLoginBusy = false
     private var autoLoginBusy = false
     private var restartBusy = false
+    private var selectedTab = NapCatTab.STATUS
+    private var contentReady = false
+    private var accountManagementExpanded = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (redirectIfLocked()) return
@@ -88,6 +92,27 @@ class NapCatActivity : AppCompatActivity() {
             readFile = { id -> auth.authorized { api.getLogContent(it, id) } },
             authenticationError = auth::handleAuthenticationError,
         )
+        selectedTab = NapCatTab.entries.getOrElse(savedInstanceState?.getInt(STATE_TAB) ?: 0) { NapCatTab.STATUS }
+        accountManagementExpanded = savedInstanceState?.getBoolean(STATE_ACCOUNT_MANAGEMENT) == true
+        binding.pageTabs.check(when (selectedTab) {
+            NapCatTab.STATUS -> R.id.tab_status
+            NapCatTab.CONFIG -> R.id.tab_config
+            NapCatTab.LOGS -> R.id.tab_logs
+        })
+        binding.pageTabs.addOnButtonCheckedListener { _, id, checked ->
+            if (checked) {
+                selectedTab = when (id) {
+                    R.id.tab_config -> NapCatTab.CONFIG
+                    R.id.tab_logs -> NapCatTab.LOGS
+                    else -> NapCatTab.STATUS
+                }
+                renderTabs()
+            }
+        }
+        binding.accountManagementToggle.setOnClickListener {
+            accountManagementExpanded = !accountManagementExpanded
+            renderAccountManagement()
+        }
         binding.backButton.setOnClickListener { finish() }
         binding.openWebui.setOnClickListener { permissionJumpLauncher.launch(Intent(this, NapCatWebViewActivity::class.java)) }
         binding.settingsButton.setOnClickListener { permissionJumpLauncher.launch(Intent(this, SettingsActivity::class.java)) }
@@ -119,6 +144,12 @@ class NapCatActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_TAB, selectedTab.ordinal)
+        outState.putBoolean(STATE_ACCOUNT_MANAGEMENT, accountManagementExpanded)
     }
 
     override fun onResume() {
@@ -170,6 +201,7 @@ class NapCatActivity : AppCompatActivity() {
     private suspend fun openPage(route: Route) {
         val wantedRevision = route.revision.takeIf { route.ready }
         if (revision != wantedRevision) {
+            if (revision != null) accountManagementExpanded = false
             revision = wantedRevision
             auth.clearSession()
             binding.napcatTokenInput.text?.clear()
@@ -177,7 +209,7 @@ class NapCatActivity : AppCompatActivity() {
             logs.reset()
         }
         binding.authCard.isVisible = false
-        binding.mainContent.isVisible = false
+        renderTabs(ready = false)
         clearManagement()
         if (!route.ready) {
             when {
@@ -209,6 +241,8 @@ class NapCatActivity : AppCompatActivity() {
     }
 
     private fun showState(title: String, message: String, step: Int? = null, settings: Boolean = false) {
+        binding.authCard.isVisible = false
+        renderTabs(ready = false)
         binding.stateTitle.text = title
         binding.stateMessage.text = message
         binding.settingsButton.isVisible = settings
@@ -219,10 +253,9 @@ class NapCatActivity : AppCompatActivity() {
         auth.clearCredential()
         poll?.cancel()
         details?.cancel()
-        logs.stop()
+        renderTabs(ready = false)
         clearManagement()
         qr.updateQr("")
-        binding.mainContent.isVisible = false
         stateCard.hide()
         binding.authMessage.text = message
         binding.totpField.isVisible = twoFactor
@@ -242,8 +275,7 @@ class NapCatActivity : AppCompatActivity() {
         if (credential == null) return
 
         stateCard.hide()
-        binding.mainContent.isVisible = true
-        page?.let { logs.start(it, transport) }
+        renderTabs(ready = true)
         management = page?.launch { panels.loadManagement() }
         poll = page?.launch {
             while (isActive && status?.isLogin != true && credential != null) {
@@ -328,8 +360,29 @@ class NapCatActivity : AppCompatActivity() {
         binding.restartButton.isEnabled = credential != null && !restartBusy
         binding.contactShortcuts.isVisible = online
         binding.networkCard.isVisible = online
+        renderAccountManagement()
         contacts.render()
         qr.renderQr()
+    }
+
+    private fun renderTabs(ready: Boolean = contentReady) {
+        contentReady = ready
+        val visibility = NapCatTabVisibility(selectedTab, ready)
+        if (!visibility.showLogs) logs.stop()
+        binding.mainContent.isVisible = visibility.showTabs
+        binding.gatePage.isVisible = !visibility.showTabs
+        binding.statusPage.isVisible = visibility.showStatus
+        binding.configPage.isVisible = visibility.showConfig
+        binding.logsPage.isVisible = visibility.showLogs
+        if (visibility.showLogs) {
+            page?.let { logs.start(it, transport) }
+        }
+    }
+
+    private fun renderAccountManagement() {
+        binding.accountManagement.isVisible = accountManagementExpanded
+        binding.accountManagementToggle.text = "账号管理（自动登录 / 重启）" +
+            if (accountManagementExpanded) " ▴" else " ▾"
     }
 
     private fun clearManagement() {
@@ -370,8 +423,6 @@ class NapCatActivity : AppCompatActivity() {
             poll?.cancel()
             details?.cancel()
             clearManagement()
-            logs.stop()
-            binding.mainContent.isVisible = false
             showState("NapCat 正在重启", "正在等待服务恢复。", 2)
             delay(2_000)
             reloadPage()
@@ -436,6 +487,11 @@ class NapCatActivity : AppCompatActivity() {
         for (index in 0 until binding.quickAccounts.childCount) {
             (binding.quickAccounts.getChildAt(index) as LinearLayout).getChildAt(1).isEnabled = enabled
         }
+    }
+
+    private companion object {
+        const val STATE_TAB = "selected_tab"
+        const val STATE_ACCOUNT_MANAGEMENT = "account_management_expanded"
     }
 
     private data class Route(

@@ -457,7 +457,7 @@ async def test_assistant_tools_and_memory_survive_restart(workspace):
         "web_search", "read_url", "github_repo_updates", "ingest_url",
         "create_watch_job", "list_watch_jobs", "manage_watch_job",
         "add_custom_source", "remove_custom_source", "remember_fact", "list_memories",
-        "forget_fact",
+        "forget_fact", "clear_conversation_history", "get_bot_help",
     }
     assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
     assert not list((settings.data_dir / "tool_outputs").iterdir())
@@ -1816,7 +1816,7 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     question = "结合本地笔记和最新资料，总结游标回放的最佳实践。"
     assert await service._run_agent("chat", question) == answer
     (_, first_options), (second_messages, _), (third_messages, _) = router.requests
-    assert len(first_options["tools"]) == 22
+    assert len(first_options["tools"]) == 24
     assert all(options["tools"] == first_options["tools"] for _, options in router.requests)
     local_result = json.loads(second_messages[-1]["content"])
     assert local_result["result"][0]["snippet"] == local_snippet

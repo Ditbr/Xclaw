@@ -29,6 +29,7 @@ class GroupUserRule(BaseModel):
     allow_media: bool | None = None
     allow_web_tools: bool | None = None
     allow_watchlist: bool | None = None
+    allow_help: bool | None = None
     chat_rate_limit_per_hour: int | None = Field(default=None, ge=0, le=500)
     media_daily_limit: int | None = Field(default=None, ge=0, le=100)
 
@@ -66,6 +67,7 @@ class PrivateUserRule(BaseModel):
     allow_media: bool | None = None
     allow_web_tools: bool | None = None
     allow_watchlist: bool | None = None
+    allow_help: bool | None = None
     chat_rate_limit_per_hour: int | None = Field(default=None, ge=0, le=500)
     media_daily_limit: int | None = Field(default=None, ge=0, le=100)
 
@@ -98,6 +100,8 @@ class BotControlsPolicy(BaseModel):
     onebot_allowed_users: list[str] | None = None
     feishu_allowed_chats: list[str] | None = None
     qq_allowed_chats: list[str] | None = None
+    qq_group_help_enabled: bool = True
+    qq_private_help_enabled: bool = True
     media_admin_only: bool = False
     chat_rate_limit_per_hour: int = Field(default=0, ge=0, le=500)
     media_daily_limit: int = Field(default=0, ge=0, le=100)
@@ -158,6 +162,18 @@ class BotControlsPolicy(BaseModel):
             self.find_group_user_rule(chat_id, sender_open_id)
             or self.find_private_user_rule(chat_id, sender_open_id)
         )
+
+    def is_help_allowed(self, chat_id: str, sender_open_id: str, *, is_admin: bool = False) -> bool:
+        if is_admin:
+            return True
+        rule = self.find_user_rule(chat_id, sender_open_id)
+        if rule is not None and rule.allow_help is not None:
+            return rule.allow_help
+        if chat_id.startswith(("onebot:group:", "qq:group:")):
+            return self.qq_group_help_enabled
+        if chat_id.startswith(("onebot:private:", "qq:private:", "qq:c2c:")):
+            return self.qq_private_help_enabled
+        return True
 
     @field_validator("paused_channels")
     @classmethod

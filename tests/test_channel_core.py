@@ -35,6 +35,7 @@ from xclaw.observability.controls import (
     save_bot_controls,
 )
 from xclaw.observability.runtime import BotRuntimeReporter
+from xclaw.pipeline.export import LATEST_IMAGE_PREFIX
 from xclaw.pipeline.heartbeat import Heartbeat
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
@@ -83,6 +84,102 @@ async def test_watch_commands_and_agent_store_the_actual_sender(workspace, setti
         ("reminder", "ou_reminder"), ("watch", "ou_watch"), ("watch", "ou_agent"),
         ("reminder", None),
     ]
+
+
+@pytest.mark.parametrize(("chat_id", "channel", "group_id", "toggle"), [
+    ("onebot:group:12345", "onebot", "12345", "qq_group_help_enabled"),
+    ("qq:group:team", "qq", "team", "qq_group_help_enabled"),
+    ("onebot:private:10001", "onebot", None, "qq_private_help_enabled"),
+    ("qq:private:10001", "qq", None, "qq_private_help_enabled"),
+    ("qq:c2c:10001", "qq", None, "qq_private_help_enabled"),
+])
+@pytest.mark.parametrize(("enabled", "allow_help", "sender", "allowed"), [
+    (False, None, "10001", False),
+    (False, True, "10001", True),
+    (True, False, "10001", False),
+    (False, False, "10002", True),
+])
+async def test_help_policy_gates_commands_and_natural_help(
+    workspace, settings, chat_id, channel, group_id, toggle, enabled, allow_help, sender, allowed,
+):
+    db, _ = workspace
+    rule = (
+        GroupUserRule(channel=channel, group_id=group_id, user_id=sender, allow_help=allow_help)
+        if group_id else PrivateUserRule(channel=channel, user_id=sender, allow_help=allow_help)
+    )
+    policy = BotControlsPolicy.model_validate({
+        toggle: enabled,
+        "group_user_rules" if group_id else "private_user_rules": [rule],
+    })
+    save_bot_controls(db, policy)
+    messenger = Messenger()
+    router = ScriptedRouter([
+        call_chunks("get_bot_help", "{}", "help"),
+        [choice({"content": "回答帮助请求。"}, "stop")],
+    ])
+    service = AssistantService(
+        db, settings, messenger, router=router, admin_open_ids=frozenset({"10002"}),
+    )
+    assert service.is_help_allowed(chat_id, sender) is allowed
+    assert service.is_help_allowed(chat_id, sender, policy) is allowed
+    for index, body in enumerate(("/help", "/unknown", "你有哪些命令")):
+        assert await service.handle_text_message(
+            chat_id=chat_id, message_id=str(index), text=body, sender_open_id=sender,
+        )
+    if allowed:
+        assert messenger.replies[0][0] == "0"
+        assert messenger.texts[0][1] == core._UNKNOWN_COMMAND_REPLY
+    else:
+        assert all(message_id != "0" for message_id, _ in messenger.replies)
+        refusal = (
+            core._restricted_message(rule, "/help 查看命令") if allow_help is False
+            else "当前会话已关闭 /help 查看命令功能。"
+        )
+        assert messenger.texts[:2] == [("0", refusal), ("1", "未知命令。")]
+    result = json.loads(router.requests[-1][0][-1]["content"])
+    assert result["ok"] is allowed
+    if allowed:
+        assert result["result"] == service.current_help_text()
+        assert "/clear" in result["result"]
+    else:
+        assert result["error"] == refusal
+        assert "不要建议使用 /help" in router.requests[0][0][0]["content"]
+
+
+async def test_natural_clear_only_resets_current_chat(workspace, settings):
+    db, _ = workspace
+    chat_id, other_chat = "qq:group:team", "qq:c2c:member"
+    for chat in (chat_id, other_chat):
+        db.append_chat_turn(chat, "previous question", "previous answer")
+        db.set_app_setting(f"{LATEST_IMAGE_PREFIX}{chat}", "image-key")
+    db.add_user_memory("member", "saved preference")
+    router = ScriptedRouter([
+        call_chunks("clear_conversation_history", '{"chat_id":"qq:c2c:member"}', "invalid"),
+        call_chunks("clear_conversation_history", "{}", "clear"),
+        [choice({"content": "已经清空了。"}, "stop")],
+        [choice({"content": "新话题。"}, "stop")],
+    ])
+    service = AssistantService(db, settings, Messenger(), router=router)
+    assert await service.handle_text_message(
+        chat_id=chat_id, message_id="reset", text="忘掉刚才聊的", sender_open_id="member",
+    )
+    results = [json.loads(message["content"]) for message in router.requests[2][0]
+               if message["role"] == "tool"]
+    assert not results[0]["ok"]
+    assert results[1]["ok"] and results[1]["result"]["cleared_messages"] == 2
+    assert all(message.get("content") not in ("previous question", "previous answer")
+               for message in router.requests[2][0])
+    assert db.list_recent_chat_messages(chat_id) == []
+    assert db.get_app_setting(f"{LATEST_IMAGE_PREFIX}{chat_id}") is None
+    assert len(db.list_recent_chat_messages(other_chat)) == 2
+    assert db.get_app_setting(f"{LATEST_IMAGE_PREFIX}{other_chat}") == "image-key"
+    assert db.list_user_memories("member")[0]["content"] == "saved preference"
+    assert await service.handle_text_message(
+        chat_id=chat_id, message_id="next", text="新话题", sender_open_id="member",
+    )
+    assert router.requests[-1][0][1:] == [{"role": "user", "content": "新话题"}]
+    assert service.clear_chat_history(chat_id) == 2
+    assert service.clear_chat_history(chat_id) == 0
 
 
 async def test_assistant_pause_and_chat_allowlists_apply_to_all_message_entries(
@@ -764,7 +861,9 @@ async def test_plugins_register_tools_and_append_prompt_context(workspace, setti
     assert await service._run_agent("chat", "Test the tool", sender_open_id="sender") == "Done"
     messages, options = model.requests[0]
     assert "Existing context\n\nPlugin context for chat and sender" in messages[0]["content"]
-    assert [tool["function"]["name"] for tool in options["tools"]] == ["extra_tool", "plugin_tool"]
+    assert [tool["function"]["name"] for tool in options["tools"]] == [
+        "clear_conversation_history", "get_bot_help", "extra_tool", "plugin_tool",
+    ]
     assert calls == [("extra", "chat", "sender"), ("plugin", "chat", "sender")]
     assert json.loads(model.requests[1][0][-1]["content"]) == {"ok": True, "result": "tool result"}
 

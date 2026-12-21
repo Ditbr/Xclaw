@@ -3,6 +3,8 @@ package io.xclaw.mobile
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowCompat
 import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.xclaw.mobile.databinding.ActivityNapcatBinding
@@ -45,7 +47,13 @@ internal class NapCatLogPanel(
     init {
         binding.logMode.addOnButtonCheckedListener { _, _, checked -> if (checked) showMode() }
         binding.logLevel.setOnCheckedStateChangeListener { _, _ -> renderLogs(followEnd = pausedLines == null) }
-        binding.logSearch.doAfterTextChanged { renderLogs(followEnd = pausedLines == null) }
+        binding.logSearch.doAfterTextChanged {
+            updateSearchButton()
+            renderLogs(followEnd = pausedLines == null)
+        }
+        binding.logSearchToggle.setOnClickListener {
+            showSearch(!binding.logSearchLayout.isVisible)
+        }
         binding.logClearButton.setOnClickListener {
             synchronized(liveLines) { liveLines.clear() }
             if (pausedLines != null) pausedLines = emptyList()
@@ -68,6 +76,7 @@ internal class NapCatLogPanel(
     }
 
     fun start(page: CoroutineScope, transport: NapCatTransport) {
+        if (scope === page && this.transport === transport) return
         scope = page
         this.transport = transport
         showMode()
@@ -78,6 +87,11 @@ internal class NapCatLogPanel(
         stopLive()
         transport = null
         historyJob?.cancel()
+        historyJob = null
+        if (binding.logSearch.hasFocus()) {
+            binding.logSearch.clearFocus()
+            WindowCompat.getInsetsController(activity.window, binding.root).hide(WindowInsetsCompat.Type.ime())
+        }
         dialog?.dismiss()
         dialog = null
     }
@@ -91,9 +105,27 @@ internal class NapCatLogPanel(
         historyLines = emptyList()
         historyMessage = ""
         binding.logSearch.text?.clear()
+        showSearch(false)
         binding.logLevel.check(R.id.log_level_all)
         updatePauseButton()
         renderLogs()
+    }
+
+    private fun showSearch(expanded: Boolean) {
+        if (!expanded && binding.logSearch.hasFocus()) {
+            binding.logSearch.clearFocus()
+            WindowCompat.getInsetsController(activity.window, binding.root).hide(WindowInsetsCompat.Type.ime())
+        }
+        binding.logSearchLayout.isVisible = expanded
+        updateSearchButton()
+    }
+
+    private fun updateSearchButton() {
+        binding.logSearchToggle.text = when {
+            binding.logSearchLayout.isVisible -> "收起 ▴"
+            !binding.logSearch.text.isNullOrBlank() -> "已筛选 ▾"
+            else -> "搜索 ▾"
+        }
     }
 
     private fun showMode() {
@@ -228,8 +260,10 @@ internal class NapCatLogPanel(
                 if (!authenticationError(error)) setHistory(emptyList(), error.message ?: "无法读取历史日志")
                 binding.logFileButton.text = selectedFile ?: "选择日志文件"
             } finally {
-                binding.logFileButton.isEnabled = files.isNotEmpty()
-                binding.logRefreshButton.isEnabled = true
+                if (isActive) {
+                    binding.logFileButton.isEnabled = files.isNotEmpty()
+                    binding.logRefreshButton.isEnabled = true
+                }
             }
         }
     }

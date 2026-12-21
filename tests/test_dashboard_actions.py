@@ -167,12 +167,15 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
             "onebot_allowed_users": [],
             "paused_channels": ["onebot", "feishu", "onebot"],
             "media_admin_only": True, "media_daily_limit": 4,
+            "qq_group_help_enabled": False, "qq_private_help_enabled": False,
         })
         assert put.status_code == 200 and put.json()["ok"]
         assert put.json()["effective"]["onebot_allowed_groups"] == [group]
         assert put.json()["effective"]["onebot_allowed_users"] == []
         assert put.json()["effective"]["paused_channels"] == ["feishu", "onebot"]
         assert load_bot_controls(db).media_daily_limit == 4
+        assert not put.json()["effective"]["qq_group_help_enabled"]
+        assert not put.json()["effective"]["qq_private_help_enabled"]
 
         onebot = "/api/bot-controls/channels/onebot"
         result = client.post(onebot, json={"paused": False, "mode": "full"})
@@ -205,6 +208,12 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
             "control_bot_channel": "控制机器人通道",
         }
         assert all("changed_fields" in row["details"] for row in audit)
+        assert any(
+            row["details"]["qq_group_help_enabled"] is False
+            and row["details"]["qq_private_help_enabled"] is False for row in audit
+        )
+        assert audit[0]["details"]["qq_group_help_enabled"] is True
+        assert audit[0]["details"]["qq_private_help_enabled"] is True
     contents = audit_path(settings).read_text()
     identifiers = (
         group, user, *defaults["onebot_allowed_groups"], *defaults["onebot_allowed_users"],
@@ -276,6 +285,7 @@ def test_group_users_upsert_delete_and_redacted_audit(workspace):
         assert rules[0] == {
             "channel": "onebot", "group_id": group_id, "user_id": user_id, "label": label,
             "muted": True, "allow_media": None, "allow_web_tools": None, "allow_watchlist": None,
+            "allow_help": None,
             "chat_rate_limit_per_hour": None, "media_daily_limit": None,
         }
         result = client.put(GROUP_USERS, json={

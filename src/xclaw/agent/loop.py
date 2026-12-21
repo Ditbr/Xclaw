@@ -141,6 +141,9 @@ class AgentLoop:
         self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
         self._history = deepcopy(initial_history) if initial_history is not None else []
 
+    def clear_history(self) -> None:
+        self._history.clear()
+
     def _request(
         self,
         active: list[ChatCompletionMessageParam],

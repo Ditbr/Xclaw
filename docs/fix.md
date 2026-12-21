@@ -919,6 +919,25 @@
 
 ---
 
+### FIX-053: QQ 群聊与私聊 `/help` 开关、自然语言命令工具及 Android 界面极简重构
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-21
+* **影响位置**：`src/xclaw/observability/{controls,actions}.py`、`src/xclaw/observability/index.html`、`src/xclaw/channels/{core,onebot,qq}.py`、`src/xclaw/agent/loop.py`、`tests/test_{bot_controls,channel_core,dashboard_actions,feishu,onebot,qq}.py`、`mobile/android/CHANGELOG.md`、`mobile/android/app/src/main/java/io/xclaw/mobile/{SettingsActivity,SettingsDisclosureState,NapCatActivity,NapCatTab,NapCatLogPanel,SecureConfigStore}.kt`、`mobile/android/app/src/main/res/layout/{activity_settings,activity_napcat}.xml`、`mobile/android/app/src/main/res/raw/changelog_history.md`、`mobile/android/app/src/test/java/io/xclaw/mobile/{SettingsDisclosureStateTest,NapCatPanelsTest,ServerProfileStoreTest}.kt`
+* **现象与复现**：
+  * QQ 机器人（官方 QQ 与 OneBot）此前缺少按群聊与个人私聊分别控制 `/help` 查看命令的开关；部分常用操作（群改名、清上下文、看帮助、查群成员）依赖用户精确输入固定指令。
+  * Android 客户端设置页将 ~20 个输入项与操作平铺在单列滚动页，原生 NapCat 页将登录、配置与日志纵向堆叠，单屏信息过密、操作层次不够清爽。
+* **根因分析**：
+  * `BotControlsPolicy` 与单用户规则缺少 `qq_group_help_enabled` / `qq_private_help_enabled` 与 `allow_help` 字段；通道层未把常用固定命令抽象为安全 AI 工具供模型自然语言调用；Android 设置页与 NapCat 页未采用分组折叠与分页式信息架构。
+* **修复方案**：
+  1. **QQ `/help` 群聊与私聊开关**：`controls.py` 新增 `qq_group_help_enabled` / `qq_private_help_enabled` 全局开关及 `GroupUserRule.allow_help` / `PrivateUserRule.allow_help` 三态覆盖（管理员豁免）；`core.py` 拦截禁用的 `/help` 并在禁用时隐藏未知命令中的 `/help` 提示；`onebot.py` 管理员私聊 `/grouprule` 与 `manage_onebot_group_rules` 同步支持 `help` 权限；看板 `index.html` 在全局控制与权限工作台补齐对应开关与徽标。
+  2. **自然语言智能判断固定命令**：在保留原有固定命令快捷直达的同时，新增 `set_my_group_nickname`（强制绑定当前发言者）、`clear_conversation_history`（仅限当前会话）、`get_bot_help`（严格遵循 `/help` 开关）等结构化 AI 工具并更新提示词引导，使助手可根据自然语言意图自主触发对应操作。
+  3. **Android 界面极简重构（`v0.1.13`）**：
+     - `SettingsActivity` 重组为 5 张清晰卡片（服务器连接、外观与安全、系统告警、应用更新、连接诊断），默认仅露出核心项，配置档管理收进弹窗，高级连接/自定义更新源/连接诊断默认折叠，生物锁与告警子项仅在开启时展示，常用偏好自动保存。
+     - `NapCatActivity` 改为顶部三段标签页（`状态` | `配置` | `日志`），支持折叠账号管理与日志搜索，按需连接实时日志流。
+* **修复结果**：
+  * `ruff check`、`check-dashboard-frontend.py`、`git diff --check` 全绿；Python 全量 `pytest` **`1,635 passed`**（新增 48 项测试）；Android Debug 构建与全量单测 **`88/88 passed`**（含新增 `SettingsDisclosureStateTest` 与 `NapCatPanelsTest`）。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

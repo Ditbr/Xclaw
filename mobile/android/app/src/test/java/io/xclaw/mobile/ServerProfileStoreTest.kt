@@ -109,4 +109,42 @@ class ServerProfileStoreTest {
         store.switchProfile("default").getOrThrow()
         assertEquals(changed, store.load().getOrThrow())
     }
+
+    @Test fun immediatePreferencesDoNotPersistUnsavedConnectionFields() {
+        val saved = store.load().getOrThrow().copy(
+            targetUrl = "https://fixture.invalid",
+            dashboardToken = "fixture-dashboard",
+            napcatToken = "fixture-napcat",
+            updateSource = "https://updates.invalid",
+        )
+        store.save(saved).getOrThrow()
+        val draft = saved.copy(
+            targetUrl = "invalid input",
+            dashboardToken = "fixture-draft",
+            napcatToken = "fixture-draft",
+            updateSource = "invalid update source",
+            biometricLockEnabled = true,
+            biometricRelockTimeoutMs = 0,
+            screenSecurityEnabled = false,
+            themeMode = "dark",
+            diagnosticAlertsEnabled = true,
+            diagnosticAlertIntervalMinutes = 15,
+        )
+        val expected = saved.copy(
+            biometricLockEnabled = true,
+            biometricRelockTimeoutMs = 0,
+            screenSecurityEnabled = false,
+            themeMode = "dark",
+            diagnosticAlertsEnabled = true,
+            diagnosticAlertIntervalMinutes = 15,
+        )
+        assertEquals(expected, store.savePreferences(draft).getOrThrow())
+        assertEquals(expected, store.load().getOrThrow())
+        val other = ServerProfile("other", "另一服务器")
+        store.addProfile(other).getOrThrow()
+        store.switchProfile(other.id).getOrThrow()
+        assertEquals(other.applyTo(expected), store.load().getOrThrow())
+        assertTrue(store.savePreferences(draft.copy(themeMode = "light")).isFailure)
+        assertEquals(other.applyTo(expected), store.load().getOrThrow())
+    }
 }

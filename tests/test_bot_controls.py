@@ -26,6 +26,7 @@ def test_group_user_rule_normalizes_identity_and_label(fields, key):
     assert rule.label == "值班经理 周末班"
     assert rule.muted is False
     assert rule.allow_media is rule.allow_web_tools is rule.allow_watchlist is None
+    assert rule.allow_help is None
     assert rule.chat_rate_limit_per_hour is rule.media_daily_limit is None
     assert GroupUserRule(**fields, label=f"  {'x' * 40}  ").label == "x" * 40
 
@@ -90,6 +91,7 @@ def test_private_rule_normalization(channel, user_id, normalized):
     assert PrivateUserRule.model_validate_json(rule.model_dump_json()) == rule
     assert rule.muted is False
     assert rule.allow_media is rule.allow_web_tools is rule.allow_watchlist is None
+    assert rule.allow_help is None
     assert rule.chat_rate_limit_per_hour is rule.media_daily_limit is None
 
 
@@ -127,3 +129,37 @@ def test_private_rule_capacity_and_lookup_precedence():
         assert policy.find_user_rule(chat, "12345") is None
     assert policy.find_user_rule("onebot:private:12345", "") is None
     assert BotControlsPolicy.model_validate({"group_user_rules": []}).private_user_rules == []
+
+
+@pytest.mark.parametrize(("chat_id", "channel", "group_id", "toggle"), [
+    ("onebot:group:12345", "onebot", "12345", "qq_group_help_enabled"),
+    ("qq:group:abc_group", "qq", "abc_group", "qq_group_help_enabled"),
+    ("onebot:private:67890", "onebot", None, "qq_private_help_enabled"),
+    ("qq:private:67890", "qq", None, "qq_private_help_enabled"),
+    ("qq:c2c:67890", "qq", None, "qq_private_help_enabled"),
+    ("oc_group", "feishu", "oc_group", None),
+])
+@pytest.mark.parametrize("allow_help", [None, True, False])
+def test_help_policy_precedence(chat_id, channel, group_id, toggle, allow_help):
+    user = "67890"
+    default = BotControlsPolicy.model_validate({})
+    assert default.qq_group_help_enabled and default.qq_private_help_enabled
+    assert default.is_help_allowed(chat_id, user)
+    rule = (
+        GroupUserRule(channel=channel, group_id=group_id, user_id=user, allow_help=allow_help)
+        if group_id else PrivateUserRule(channel=channel, user_id=user, allow_help=allow_help)
+    )
+    for enabled in (True, False):
+        policy = BotControlsPolicy.model_validate({
+            **({toggle: enabled} if toggle else {
+                "qq_group_help_enabled": False, "qq_private_help_enabled": False,
+            }),
+            "group_user_rules" if group_id else "private_user_rules": [rule],
+        })
+        policy = BotControlsPolicy.model_validate_json(policy.model_dump_json())
+        expected = enabled if toggle else True
+        assert policy.is_help_allowed(chat_id, "67891") is expected
+        assert policy.is_help_allowed(chat_id, user) is (
+            expected if allow_help is None else allow_help
+        )
+        assert policy.is_help_allowed(chat_id, user, is_admin=True)

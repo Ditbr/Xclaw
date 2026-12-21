@@ -3005,6 +3005,26 @@ function buildControlsForm(controls, reason) {
     yesNo(envDefaults.media_admin_only), 'ctrl-hint');
   box.onchange = markDirty;
 
+  const helpBoxes = {};
+  for (const [key, label, hint] of [
+    ['qq_group_help_enabled', 'QQ 群聊允许 /help 查看命令', '关闭后群聊不再响应 /help。'],
+    ['qq_private_help_enabled', 'QQ 私聊允许 /help 查看命令', '关闭后私聊不再响应 /help。']
+  ]) {
+    const field = add(form, 'label', undefined, 'ctrl-field');
+    const row = add(field, 'span', undefined, 'ctrl-check');
+    const helpBox = add(row, 'input');
+    helpBox.name = key;
+    helpBox.id = 'ctrl-' + key;
+    helpBox.type = 'checkbox';
+    helpBox.checked = effective[key] !== false;
+    helpBox.disabled = Boolean(reason);
+    if (reason) helpBox.title = reason;
+    add(row, 'span', label);
+    add(field, 'span', hint + ' · 默认开启', 'ctrl-hint');
+    helpBox.onchange = markDirty;
+    helpBoxes[key] = helpBox;
+  }
+
   const bar = add(form, 'div', undefined, 'ctrl-bar ctrl-span');
   const save = add(bar, 'button', '保存并立即生效', 'btn primary');
   save.type = 'submit';
@@ -3053,6 +3073,8 @@ function buildControlsForm(controls, reason) {
       paused_channels: [...(latest.paused_channels ?? [])],
       onebot_mode_override: latest.onebot_mode_override ?? null,
       media_admin_only: box.checked,
+      qq_group_help_enabled: helpBoxes.qq_group_help_enabled.checked,
+      qq_private_help_enabled: helpBoxes.qq_private_help_enabled.checked,
       group_user_rules: [...(latest.group_user_rules ?? [])],
       private_user_rules: [...(latest.private_user_rules ?? [])]
     };
@@ -3193,6 +3215,7 @@ function userRuleBody(rule) {
     user_id: rule.user_id,
     label: rule.label ?? '',
     muted: Boolean(rule.muted),
+    allow_help: rule.allow_help ?? null,
     allow_media: rule.allow_media ?? null,
     allow_web_tools: rule.allow_web_tools ?? null,
     allow_watchlist: rule.allow_watchlist ?? null,
@@ -3239,6 +3262,9 @@ function permRefresh() {
 function permRuleMarks(rule) {
   const marks = [];
   if (rule.muted) marks.push(['已屏蔽（忽略全部消息）', 'bad']);
+  if (rule.allow_help != null) {
+    marks.push([rule.allow_help ? '允许 /help' : '禁 /help', rule.allow_help ? 'good' : 'bad']);
+  }
   for (const [key, label] of [['allow_media', '生图'], ['allow_web_tools', '联网'],
     ['allow_watchlist', '定时任务']]) {
     if (rule[key] != null) marks.push([label + '：' + (rule[key] ? '允许' : '禁止'), rule[key] ? 'good' : 'warn']);
@@ -3823,6 +3849,7 @@ function buildPermRuleForm(scope, reason) {
   muteBox.onchange = markDirty;
 
   const triFields = [
+    ['allow_help', '/help 查看命令'],
     ['allow_media', '生图与文件生成'],
     ['allow_web_tools', '联网工具'],
     ['allow_watchlist', '定时提醒与监控']

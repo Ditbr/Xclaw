@@ -488,6 +488,8 @@ def persist_bot_controls(
             "paused_channel_count": len(after["paused_channels"]),
             "onebot_mode_overridden": after["onebot_mode_override"] is not None,
             "media_admin_only": after["media_admin_only"],
+            "qq_group_help_enabled": after["qq_group_help_enabled"],
+            "qq_private_help_enabled": after["qq_private_help_enabled"],
             "chat_rate_limit_enabled": after["chat_rate_limit_per_hour"] > 0,
             "media_daily_limit_enabled": after["media_daily_limit"] > 0,
             "group_user_rule_count": len(after["group_user_rules"]),

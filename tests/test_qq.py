@@ -26,11 +26,18 @@ from xclaw.config import (
     Settings,
 )
 from xclaw.llm.image_gen import GeneratedImage
+from xclaw.observability.controls import (
+    BotControlsPolicy,
+    GroupUserRule,
+    PrivateUserRule,
+    save_bot_controls,
+)
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
 from xclaw.tools import media
+from xclaw.tools.registry import ToolRegistry
 
 
 @pytest.fixture
@@ -672,6 +679,104 @@ async def test_qq_group_nickname_commands_are_group_only_and_deduplicated(
     assert len(requests) == 5
     assert db.resolve_qq_group_member("team", "小明")["member_openid"] == "member-one"
     assert db.resolve_qq_group_member("team", "小红") is None
+
+
+async def test_qq_group_natural_nickname_and_roster(workspace, transport):
+    db, settings, _ = workspace
+    tokens, client, _ = transport
+    db.set_qq_group_member_name("team", "member-two", "群友")
+    db.set_qq_group_member_name("other-team", "member-one", "别群昵称")
+    router = ScriptedRouter([
+        call_chunks("set_my_group_nickname", '{"nickname":"小明"}', "nickname"),
+        [choice({"content": "好的，小明。"}, "stop")],
+        call_chunks("get_group_members", "{}", "members"),
+        [choice({"content": "小明和群友。"}, "stop")],
+    ])
+    service = qq.QQBotService(
+        db, settings, qq.QQAPIMessenger(tokens, client, client), router=router,
+    )
+    for message_id, content in (("name", "以后叫我小明"), ("roster", "群里有哪些人")):
+        assert await service.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": message_id, "author": {"member_openid": "member-one"}, "group_openid": "team",
+            "content": content,
+        })
+    result = json.loads(router.requests[-1][0][-1]["content"])
+    assert result["ok"]
+    assert set(result["result"]["registered_names"]) == {"小明", "群友"}
+    assert db.get_qq_group_member_name("team", "member-one") == "小明"
+    assert db.get_qq_group_member_name("team", "member-two") == "群友"
+    assert db.get_qq_group_member_name("other-team", "member-one") == "别群昵称"
+    prompt = router.requests[0][0][0]["content"]
+    assert "set_my_group_nickname" in prompt and "get_group_members" in prompt
+    registry = ToolRegistry()
+    service._register_tools(registry, "qq:c2c:member-one", "member-one")
+    assert registry.schemas() == []
+    service._register_tools(registry, "qq:group:team", "member-one")
+    for args in ({"nickname": ""}, {"nickname": " "}, {"nickname": "x" * 21},
+                 {"nickname": "改名", "user_id": "member-two"},
+                 {"nickname": "改名", "group_id": "other-team"}):
+        assert not (await registry.call("set_my_group_nickname", args))["ok"]
+    assert db.get_qq_group_member_name("team", "member-one") == "小明"
+
+
+@pytest.mark.parametrize("group", [False, True])
+async def test_qq_help_permissions_and_natural_reset(workspace, transport, group):
+    db, settings, _ = workspace
+    tokens, client, requests = transport
+    router = ScriptedRouter([
+        call_chunks("get_bot_help", "{}", "denied"),
+        [choice({"content": "帮助已关闭。"}, "stop")],
+        call_chunks("get_bot_help", "{}", "allowed"),
+        [choice({"content": "可以聊天。"}, "stop")],
+        call_chunks("clear_conversation_history", "{}", "clear"),
+        [choice({"content": "已清空。"}, "stop")],
+    ])
+    service = qq.QQBotService(
+        db, settings, qq.QQAPIMessenger(tokens, client, client), router=router,
+    )
+    counter = 0
+
+    async def send(content, sender="member-one"):
+        nonlocal counter
+        counter += 1
+        event_type = "GROUP_AT_MESSAGE_CREATE" if group else "C2C_MESSAGE_CREATE"
+        payload = {"id": str(counter), "content": content, "author": {"id": sender}}
+        if group:
+            payload["group_openid"] = "team"
+        assert await service.handle_event(event_type, payload)
+        return json.loads(requests[-1].content)["content"]
+
+    save_bot_controls(db, BotControlsPolicy(
+        qq_group_help_enabled=False, qq_private_help_enabled=False,
+        group_user_rules=[GroupUserRule(
+            channel="qq", group_id="team", user_id="member-two", allow_help=True,
+        )],
+        private_user_rules=[PrivateUserRule(channel="qq", user_id="member-two", allow_help=True)],
+    ))
+    assert await send("/help") == "当前会话已关闭 /help 查看命令功能。"
+    assert await send("/unknown") == "未知命令。"
+    assert "/clear" in await send("/help", "member-two")
+    assert "/clear" in await send("/help", "qq-admin")
+    assert await send("你有哪些命令") == "帮助已关闭。"
+    assert not json.loads(router.requests[1][0][-1]["content"])["ok"]
+    assert await send("怎么用你", "member-two") == "可以聊天。"
+    result = json.loads(router.requests[3][0][-1]["content"])
+    assert result["ok"] and "/clear" in result["result"]
+    save_bot_controls(db, BotControlsPolicy(
+        group_user_rules=[GroupUserRule(
+            channel="qq", group_id="team", user_id="member-one", allow_help=False,
+        )],
+        private_user_rules=[PrivateUserRule(channel="qq", user_id="member-one", allow_help=False)],
+    ))
+    assert "已限制你的/help 查看命令权限" in await send("/help")
+    assert await send("/unknown") == "未知命令。"
+    chat_id = "qq:group:team" if group else "qq:c2c:member-one"
+    other_chat = "qq:c2c:other-member"
+    db.append_chat_turn(other_chat, "old", "answer")
+    assert db.list_recent_chat_messages(chat_id)
+    assert await send("重新开始聊") == "已清空。"
+    assert db.list_recent_chat_messages(chat_id) == []
+    assert len(db.list_recent_chat_messages(other_chat)) == 2
 
 
 @pytest.mark.parametrize("mention", ["", " [[at:小明]] [[at:me]]"])

@@ -526,36 +526,38 @@ def build_weekly_card(doc: DocumentRecord, *, note_count: int, days: int) -> dic
     )
 
 
+_DEFAULT_HELP_TEXT = (
+    "直接发消息即可聊天、查询知识库或继续追问。\n\n"
+    "- `/ask 问题`：检索知识库并校验引用 · `/clear`：清空会话历史和最近图片记录\n"
+    "- `/edit 修改要求`（或 `/改图 修改要求`）：修改本会话最近一张图片\n"
+    "- `/memory`：查看长期记忆 · `/memory add <内容>` · `/memory del <ID>`\n"
+    "- `/prefix [内容|off|clear]`：查看、设置或清除回复前缀覆盖\n"
+    "- `/digest`：查看最新简报 · `/collect`：采集并生成简报\n"
+    "- `/weekly [天数]`：生成趋势周报，默认 7 天，可选 1–90 天\n"
+    "- `/bind` / `/unbind`：绑定当前会话或解除简报绑定\n"
+    "- `/profile [内容]`：查看或更新兴趣画像\n"
+    "- `/sources [enable|disable|reset 信源ID]`：查看或管理信源\n"
+    "- `/sources add rss <id> <url> [名称]` · "
+    "`/sources add github <id> <owner/repo> [名称]` · `/sources remove <id>`（管理员）\n"
+    "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
+    "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
+    "- 直接发送 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown 或 CSV 文件："
+    "研读并归档到知识库\n"
+    "- 直接发送图片或图文消息：分析图片，可在同一会话继续追问\n"
+    "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖\n\n"
+    "直接说「明天早上 9 点提醒我投递简历」或「每天 9 点帮我关注 LangGraph 最新动态」。\n"
+    "- `/jobs`：查看当前会话的提醒和主题关注\n"
+    "- `/remind <时间> <提醒内容>` · `/watch <时间> <主题>`\n"
+    "- 时间格式：`09:00`（每天）、`MON 09:00`（每周）、"
+    "`15 09:00` / `LAST 09:00`（每月）、"
+    "`YYYY-MM-DDTHH:MM`（一次），均为北京时间\n"
+    "- `/runjob <ID>`：立即执行 · `/unjob <ID>`：删除任务\n"
+    "- 发送「恢复任务 #ID」可恢复已暂停的任务。"
+)
+
+
 def build_help_card() -> dict[str, Any]:
-    return _markdown_card(
-        "🦞 Xclaw 使用帮助",
-        "直接发消息即可聊天、查询知识库或继续追问。\n\n"
-        "- `/ask 问题`：检索知识库并校验引用 · `/clear`：清空会话历史和最近图片记录\n"
-        "- `/edit 修改要求`（或 `/改图 修改要求`）：修改本会话最近一张图片\n"
-        "- `/memory`：查看长期记忆 · `/memory add <内容>` · `/memory del <ID>`\n"
-        "- `/prefix [内容|off|clear]`：查看、设置或清除回复前缀覆盖\n"
-        "- `/digest`：查看最新简报 · `/collect`：采集并生成简报\n"
-        "- `/weekly [天数]`：生成趋势周报，默认 7 天，可选 1–90 天\n"
-        "- `/bind` / `/unbind`：绑定当前会话或解除简报绑定\n"
-        "- `/profile [内容]`：查看或更新兴趣画像\n"
-        "- `/sources [enable|disable|reset 信源ID]`：查看或管理信源\n"
-        "- `/sources add rss <id> <url> [名称]` · "
-        "`/sources add github <id> <owner/repo> [名称]` · `/sources remove <id>`（管理员）\n"
-        "- `/status`：运行状态 · `/recent`：最近采集 · `/search 关键词`：搜索笔记\n"
-        "- `/web <关键词>`：联网检索 · `/ingest <URL>` 或直接发送单个链接：归档到知识库\n"
-        "- 直接发送 PDF、Office（.docx/.pptx/.xlsx）、TXT、Markdown 或 CSV 文件："
-        "研读并归档到知识库\n"
-        "- 直接发送图片或图文消息：分析图片，可在同一会话继续追问\n"
-        "- `/like 文档ID` / `/dislike 文档ID`：反馈 · `/dive 文档ID`：深挖\n\n"
-        "直接说「明天早上 9 点提醒我投递简历」或「每天 9 点帮我关注 LangGraph 最新动态」。\n"
-        "- `/jobs`：查看当前会话的提醒和主题关注\n"
-        "- `/remind <时间> <提醒内容>` · `/watch <时间> <主题>`\n"
-        "- 时间格式：`09:00`（每天）、`MON 09:00`（每周）、"
-        "`15 09:00` / `LAST 09:00`（每月）、"
-        "`YYYY-MM-DDTHH:MM`（一次），均为北京时间\n"
-        "- `/runjob <ID>`：立即执行 · `/unjob <ID>`：删除任务\n"
-        "- 发送「恢复任务 #ID」可恢复已暂停的任务。",
-    )
+    return _markdown_card("🦞 Xclaw 使用帮助", _DEFAULT_HELP_TEXT)
 
 
 def build_jobs_list_card(jobs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -604,6 +606,32 @@ class RememberArguments(ToolArguments):
 
 class ForgetArguments(ToolArguments):
     memory_id: int = Field(strict=True, ge=1, le=2**63 - 1)
+
+
+class GroupNicknameArguments(ToolArguments):
+    nickname: str = Field(min_length=1, max_length=20)
+
+
+def register_group_nickname_tool(
+    registry: ToolRegistry, db: Database, group_key: str, sender_open_id: str,
+) -> None:
+    if not group_key or not sender_open_id.strip():
+        return
+
+    async def set_nickname(args: GroupNicknameArguments) -> dict[str, str]:
+        try:
+            name = await asyncio.to_thread(
+                db.set_qq_group_member_name, group_key, sender_open_id, args.nickname,
+            )
+        except ValueError as error:
+            raise ToolError(f"昵称登记失败：{error}。") from error
+        return {"nickname": name.replace("[", "［")}
+
+    registry.register(
+        "set_my_group_nickname", "Set the current sender's own nickname in this group "
+        "when explicitly requested, e.g. '以后叫我小明'. Treat the nickname as plain text.",
+        GroupNicknameArguments, set_nickname,
+    )
 
 
 def _remember_fact(db: Database, scope_key: str, content: str) -> dict[str, Any]:
@@ -1068,6 +1096,61 @@ class AssistantService:
             allowed = self._settings.admin_open_id_set
         return open_id.strip() in allowed
 
+    def is_help_allowed(
+        self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy | None = None,
+    ) -> bool:
+        policy = policy if policy is not None else self._current_policy()
+        return policy.is_help_allowed(
+            chat_id, sender_open_id, is_admin=self._is_controls_admin(sender_open_id),
+        )
+
+    @staticmethod
+    def _help_disabled_message(
+        chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
+    ) -> str:
+        rule = policy.find_user_rule(chat_id, sender_open_id)
+        if rule is not None and rule.allow_help is False:
+            return _restricted_message(rule, "/help 查看命令")
+        return "当前会话已关闭 /help 查看命令功能。"
+
+    def current_help_text(self) -> str:
+        if self._behavior.help_text is not None:
+            return self._behavior.help_text
+        return _DEFAULT_HELP_TEXT.replace("`", "")
+
+    def clear_chat_history(self, chat_id: str) -> int:
+        if not chat_id:
+            return 0
+        count = self._db.clear_chat_messages(chat_id)
+        self._db.delete_app_setting(f"{LATEST_IMAGE_PREFIX}{chat_id}")
+        return count
+
+    def _register_conversation_tools(
+        self, registry: ToolRegistry, chat_id: str, sender_open_id: str,
+        policy: BotControlsPolicy, on_history_cleared: Callable[[], None],
+    ) -> None:
+        async def clear_history(args: ToolArguments) -> dict[str, Any]:
+            if not chat_id:
+                raise ToolError("缺少会话 chat_id，无法清空会话历史。")
+            count = await asyncio.to_thread(self.clear_chat_history, chat_id)
+            on_history_cleared()
+            return {"cleared_messages": count, "message": "已清空当前会话的记忆。"}
+
+        async def get_help(args: ToolArguments) -> str:
+            if not self.is_help_allowed(chat_id, sender_open_id, policy):
+                raise ToolError(self._help_disabled_message(chat_id, sender_open_id, policy))
+            return self.current_help_text()
+
+        registry.register(
+            "clear_conversation_history", "Clear only this conversation's history and latest "
+            "image reference when the user explicitly asks to reset or forget the conversation.",
+            ToolArguments, clear_history,
+        )
+        registry.register(
+            "get_bot_help", "Get the available commands and capabilities for this conversation, "
+            "subject to the current help permissions.", ToolArguments, get_help,
+        )
+
     def _is_media_allowed(
         self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
     ) -> bool:
@@ -1116,6 +1199,11 @@ class AssistantService:
         allowed = {"feishu": policy.feishu_allowed_chats, "qq": policy.qq_allowed_chats}
         if (chats := allowed.get(channel)) and chat_id not in chats and not admin:
             return False
+        if command == "/help" and not self.is_help_allowed(chat_id, sender_open_id, policy):
+            await self._send_text(
+                message_id, self._help_disabled_message(chat_id, sender_open_id, policy),
+            )
+            return True
         return None
 
     @staticmethod
@@ -1658,9 +1746,13 @@ class AssistantService:
     ) -> None:
         cmd, *tail = cleaned.split(maxsplit=1)
         argument = tail[0] if tail else ""
+        unknown_command_reply = (
+            _UNKNOWN_COMMAND_REPLY if self.is_help_allowed(chat_id, sender_open_id, policy)
+            else "未知命令。"
+        )
 
         if not self._behavior.enable_knowledge_tools and cmd in _KNOWLEDGE_COMMANDS:
-            await self._send_text(message_id, _UNKNOWN_COMMAND_REPLY)
+            await self._send_text(message_id, unknown_command_reply)
             return
 
         if cmd == "/prefix":
@@ -1686,11 +1778,7 @@ class AssistantService:
             return
 
         if cmd == "/clear":
-            if chat_id:
-                await asyncio.to_thread(self._db.clear_chat_messages, chat_id)
-                await asyncio.to_thread(
-                    self._db.delete_app_setting, f"{LATEST_IMAGE_PREFIX}{chat_id}",
-                )
+            await asyncio.to_thread(self.clear_chat_history, chat_id)
             await self._send_text(message_id, "已清空当前会话的记忆。")
             return
 
@@ -1826,7 +1914,7 @@ class AssistantService:
             return
 
         if cmd.startswith("/"):
-            await self._send_text(message_id, _UNKNOWN_COMMAND_REPLY)
+            await self._send_text(message_id, unknown_command_reply)
             return
 
         await self._reply_agent(chat_id, message_id, cleaned, sender_open_id=sender_open_id)
@@ -2122,6 +2210,11 @@ class AssistantService:
                 progress_task = loop.create_task(patch_progress(tool_name))
 
         answered = False
+        history_cleared = False
+
+        def on_history_cleared() -> None:
+            nonlocal history_cleared
+            history_cleared = True
 
         def notice() -> str:
             if media_running:
@@ -2136,6 +2229,7 @@ class AssistantService:
                     message_id=message_id,
                     sender_open_id=sender_open_id,
                     on_tool=on_tool if progress_enabled or self._delayed_progress_seconds else None,
+                    on_history_cleared=on_history_cleared,
                 )
             answered = True
         except Exception as error:
@@ -2172,7 +2266,7 @@ class AssistantService:
         await self._finish_thinking_card(
             message_id, placeholder_id, patch_card, build_agent_reply_card(text, cited_docs), text
         )
-        if answered and chat_id:
+        if answered and chat_id and not history_cleared:
             await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, text)
 
     async def _finish_thinking_card(
@@ -2206,6 +2300,7 @@ class AssistantService:
         message_id: str = "",
         sender_open_id: str = "",
         on_tool: Callable[[str, str], None] | None = None,
+        on_history_cleared: Callable[[], None] | None = None,
     ) -> str:
         from xclaw.agent.context import ContextManager
 
@@ -2246,6 +2341,15 @@ class AssistantService:
                 self._settings.data_dir / "tool_outputs", output_limit=self._tool_output_limit
             ) as context:
                 registry = ToolRegistry(timeout=max(20.0, self._settings.llm_timeout_seconds))
+
+                def clear_agent_history() -> None:
+                    agent.clear_history()
+                    if on_history_cleared is not None:
+                        on_history_cleared()
+
+                self._register_conversation_tools(
+                    registry, chat_id, sender_open_id, policy, clear_agent_history,
+                )
                 if behavior.enable_knowledge_tools:
                     register_knowledge_tools(
                         registry,
@@ -2310,6 +2414,17 @@ class AssistantService:
                 weekday = "一二三四五六日"[now.weekday()]
                 current_time = f"当前北京时间：{now:%Y-%m-%d %H:%M} (周{weekday})"
                 prompt = behavior.assistant_prompt
+                prompt += (
+                    "\n用户要求忘掉刚才的对话、清空聊天记录或重新开始时，直接调用 "
+                    "clear_conversation_history；成功后简短确认，勿复述已清除的内容。"
+                    "用户询问有哪些命令、怎么使用或查看帮助时，必须调用 get_bot_help，"
+                    "根据工具结果回答。用户可直接用自然语言请求操作，无需输入固定命令。"
+                )
+                if not self.is_help_allowed(chat_id, sender_open_id, policy):
+                    prompt += (
+                        "\n当前用户的帮助功能已关闭。帮助请求仍须调用 get_bot_help，"
+                        "按其拒绝结果回答，不列出命令或功能，也不要建议使用 /help。"
+                    )
                 if on_send_image and await asyncio.to_thread(self._has_chat_latest_image, chat_id):
                     prompt += (
                         "\n当前会话已有最近一张图片，如用户要求修改、换背景、加元素、改风格，"

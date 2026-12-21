@@ -25,6 +25,7 @@ from xclaw.llm.image_gen import GeneratedImage
 from xclaw.observability.controls import (
     BotControlsPolicy,
     GroupUserRule,
+    PrivateUserRule,
     load_bot_controls,
     save_bot_controls,
 )
@@ -218,10 +219,12 @@ async def test_casual_chat_uses_media_and_scoped_management_tools(workspace, wir
     messages, options = router.requests[0]
     assert {tool["function"]["name"] for tool in options["tools"]} == {
         "generate_image", "edit_image", "generate_file", "get_group_members",
+        "clear_conversation_history", "get_bot_help", "set_my_group_nickname",
     }
     assert {tool["function"]["name"] for tool in router.requests[1][1]["tools"]} == {
         "generate_image", "edit_image", "generate_file", "list_onebot_groups",
         "list_onebot_group_members", "manage_onebot_group_rules", "manage_onebot_group_jobs",
+        "clear_conversation_history", "get_bot_help",
     }
     prompt = messages[0]["content"]
     for guidance in ("像朋友", "简短直接", "一到三句", "Markdown 标题", "Unicode", "[[at:me]]"):
@@ -754,7 +757,9 @@ async def test_group_member_tool_schema_and_private_scope(workspace, wire, mode)
     service._register_tools(registry, f"onebot:private:{USER}", str(USER))
     assert registry.schemas() == []
     service._register_tools(registry, f"onebot:group:{GROUP}", str(USER))
-    [tool] = registry.schemas()
+    tools = {tool["function"]["name"]: tool for tool in registry.schemas()}
+    assert set(tools) == {"get_group_members", "set_my_group_nickname"}
+    tool = tools["get_group_members"]
     schema = tool["function"]["parameters"]
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]) == {"query", "role", "limit", "refresh"}
@@ -762,6 +767,91 @@ async def test_group_member_tool_schema_and_private_scope(workspace, wire, mode)
         result = await registry.call("get_group_members", arguments)
         assert result["ok"] is False and "Invalid arguments" in result["error"]
     assert socket.requests == []
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_group_nickname_tool_is_sender_scoped(workspace, wire, mode):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    messenger, _ = wire
+    group_key, sender, other = f"onebot:{GROUP}", str(USER), str(USER + 1)
+    db.set_qq_group_member_name(group_key, other, "群友")
+    db.set_qq_group_member_name(f"onebot:{GROUP + 1}", sender, "别群昵称")
+    router = ScriptedRouter([
+        call_chunks("set_my_group_nickname", '{"nickname":"小明"}', "nickname"),
+        [choice({"content": "已登记小明。"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    assert await service.handle_event(message(1, f"[CQ:at,qq={BOT}] 以后叫我小明", group=GROUP))
+    assert db.get_qq_group_member_name(group_key, sender) == "小明"
+    assert db.get_qq_group_member_name(group_key, other) == "群友"
+    assert db.get_qq_group_member_name(f"onebot:{GROUP + 1}", sender) == "别群昵称"
+    assert "set_my_group_nickname" in router.requests[0][0][0]["content"]
+    registry = ToolRegistry()
+    service._register_tools(registry, f"onebot:group:{GROUP}", sender)
+    for args in ({"nickname": ""}, {"nickname": " "}, {"nickname": "x" * 21},
+                 {"nickname": "改名", "user_id": other}, {"nickname": "群友"}):
+        assert not (await registry.call("set_my_group_nickname", args))["ok"]
+    assert db.get_qq_group_member_name(group_key, sender) == "小明"
+    assert db.get_qq_group_member_name(group_key, other) == "群友"
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+@pytest.mark.parametrize("group", [None, 12345])
+async def test_onebot_help_permissions_and_natural_reset(workspace, wire, mode, group):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    settings.onebot_admin_user_ids = "10003"
+    messenger, socket = wire
+    router = ScriptedRouter([
+        call_chunks("get_bot_help", "{}", "denied"),
+        [choice({"content": "帮助已关闭。"}, "stop")],
+        call_chunks("get_bot_help", "{}", "allowed"),
+        [choice({"content": "可以聊天。"}, "stop")],
+        call_chunks("clear_conversation_history", "{}", "clear"),
+        [choice({"content": "已清空。"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    chat_id = f"onebot:group:{group}" if group else "onebot:private:10001"
+    counter = 0
+
+    async def send(body, user=10001):
+        nonlocal counter
+        counter += 1
+        assert await service.handle_event(message(
+            counter, f"[CQ:at,qq={BOT}] {body}" if group else body, user=user, group=group,
+        ))
+        return replies(socket)[-1]
+
+    save_bot_controls(db, BotControlsPolicy(
+        qq_group_help_enabled=False, qq_private_help_enabled=False,
+        group_user_rules=[GroupUserRule(group_id="12345", user_id="10002", allow_help=True)],
+        private_user_rules=[PrivateUserRule(user_id="10002", allow_help=True)],
+    ))
+    assert await send("/help") == "当前会话已关闭 /help 查看命令功能。"
+    assert await send("/unknown") == "未知命令。"
+    assert "/clear" in await send("/help", user=10002)
+    assert "/clear" in await send("/help", user=10003)
+    assert await send("你有哪些命令") == "帮助已关闭。"
+    assert not json.loads(router.requests[1][0][-1]["content"])["ok"]
+    assert await send("怎么用你", user=10002) == "可以聊天。"
+    result = json.loads(router.requests[3][0][-1]["content"])
+    assert result["ok"] and "/clear" in result["result"]
+    assert ("知识库" in result["result"]) is (mode == "full")
+    save_bot_controls(db, BotControlsPolicy(
+        group_user_rules=[GroupUserRule(group_id="12345", user_id="10001", allow_help=False)],
+        private_user_rules=[PrivateUserRule(user_id="10001", allow_help=False)],
+    ))
+    assert "已限制你的/help 查看命令权限" in await send("/help")
+    assert await send("/unknown") == "未知命令。"
+    if mode == "casual":
+        assert await send("/status") == "未知命令。"
+    other_chat = "onebot:private:10004"
+    db.append_chat_turn(other_chat, "old", "answer")
+    assert db.list_recent_chat_messages(chat_id)
+    assert await send("重新开始聊") == "已清空。"
+    assert db.list_recent_chat_messages(chat_id) == []
+    assert len(db.list_recent_chat_messages(other_chat)) == 2
 
 
 async def test_group_capture_speaker_attribution_alias_and_roster(workspace, wire):
@@ -1148,30 +1238,38 @@ async def test_onebot_admin_private_rule_commands(workspace, wire, mode):
         assert await service.handle_event(message(counter, body, user=user, group=group))
         return replies(socket)[-1]
 
-    assert "/grouprule" in await command("/grule")
+    help_text = await command("/grule")
+    assert "/grouprule" in help_text and "help=on/off/default" in help_text
     assert await command("/grouprule list", user=10002) == "该操作仅限 QQ 小号管理员私聊执行。"
     assert await command("/grule list", group=12345) == "请私聊机器人执行群规则管理命令。"
     assert "已保存" in await command(
         '/grouprule set 12345 10002 mute=1 media=deny web=off jobs=allow '
-        'rate=5 media_limit=2 label="测试 用户"'
+        'help=off rate=5 media_limit=2 label="测试 用户"'
     )
     assert "已保存" in await command("/grule set 12345 10002 mute=false media=default")
     [rule] = load_bot_controls(db).group_user_rules
     assert rule.label == "测试 用户" and not rule.muted and rule.allow_media is None
     assert rule.allow_web_tools is False and rule.allow_watchlist is True
+    assert rule.allow_help is False
     assert rule.chat_rate_limit_per_hour == 5 and rule.media_daily_limit == 2
-    assert "10002" in await command("/grule list 12345")
+    summary = await command("/grule list 12345")
+    assert "10002" in summary and "help=deny" in summary
     assert "10002" not in await command("/grule list 12346")
     assert "参数无效" in await command("/grule set 12345 10002 rate=501")
     assert "无效" in await command("/grule set 12345 10002 media=bogus")
     assert load_bot_controls(db).group_user_rules == [rule]
 
-    assert "已保存" in await command("/grule user set 10002 mute=on jobs=deny rate=0")
+    assert "已保存" in await command("/grule user set 10002 mute=on jobs=deny rate=0 help=off")
     assert "已保存" in await command("/grule user set 10002 web=deny mute=off")
     [private] = load_bot_controls(db).private_user_rules
     assert not private.muted and private.chat_rate_limit_per_hour == 0
     assert private.allow_watchlist is private.allow_web_tools is False
-    assert "10002" in await command("/grule user list")
+    assert private.allow_help is False
+    assert "help=deny" in await command("/grule user list")
+    assert "已保存" in await command("/grule user set 10002 help=on")
+    assert load_bot_controls(db).private_user_rules[0].allow_help is True
+    assert "已保存" in await command("/grule user set 10002 help=default")
+    assert load_bot_controls(db).private_user_rules[0].allow_help is None
     summary = await command("/grule list")
     assert "12345" in summary and "私聊用户规则共 1 条" in summary
     assert "12346" in await command("/grule allow list")
@@ -1267,7 +1365,7 @@ async def test_onebot_admin_tools_registration_lookup_and_execution(workspace, w
         call_chunks("list_onebot_group_members", '{"group_id":"12345","query":"张三"}', "members"),
         call_chunks("manage_onebot_group_rules", json.dumps({
             "action": "upsert_group_user", "group_id": "12345", "user_id": "10002",
-            "allow_media": False, "chat_rate_limit_per_hour": 5,
+            "allow_media": False, "allow_help": False, "chat_rate_limit_per_hour": 5,
         }), "rule"),
         [choice({"content": "已配置。"}, "stop")],
     ])
@@ -1291,6 +1389,7 @@ async def test_onebot_admin_tools_registration_lookup_and_execution(workspace, w
     assert {tool["function"]["name"] for tool in router.requests[0][1]["tools"]} >= admin_tools
     [rule] = [rule for rule in load_bot_controls(db).group_user_rules if rule.group_id == "12345"]
     assert rule.allow_media is False and rule.chat_rate_limit_per_hour == 5
+    assert rule.allow_help is False
     results = [
         json.loads(entry["content"]) for entry in router.requests[-1][0] if entry["role"] == "tool"
     ]
@@ -1315,11 +1414,14 @@ async def test_onebot_admin_tools_registration_lookup_and_execution(workspace, w
     rules_tool = "manage_onebot_group_rules"
     await call(rules_tool, action="upsert_group_user", group_id="12345",
                user_id="10002", allow_media=None)
-    await call(rules_tool, action="upsert_private_user", user_id="10002", allow_web_tools=False)
+    await call(rules_tool, action="upsert_private_user", user_id="10002",
+               allow_web_tools=False, allow_help=False)
     payload = await call(rules_tool, action="list")
     assert payload["private_user_rules"][0]["allow_web_tools"] is False
+    assert payload["private_user_rules"][0]["allow_help"] is False
     assert payload["group_user_rules"][-1]["chat_rate_limit_per_hour"] == 5
     assert payload["group_user_rules"][-1]["allow_media"] is None
+    assert payload["group_user_rules"][-1]["allow_help"] is False
     await call(rules_tool, action="allow_group_add", group_id="12349")
     await call(rules_tool, action="allow_group_remove", group_id="12347")
     assert load_bot_controls(db).onebot_allowed_groups == ["12349"]

@@ -8,7 +8,9 @@ import android.net.InetAddresses
 import android.os.Build
 import android.os.Bundle
 import android.text.format.Formatter
+import android.view.View
 import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
@@ -33,7 +35,7 @@ import java.io.File
 import java.util.UUID
 import io.xclaw.mobile.databinding.DialogUpdateChangelogBinding
 
-internal class SettingsThemeDraft : ViewModel() {
+internal class SettingsConnectionDraft : ViewModel() {
     var config: MobileConfig? = null
 }
 
@@ -43,7 +45,9 @@ class SettingsActivity : AppCompatActivity() {
     private val manager get() = app.bridgeManager
 
     private var savedConfig: MobileConfig? = null
-    private val themeDraft by lazy { ViewModelProvider(this)[SettingsThemeDraft::class.java] }
+    private var disclosure = SettingsDisclosureState()
+    private var renderingPreferences = false
+    private val connectionDraft by lazy { ViewModelProvider(this)[SettingsConnectionDraft::class.java] }
     private var working = false
     private var diagnostic = ""
     private var testing = false
@@ -85,35 +89,43 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.toolbar.setNavigationIcon(R.drawable.ic_back)
         binding.toolbar.setNavigationContentDescription("返回")
-        binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.toolbar.setNavigationOnClickListener { requestClose() }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { requestClose() }
+        })
         binding.save.setOnClickListener { save() }
         binding.profileSelector.setOnClickListener { chooseProfile() }
-        binding.profileNew.setOnClickListener { nameProfile(true) }
-        binding.profileRename.setOnClickListener { nameProfile(false) }
-        binding.profileDelete.setOnClickListener { confirmDeleteProfile() }
-        binding.biometricLock.setOnCheckedChangeListener { _, _ -> renderPreferences() }
+        binding.advancedToggle.setOnClickListener {
+            disclosure = disclosure.copy(advancedExpanded = !disclosure.advancedExpanded)
+            renderDisclosure()
+        }
+        binding.updateSourceToggle.setOnClickListener {
+            disclosure = disclosure.copy(updateSourceExpanded = !disclosure.updateSourceExpanded)
+            renderDisclosure()
+        }
+        binding.diagnosticsToggle.setOnClickListener {
+            disclosure = disclosure.copy(diagnosticsExpanded = !disclosure.diagnosticsExpanded)
+            render(manager.state.value)
+        }
+        binding.biometricLock.setOnCheckedChangeListener { _, _ -> applyPreferences() }
+        binding.screenSecurity.setOnCheckedChangeListener { _, _ -> applyPreferences() }
         binding.relockTimeout.setOnClickListener {
             chooseOption("切后台自动重锁", relockLabels, relockOptions.indexOf(relockTimeout)) {
                 relockTimeout = relockOptions[it]
-                renderPreferences()
+                applyPreferences()
             }
         }
         binding.themeMode.setOnClickListener {
             chooseOption("外观主题", themeLabels, ThemeController.modes.indexOf(themeMode)) {
-                val mode = ThemeController.modes[it]
-                if (mode != themeMode) changeTheme(mode)
+                themeMode = ThemeController.modes[it]
+                applyPreferences()
             }
         }
-        binding.diagnosticAlerts.setOnCheckedChangeListener { _, enabled ->
-            renderPreferences()
-            if (enabled && Build.VERSION.SDK_INT >= 33 && !canPostNotifications() && savedConfig != null) {
-                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
+        binding.diagnosticAlerts.setOnCheckedChangeListener { _, _ -> applyPreferences() }
         binding.alertInterval.setOnClickListener {
             chooseOption("告警检测间隔", alertIntervals.map { "$it 分钟" }, alertIntervals.indexOf(alertInterval)) {
                 alertInterval = alertIntervals[it]
-                renderPreferences()
+                applyPreferences()
             }
         }
         binding.checkDiagnostics.setOnClickListener { checkDiagnostics() }
@@ -121,8 +133,6 @@ class SettingsActivity : AppCompatActivity() {
         binding.testConnection.setOnClickListener { testConnection() }
         binding.testNapcat.setOnClickListener { testNapCat() }
         binding.openNapcat.setOnClickListener { napCatLauncher.launch(Intent(this, NapCatActivity::class.java)) }
-        binding.napcatUrl.doAfterTextChanged { render(manager.state.value) }
-        binding.napcatToken.doAfterTextChanged { render(manager.state.value) }
         binding.logout.setOnClickListener { confirmLogout() }
         binding.currentVersion.text = "当前版本：v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
         binding.updateStatus.doAfterTextChanged { binding.updateStatus.isVisible = !it.isNullOrEmpty() }
@@ -135,23 +145,38 @@ class SettingsActivity : AppCompatActivity() {
             if (downloadedApk != null) binding.updateStatus.text = "安装包已通过校验"
         }
         val openUpdate = intent.getBooleanExtra(EXTRA_OPEN_UPDATE, false)
+        render(manager.state.value)
 
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { app.configStore.load() }
             result.onSuccess {
                 profiles = withContext(Dispatchers.IO) { app.configStore.loadProfiles().getOrNull() }
                 populate(it)
-                themeDraft.config?.takeIf { draft -> draft.profileId == it.profileId }?.let { draft ->
-                    populate(draft.copy(themeMode = it.themeMode))
-                    savedConfig = it
+                connectionDraft.config?.takeIf { draft -> draft.profileId == it.profileId }?.let { draft ->
+                    populateConnection(draft)
                 }
-                themeDraft.config = null
+                connectionDraft.config = null
+                disclosure = if (savedInstanceState == null) {
+                    disclosure
+                } else {
+                    disclosure.copy(
+                        advancedExpanded = savedInstanceState.getBoolean(STATE_ADVANCED),
+                        updateSourceExpanded = savedInstanceState.getBoolean(
+                            STATE_UPDATE_SOURCE, binding.updateSource.text.toString().isNotBlank(),
+                        ),
+                        diagnosticsExpanded = savedInstanceState.getBoolean(STATE_DIAGNOSTICS),
+                    )
+                }
+                listOf(binding.targetUrl, binding.dashboardToken, binding.authKey, binding.hostname,
+                    binding.fallbackDns, binding.napcatUrl, binding.napcatToken).forEach { field ->
+                    field.doAfterTextChanged { render(manager.state.value) }
+                }
                 binding.updateSource.doAfterTextChanged {
                     binding.updateSourceLayout.error = null
                     binding.updateStatus.text = ""
                     availableUpdate = null
                     downloadedApk = null
-                    renderUpdate()
+                    render(manager.state.value)
                 }
                 if (openUpdate) {
                     availableUpdate = app.startupUpdate.value?.takeIf { update -> update.source == it.updateSource }?.result
@@ -173,14 +198,17 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (!isChangingConfigurations && ::binding.isInitialized) themeDraft.config = null
+        if (!isChangingConfigurations && ::binding.isInitialized) connectionDraft.config = null
         super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        if (app.unlocked && ::binding.isInitialized) themeDraft.config = captureDraft()
+        if (app.unlocked && ::binding.isInitialized) connectionDraft.config = captureDraft()
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_VERIFIED_APK, downloadedApk != null)
+        outState.putBoolean(STATE_ADVANCED, disclosure.advancedExpanded)
+        outState.putBoolean(STATE_UPDATE_SOURCE, disclosure.updateSourceExpanded)
+        outState.putBoolean(STATE_DIAGNOSTICS, disclosure.diagnosticsExpanded)
     }
 
     private fun save() {
@@ -191,6 +219,7 @@ class SettingsActivity : AppCompatActivity() {
                 toast("设置已保存")
                 finish()
             } else if (applied == false) {
+                populateConnection(config)
                 val state = manager.state.value
                 toast(if (state.state == "error") state.message else "设置已保存，连接更新失败")
             }
@@ -202,44 +231,39 @@ class SettingsActivity : AppCompatActivity() {
         val rawUrl = binding.targetUrl.text.toString()
         val target = if (rawUrl.isBlank()) "" else ConfigValidator.normalizeTargetUrl(rawUrl).getOrNull()
         binding.targetLayout.error = if (target == null) "请输入有效的 HTTP 或 HTTPS 地址" else null
-        if (target == null) return null
+        if (target == null) {
+            revealError(binding.targetLayout)
+            return null
+        }
 
         val rawNapcat = binding.napcatUrl.text.toString()
         val napcat = if (rawNapcat.isBlank()) "" else ConfigValidator.normalizeNapCatUrl(rawNapcat).getOrNull()
         binding.napcatLayout.error = if (napcat == null) "请输入有效的 HTTP 或 HTTPS 地址" else null
-        if (napcat == null) return null
+        if (napcat == null) {
+            disclosure = disclosure.revealAdvanced()
+            revealError(binding.napcatLayout)
+            return null
+        }
 
         val fallbackDns = binding.fallbackDns.text.toString().split(',').map(String::trim).filter(String::isNotEmpty)
         if (fallbackDns.any { !isNumericAddress(it) }) {
             binding.dnsLayout.error = "请填写逗号分隔的 IPv4 或 IPv6 地址"
+            disclosure = disclosure.revealAdvanced()
+            revealError(binding.dnsLayout)
             return null
         }
         binding.dnsLayout.error = null
         val updateSource = validatedUpdateSource() ?: return null
 
-        val lockEnabled = binding.biometricLock.isChecked
-        if (lockEnabled && !previous.biometricLockEnabled &&
-            BiometricManager.from(this).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) !=
-            BiometricManager.BIOMETRIC_SUCCESS
-        ) {
-            toast("请先在系统设置中添加可用的生物识别方式")
-            return null
-        }
         return previous.copy(
             targetUrl = target,
             dashboardToken = binding.dashboardToken.text.toString().trim(),
             tailscaleAuthKey = binding.authKey.text.toString().trim(),
             hostname = ConfigValidator.sanitizeHostname(binding.hostname.text.toString()),
-            biometricLockEnabled = lockEnabled,
             fallbackDnsServers = fallbackDns.joinToString(","),
             napcatUrl = napcat,
             napcatToken = binding.napcatToken.text.toString().trim(),
             updateSource = updateSource,
-            biometricRelockTimeoutMs = relockTimeout,
-            screenSecurityEnabled = binding.screenSecurity.isChecked,
-            themeMode = themeMode,
-            diagnosticAlertsEnabled = binding.diagnosticAlerts.isChecked,
-            diagnosticAlertIntervalMinutes = alertInterval,
         )
     }
 
@@ -247,6 +271,10 @@ class SettingsActivity : AppCompatActivity() {
         val source = binding.updateSource.text.toString().trim()
         val error = AppUpdater.resolveManifestUrl(source, BuildConfig.DEFAULT_UPDATE_MANIFEST_URL).exceptionOrNull()
         binding.updateSourceLayout.error = error?.message
+        if (error != null) {
+            disclosure = disclosure.revealUpdateSource()
+            revealError(binding.updateSourceLayout)
+        }
         return source.takeIf { error == null }
     }
 
@@ -325,8 +353,7 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun renderUpdate() {
-        val canUpdate = savedConfig != null && !working && !updating
-        binding.updateSource.isEnabled = !updating && !working
+        val canUpdate = savedConfig != null && !working && !updating && !checkingDiagnostics
         binding.checkUpdate.isEnabled = canUpdate
         binding.downloadUpdate.isEnabled = canUpdate
         binding.downloadUpdate.isVisible = availableUpdate != null || downloadedApk != null
@@ -420,7 +447,7 @@ class SettingsActivity : AppCompatActivity() {
             if (savedConfig?.napcatUrl != config.napcatUrl) napcatDiagnostic = ""
             if (savedConfig?.updateSource != config.updateSource) app.dismissStartupUpdate()
             savedConfig = config
-            themeDraft.config = null
+            connectionDraft.config = null
         }
         return applied
     }
@@ -446,12 +473,28 @@ class SettingsActivity : AppCompatActivity() {
         binding.biometricLock.isEnabled = editable
         binding.screenSecurity.isEnabled = editable
         binding.profileSelector.isEnabled = editable && profiles != null
-        binding.profileNew.isEnabled = editable && profiles != null
-        binding.profileRename.isEnabled = editable && profiles != null
-        binding.profileDelete.isEnabled = editable && (profiles?.profiles?.size ?: 0) > 1
+        listOf(binding.targetUrl, binding.dashboardToken, binding.authKey, binding.hostname,
+            binding.fallbackDns, binding.napcatUrl, binding.napcatToken, binding.updateSource).forEach {
+            it.isEnabled = editable
+        }
+        binding.connectionSaveHint.text = if (hasUnsavedConnection()) {
+            "有未保存的修改"
+        } else {
+            "连接与更新源修改后需保存"
+        }
         binding.themeMode.isEnabled = editable
         binding.checkDiagnostics.isEnabled = editable && savedConfig?.targetUrl?.isNotBlank() == true
         renderPreferences()
+        renderDisclosure()
+        val connectionLabel = when (state.state) {
+            "running" -> "已连接"
+            "connecting" -> "连接中"
+            "needs_login" -> "待授权"
+            "error" -> "连接异常"
+            else -> "未连接"
+        }
+        binding.diagnosticsSummary.text = "$connectionLabel · ${state.tailscaleIp.ifEmpty { "—" }}"
+        binding.diagnosticsToggle.text = if (disclosure.diagnosticsExpanded) "收起诊断 ▴" else "展开诊断 ▾"
         binding.testConnection.isEnabled = !working && !testing && state.state == "running"
         val napcatUrl = binding.napcatUrl.text.toString().trim()
         val napcatSaved = napcatUrl.isNotEmpty() && napcatUrl == savedConfig?.napcatUrl
@@ -472,24 +515,51 @@ class SettingsActivity : AppCompatActivity() {
         renderUpdate()
     }
 
-    private fun changeTheme(mode: String) {
+    private fun applyPreferences() {
         val saved = savedConfig ?: return
-        // Keep unsubmitted fields in memory across the theme-triggered recreation.
-        themeDraft.config = captureDraft()
+        if (renderingPreferences) return
+        if (working || updating || checkingDiagnostics) {
+            populatePreferences(saved)
+            return
+        }
+        val lockEnabled = binding.biometricLock.isChecked
+        if (lockEnabled && !saved.biometricLockEnabled &&
+            BiometricManager.from(this).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) !=
+            BiometricManager.BIOMETRIC_SUCCESS
+        ) {
+            populatePreferences(saved)
+            toast("请先在系统设置中添加可用的生物识别方式")
+            return
+        }
+        val next = saved.copy(
+            biometricLockEnabled = lockEnabled,
+            biometricRelockTimeoutMs = relockTimeout,
+            screenSecurityEnabled = binding.screenSecurity.isChecked,
+            themeMode = themeMode,
+            diagnosticAlertsEnabled = binding.diagnosticAlerts.isChecked,
+            diagnosticAlertIntervalMinutes = alertInterval,
+        )
+        if (next == saved) return
+        // Preserve the unsaved connection draft if changing the theme recreates the activity.
+        if (next.themeMode != saved.themeMode) connectionDraft.config = captureDraft()
         withWorkingState {
-            val next = saved.copy(themeMode = mode)
-            val success = withContext(Dispatchers.IO + NonCancellable) {
-                app.configStore.saveThemeMode(mode).isSuccess.also { persisted ->
-                    if (persisted) withContext(Dispatchers.Main) { app.updatePreferences(next) }
+            val result = withContext(Dispatchers.IO + NonCancellable) {
+                app.configStore.savePreferences(next).onSuccess { persisted ->
+                    withContext(Dispatchers.Main) { app.updatePreferences(persisted) }
                 }
             }
-            if (success) {
-                savedConfig = next
-                themeMode = mode
-                renderPreferences()
-            } else {
-                themeDraft.config = null
-                toast("无法保存外观主题")
+            result.onSuccess { persisted ->
+                savedConfig = persisted
+                populatePreferences(persisted)
+                if (!saved.diagnosticAlertsEnabled && persisted.diagnosticAlertsEnabled &&
+                    Build.VERSION.SDK_INT >= 33 && !canPostNotifications()
+                ) {
+                    lifecycle.withResumed { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                }
+            }.onFailure {
+                connectionDraft.config = null
+                populatePreferences(saved)
+                toast("无法保存偏好设置")
             }
         }
     }
@@ -505,42 +575,92 @@ class SettingsActivity : AppCompatActivity() {
             napcatUrl = binding.napcatUrl.text.toString(),
             napcatToken = binding.napcatToken.text.toString(),
             updateSource = binding.updateSource.text.toString(),
-            biometricLockEnabled = binding.biometricLock.isChecked,
-            biometricRelockTimeoutMs = relockTimeout,
-            screenSecurityEnabled = binding.screenSecurity.isChecked,
-            diagnosticAlertsEnabled = binding.diagnosticAlerts.isChecked,
-            diagnosticAlertIntervalMinutes = alertInterval,
         )
+    }
+
+    private fun hasUnsavedConnection(): Boolean = savedConfig != null && captureDraft() != savedConfig
+
+    private fun requestClose() {
+        if (working) return
+        if (hasUnsavedConnection()) {
+            MaterialAlertDialogBuilder(this).setTitle("有未保存的连接设置")
+                .setMessage("离开前要保存本次修改吗？")
+                .setNegativeButton("取消", null)
+                .setNeutralButton("放弃修改") { _, _ -> finish() }
+                .setPositiveButton("保存并连接") { _, _ -> save() }
+                .showSecure()
+        } else finish()
     }
 
     private fun populate(config: MobileConfig) {
         savedConfig = null
-        binding.targetUrl.setText(config.targetUrl)
-        binding.dashboardToken.setText(config.dashboardToken)
-        binding.authKey.setText(config.tailscaleAuthKey)
-        binding.hostname.setText(config.hostname)
-        binding.fallbackDns.setText(config.fallbackDnsServers)
-        binding.napcatUrl.setText(config.napcatUrl)
-        binding.napcatToken.setText(config.napcatToken)
+        disclosure = SettingsDisclosureState.forSource(config.updateSource)
+        populateConnection(config)
+        populatePreferences(config)
+        binding.activeProfile.text = config.profileName
+        savedConfig = config
+        render(manager.state.value)
+    }
+
+    private fun populateConnection(config: MobileConfig) {
+        listOf(
+            binding.targetUrl to config.targetUrl,
+            binding.dashboardToken to config.dashboardToken,
+            binding.authKey to config.tailscaleAuthKey,
+            binding.hostname to config.hostname,
+            binding.fallbackDns to config.fallbackDnsServers,
+            binding.napcatUrl to config.napcatUrl,
+            binding.napcatToken to config.napcatToken,
+            binding.updateSource to config.updateSource,
+        ).forEach { (field, value) ->
+            if (field.text.toString() != value) field.setText(value)
+        }
+        binding.targetLayout.error = null
+        binding.napcatLayout.error = null
+        binding.dnsLayout.error = null
+        binding.updateSourceLayout.error = null
+    }
+
+    private fun populatePreferences(config: MobileConfig) {
+        renderingPreferences = true
         binding.biometricLock.isChecked = config.biometricLockEnabled
         binding.screenSecurity.isChecked = config.screenSecurityEnabled
         binding.diagnosticAlerts.isChecked = config.diagnosticAlertsEnabled
         relockTimeout = config.biometricRelockTimeoutMs
         themeMode = ThemeController.normalize(config.themeMode)
         alertInterval = DiagnosticsAlertScheduler.interval(config.diagnosticAlertIntervalMinutes)
-        binding.updateSource.setText(config.updateSource)
-        binding.profileSelector.text = "${config.profileName} ▾"
-        savedConfig = config
+        renderingPreferences = false
         renderPreferences()
     }
 
+    private fun renderDisclosure() {
+        binding.advancedConnection.isVisible = disclosure.advancedExpanded
+        binding.advancedToggle.text = "高级连接设置（NapCat / Tailscale / DNS）" +
+            if (disclosure.advancedExpanded) " ▴" else " ▾"
+        binding.updateSourceLayout.isVisible = disclosure.updateSourceExpanded
+        binding.updateSourceToggle.text = "自定义更新源" +
+            if (disclosure.updateSourceExpanded) " ▴" else " ▾"
+        binding.diagnosticsContent.isVisible = disclosure.diagnosticsExpanded
+    }
+
+    private fun revealError(field: View) {
+        renderDisclosure()
+        field.doOnLayout {
+            field.requestRectangleOnScreen(android.graphics.Rect(0, 0, field.width, field.height), false)
+        }
+    }
+
     private fun renderPreferences() {
-        val editable = !working && !updating && savedConfig != null
-        binding.relockTimeout.isVisible = binding.biometricLock.isChecked
+        val editable = !working && !updating && !checkingDiagnostics && savedConfig != null
+        disclosure = disclosure.copy(
+            biometricEnabled = binding.biometricLock.isChecked,
+            alertsEnabled = binding.diagnosticAlerts.isChecked,
+        )
+        binding.relockTimeout.isVisible = disclosure.showRelock
         binding.relockTimeout.isEnabled = editable
         binding.relockTimeout.text = "切后台自动重锁：${relockLabels.getOrElse(relockOptions.indexOf(relockTimeout)) { "1 分钟" }}"
         binding.themeMode.text = "外观主题：${themeLabels[ThemeController.modes.indexOf(themeMode)]}"
-        binding.alertInterval.isVisible = binding.diagnosticAlerts.isChecked
+        binding.alertControls.isVisible = disclosure.showAlertControls
         binding.alertInterval.isEnabled = editable
         binding.alertInterval.text = "告警检测间隔：$alertInterval 分钟"
     }
@@ -555,11 +675,22 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun chooseProfile() {
         val data = profiles ?: return
-        chooseOption("服务器配置档", data.profiles.map { it.name },
-            data.profiles.indexOfFirst { it.id == data.activeProfileId }) { index ->
-            val id = data.profiles[index].id
-            if (id != data.activeProfileId) changeProfiles { it.switch(id) }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("切换 / 管理服务器")
+            .setSingleChoiceItems(data.profiles.map { it.name }.toTypedArray(),
+                data.profiles.indexOfFirst { it.id == data.activeProfileId }) { popup, index ->
+                popup.dismiss()
+                val id = data.profiles[index].id
+                if (id != data.activeProfileId) changeProfiles { it.switch(id) }
+            }
+            .setPositiveButton("新建") { _, _ -> nameProfile(true) }
+            .setNeutralButton("重命名") { _, _ -> nameProfile(false) }
+            .setNegativeButton("删除") { _, _ -> confirmDeleteProfile() }
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).isEnabled = data.profiles.size > 1
         }
+        dialog.showSecure()
     }
 
     private fun nameProfile(create: Boolean) {
@@ -606,19 +737,29 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun changeProfiles(saveCurrent: Boolean = true, change: (ProfileStoreData) -> ProfileStoreData) {
-        val current = if (saveCurrent) readForm() else null
-        if (saveCurrent && current == null) {
-            MaterialAlertDialogBuilder(this).setTitle("当前配置尚未保存")
-                .setMessage("当前输入无法保存。继续将放弃本次编辑。")
+        if (saveCurrent && hasUnsavedConnection()) {
+            MaterialAlertDialogBuilder(this).setTitle("有未保存的连接设置")
+                .setMessage("继续管理配置档前要保存本次修改吗？")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("继续") { _, _ -> changeProfiles(saveCurrent = false, change = change) }
+                .setNeutralButton("放弃修改") { _, _ -> applyProfileChange(null, change) }
+                .setPositiveButton("保存并继续") { _, _ ->
+                    readForm()?.let { applyProfileChange(it, change) }
+                }
                 .showSecure()
-            return
+        } else {
+            applyProfileChange(null, change)
         }
+    }
+
+    private fun applyProfileChange(current: MobileConfig?, change: (ProfileStoreData) -> ProfileStoreData) {
+        val expectedProfileId = savedConfig?.profileId ?: return
         withWorkingState {
             val result = withContext(Dispatchers.IO + NonCancellable) {
                 runCatching {
-                    val data = app.configStore.updateProfiles(current, change).getOrThrow()
+                    val data = app.configStore.updateProfiles(current) { data ->
+                        check(data.activeProfileId == expectedProfileId) { "服务器配置档已切换" }
+                        change(data)
+                    }.getOrThrow()
                     val config = app.configStore.load().getOrThrow()
                     val applied = manager.applyConfig(config).isSuccess
                     withContext(Dispatchers.Main) { app.updatePreferences(config) }
@@ -627,11 +768,12 @@ class SettingsActivity : AppCompatActivity() {
             }
             result.onSuccess { (data, config, connected) ->
                 profiles = data
-                themeDraft.config = null
+                connectionDraft.config = null
                 diagnostic = ""
                 napcatDiagnostic = ""
                 availableUpdate = null
                 downloadedApk = null
+                binding.updateStatus.text = ""
                 app.dismissStartupUpdate()
                 populate(config)
                 toast(if (connected) "配置档已应用" else "配置档已保存，连接更新失败")
@@ -692,5 +834,8 @@ class SettingsActivity : AppCompatActivity() {
     companion object {
         internal const val EXTRA_OPEN_UPDATE = "open_update"
         private const val STATE_VERIFIED_APK = "verified_update_apk"
+        private const val STATE_ADVANCED = "advanced_expanded"
+        private const val STATE_UPDATE_SOURCE = "update_source_expanded"
+        private const val STATE_DIAGNOSTICS = "diagnostics_expanded"
     }
 }

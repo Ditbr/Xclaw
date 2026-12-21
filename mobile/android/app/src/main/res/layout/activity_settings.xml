@@ -1,18 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/xclaw_background"
     android:orientation="vertical">
-
     <com.google.android.material.appbar.MaterialToolbar
         android:id="@+id/toolbar"
         android:layout_width="match_parent"
         android:layout_height="?attr/actionBarSize"
         android:background="@color/xclaw_surface"
         app:title="设置" />
-
     <ScrollView
         android:id="@+id/settings_scroll"
         android:layout_width="match_parent"
@@ -20,287 +19,348 @@
         android:layout_weight="1"
         android:clipToPadding="false"
         android:fillViewport="true">
-
         <LinearLayout
             android:id="@+id/form"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="16dp">
-
             <com.google.android.material.card.MaterialCardView
-                style="@style/Widget.Xclaw.NapCatCard"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content">
-                <LinearLayout style="@style/Widget.Xclaw.NapCatCardBody">
-                    <TextView style="@style/Widget.Xclaw.NapCatTitle" android:text="服务器配置档" />
+                style="@style/Widget.Xclaw.NapCatCard">
+                <LinearLayout
+                    style="@style/Widget.Xclaw.NapCatCardBody">
+                    <TextView
+                        style="@style/Widget.Xclaw.NapCatTitle"
+                        android:text="服务器连接"
+                        android:accessibilityHeading="true"
+                        android:layout_marginBottom="8dp" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:gravity="center_vertical"
+                        android:layout_marginBottom="8dp">
+                        <com.google.android.material.chip.Chip
+                            android:id="@+id/active_profile"
+                            style="@style/Widget.Material3.Chip.Assist"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:layout_height="wrap_content"
+                            android:text="默认服务器"
+                            android:singleLine="true"
+                            android:ellipsize="end"
+                            android:clickable="false"
+                            android:focusable="false" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/profile_selector"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="切换/管理"
+                            android:minWidth="0dp"
+                            android:layout_marginStart="8dp" />
+                    </LinearLayout>
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/target_layout"
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="看板地址"
+                        app:placeholderText="https://your-host.invalid">
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/target_url"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:importantForAutofill="no"
+                            android:inputType="textUri"
+                            android:saveEnabled="false" />
+                    </com.google.android.material.textfield.TextInputLayout>
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:hint="Dashboard Token"
+                        app:endIconMode="password_toggle">
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/dashboard_token"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:importantForAutofill="no"
+                            android:inputType="textPassword"
+                            android:saveEnabled="false" />
+                    </com.google.android.material.textfield.TextInputLayout>
                     <com.google.android.material.button.MaterialButton
-                    android:id="@+id/profile_selector"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="默认服务器 ▾" />
-                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                        android:orientation="horizontal">
+                        android:id="@+id/advanced_toggle"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="高级连接设置（NapCat / Tailscale / DNS）▾"
+                        android:gravity="start|center_vertical"
+                        android:paddingHorizontal="0dp"
+                        android:minHeight="48dp"
+                        android:saveEnabled="false" />
+                    <LinearLayout
+                        android:id="@+id/advanced_connection"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:id="@+id/napcat_layout"
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:hint="NapCat WebUI 地址（可选）"
+                            app:placeholderText="https://your-host.invalid:6099">
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/napcat_url"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:importantForAutofill="no"
+                                android:inputType="textUri"
+                                android:saveEnabled="false" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:hint="NapCat WebUI Token（可选）"
+                            app:endIconMode="password_toggle"
+                            app:helperText="用于 NapCat 登录页一键填入">
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/napcat_token"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:importantForAutofill="no"
+                                android:inputType="textPassword"
+                                android:saveEnabled="false" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:hint="Tailscale Auth Key（可选）"
+                            app:endIconMode="password_toggle">
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/auth_key"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:importantForAutofill="no"
+                                android:inputType="textPassword"
+                                android:saveEnabled="false" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:hint="节点主机名">
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/hostname"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:importantForAutofill="no"
+                                android:inputType="textNoSuggestions"
+                                android:saveEnabled="false" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:id="@+id/dns_layout"
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:hint="备用 DNS（可选）"
+                            app:helperText="输入 IPv4 或 IPv6 地址，用逗号分隔">
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/fallback_dns"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:importantForAutofill="no"
+                                android:inputType="textNoSuggestions"
+                                android:maxLines="1"
+                                android:saveEnabled="false" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                    </LinearLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/save"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:enabled="false"
+                        android:text="保存并连接"
+                        android:layout_marginTop="8dp" />
+                    <TextView
+                        android:id="@+id/connection_save_hint"
+                        style="@style/Widget.Xclaw.NapCatDetail"
+                        android:text="连接与更新源修改后需保存"
+                        android:layout_marginTop="4dp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.Xclaw.NapCatCard">
+                <LinearLayout
+                    style="@style/Widget.Xclaw.NapCatCardBody">
+                    <TextView
+                        style="@style/Widget.Xclaw.NapCatTitle"
+                        android:text="外观与安全"
+                        android:accessibilityHeading="true"
+                        android:layout_marginBottom="8dp" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/theme_mode"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="外观主题：跟随系统"
+                        android:gravity="start|center_vertical"
+                        android:paddingHorizontal="0dp" />
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/biometric_lock"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:minHeight="48dp"
+                        android:saveEnabled="false"
+                        android:text="生物识别锁" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/relock_timeout"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="切后台自动重锁：1 分钟"
+                        android:visibility="gone"
+                        android:gravity="start|center_vertical"
+                        android:paddingHorizontal="8dp" />
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/screen_security"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:saveEnabled="false"
+                        android:text="防截屏与最近任务缩略图保护" />
+                    <TextView
+                        style="@style/Widget.Xclaw.NapCatDetail"
+                        android:text="外观、安全与告警自动保存"
+                        android:layout_marginTop="4dp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.Xclaw.NapCatCard">
+                <LinearLayout
+                    style="@style/Widget.Xclaw.NapCatCardBody">
+                    <TextView
+                        style="@style/Widget.Xclaw.NapCatTitle"
+                        android:text="系统告警"
+                        android:accessibilityHeading="true"
+                        android:layout_marginBottom="8dp" />
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/diagnostic_alerts"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:saveEnabled="false"
+                        android:text="后台系统告警推送" />
+                    <LinearLayout
+                        android:id="@+id/alert_controls"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
                         <com.google.android.material.button.MaterialButton
-                    android:id="@+id/profile_new"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:text="新建" android:layout_weight="1"/>
+                            android:id="@+id/alert_interval"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="告警检测间隔：30 分钟" />
                         <com.google.android.material.button.MaterialButton
-                    android:id="@+id/profile_rename"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:text="重命名" android:layout_weight="1"/>
-                        <com.google.android.material.button.MaterialButton
-                    android:id="@+id/profile_delete"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:text="删除" android:layout_weight="1"/>
+                            android:id="@+id/check_diagnostics"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="立即检测一次" />
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.textfield.TextInputLayout
-                android:id="@+id/target_layout"
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="看板地址"
-                app:placeholderText="https://your-host.invalid">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/target_url"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textUri"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="Dashboard Token"
-                app:endIconMode="password_toggle">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/dashboard_token"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textPassword"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                android:id="@+id/napcat_layout"
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="NapCat WebUI 地址（可选）"
-                app:placeholderText="https://your-host.invalid:6099">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/napcat_url"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textUri"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="NapCat WebUI Token（可选）"
-                app:endIconMode="password_toggle"
-                app:helperText="用于 NapCat 登录页一键填入">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/napcat_token"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textPassword"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="Tailscale Auth Key（可选）"
-                app:endIconMode="password_toggle">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/auth_key"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textPassword"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="节点主机名">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/hostname"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textNoSuggestions"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                android:id="@+id/dns_layout"
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="备用 DNS（可选）"
-                app:helperText="输入 IPv4 或 IPv6 地址，用逗号分隔">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/fallback_dns"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textNoSuggestions"
-                    android:maxLines="1"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.materialswitch.MaterialSwitch
-                android:id="@+id/biometric_lock"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:minHeight="48dp"
-                android:saveEnabled="false"
-                android:text="生物识别锁" />
-
-            <com.google.android.material.button.MaterialButton
-                    android:id="@+id/relock_timeout"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="切后台自动重锁：1 分钟" />
-
-            <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/screen_security"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:saveEnabled="false"
-                    android:text="防截屏与最近任务缩略图保护 (FLAG_SECURE)" />
-
-            <com.google.android.material.button.MaterialButton
-                    android:id="@+id/theme_mode"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="外观主题：跟随系统" />
-
-            <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/diagnostic_alerts"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:saveEnabled="false"
-                    android:text="后台系统告警推送" />
-
-            <com.google.android.material.button.MaterialButton
-                    android:id="@+id/alert_interval"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="告警检测间隔：30 分钟" />
-
-            <com.google.android.material.button.MaterialButton
-                    android:id="@+id/check_diagnostics"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="立即检测一次" />
-
-            <com.google.android.material.textfield.TextInputLayout
-                android:id="@+id/update_source_layout"
-                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:hint="更新源 / 镜像前缀（可选）"
-                app:helperText="留空启用免 VPN 自动更新，依次使用私网看板中继、国内加速镜像、GitHub 直连。也可填写 HTTPS 镜像前缀或清单地址">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/update_source"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:importantForAutofill="no"
-                    android:inputType="textUri"
-                    android:maxLines="1"
-                    android:saveEnabled="false" />
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/save"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:enabled="false"
-                android:text="保存" />
-
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/update_card"
+                style="@style/Widget.Xclaw.NapCatCard"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="20dp"
-                app:cardBackgroundColor="@color/xclaw_surface"
-                app:cardCornerRadius="24dp"
-                app:strokeColor="@color/xclaw_line"
-                app:strokeWidth="1dp">
-
+                android:layout_height="wrap_content">
                 <LinearLayout
+                    style="@style/Widget.Xclaw.NapCatCardBody"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
                     android:padding="16dp">
-
                     <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
+                        style="@style/Widget.Xclaw.NapCatTitle"
                         android:text="应用更新"
-                        android:textAppearance="?attr/textAppearanceTitleMedium" />
-
+                        android:accessibilityHeading="true"
+                        android:layout_marginBottom="8dp" />
                     <TextView
                         android:id="@+id/current_version"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
+                        android:layout_marginTop="0dp"
                         android:textColor="@color/xclaw_muted" />
-
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:gravity="center_vertical">
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/check_update"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:enabled="false"
+                            android:text="检查更新"
+                            android:layout_weight="1" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/history_button"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:text="历史日志"
+                            android:layout_weight="1"
+                            android:layout_marginStart="8dp" />
+                    </LinearLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/update_source_toggle"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="自定义更新源 ▾"
+                        android:gravity="start|center_vertical"
+                        android:paddingHorizontal="0dp"
+                        android:minHeight="48dp"
+                        android:saveEnabled="false" />
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/update_source_layout"
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="0dp"
+                        android:hint="自定义更新源（可选）"
+                        app:helperText="留空启用免 VPN 自动更新，依次使用私网看板中继、国内加速镜像、GitHub 直连。也可填写 HTTPS 镜像前缀或清单地址，修改后点击「保存并连接」。"
+                        android:visibility="gone">
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/update_source"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:importantForAutofill="no"
+                            android:inputType="textUri"
+                            android:maxLines="1"
+                            android:saveEnabled="false" />
+                    </com.google.android.material.textfield.TextInputLayout>
                     <TextView
                         android:id="@+id/update_details"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:visibility="gone" />
-
                     <com.google.android.material.card.MaterialCardView
                         android:id="@+id/update_changelog_box"
                         android:layout_width="match_parent"
@@ -311,13 +371,11 @@
                         app:cardCornerRadius="12dp"
                         app:cardElevation="0dp"
                         app:strokeWidth="0dp">
-
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:orientation="vertical"
                             android:padding="12dp">
-
                             <TextView
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
@@ -325,7 +383,6 @@
                                 android:text="更新日志"
                                 android:textAppearance="?attr/textAppearanceLabelMedium"
                                 android:textColor="@color/xclaw_muted" />
-
                             <TextView
                                 android:id="@+id/update_changelog"
                                 android:layout_width="match_parent"
@@ -337,7 +394,6 @@
                                 android:textIsSelectable="true" />
                         </LinearLayout>
                     </com.google.android.material.card.MaterialCardView>
-
                     <TextView
                         android:id="@+id/update_status"
                         android:layout_width="match_parent"
@@ -346,22 +402,6 @@
                         android:accessibilityLiveRegion="polite"
                         android:textColor="@color/xclaw_muted"
                         android:visibility="gone" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/check_update"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:enabled="false"
-                        android:text="检查更新" />
-
-                    <com.google.android.material.button.MaterialButton
-                    android:id="@+id/history_button"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="历史更新日志" />
-
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/download_update"
                         android:layout_width="match_parent"
@@ -371,69 +411,84 @@
                         android:visibility="gone" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
-
             <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="20dp"
-                app:cardBackgroundColor="@color/xclaw_surface"
-                app:cardCornerRadius="24dp"
-                app:strokeColor="@color/xclaw_line"
-                app:strokeWidth="1dp">
-
+                style="@style/Widget.Xclaw.NapCatCard">
                 <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="16dp">
-
+                    style="@style/Widget.Xclaw.NapCatCardBody">
                     <TextView
+                        style="@style/Widget.Xclaw.NapCatTitle"
+                        android:text="连接状态与诊断"
+                        android:accessibilityHeading="true"
+                        android:layout_marginBottom="8dp" />
+                    <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="连接诊断"
-                        android:textAppearance="?attr/textAppearanceTitleMedium" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
 
-                    <TextView
-                        android:id="@+id/diagnostics"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:textColor="@color/xclaw_muted" />
+                        <TextView
+                            android:id="@+id/diagnostics_summary"
+                            style="@style/Widget.Xclaw.NapCatDetail"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:text="未连接 · —" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/test_connection"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/diagnostics_toggle"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minWidth="0dp"
+                            android:paddingHorizontal="8dp"
+                            android:text="展开诊断 ▾"
+                            android:saveEnabled="false" />
+                    </LinearLayout>
+                    <LinearLayout
+                        android:id="@+id/diagnostics_content"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:enabled="false"
-                        android:text="测试连接" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/test_napcat"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:enabled="false"
-                        android:text="测试 NapCat"
-                        android:visibility="gone" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/open_napcat"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:enabled="false"
-                        android:text="打开 QQ 登录"
-                        android:visibility="gone" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/logout"
-                        style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:enabled="false"
-                        android:text="退出 Tailscale 登录" />
+                        android:orientation="vertical"
+                        android:visibility="gone">
+                        <TextView
+                            android:id="@+id/diagnostics"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:textColor="@color/xclaw_muted" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/test_connection"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:enabled="false"
+                            android:text="测试连接" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/test_napcat"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:enabled="false"
+                            android:text="测试 NapCat"
+                            android:visibility="gone" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/open_napcat"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:enabled="false"
+                            android:text="打开 QQ 登录"
+                            android:visibility="gone" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/logout"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:enabled="false"
+                            android:text="退出 Tailscale 登录" />
+                    </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
         </LinearLayout>

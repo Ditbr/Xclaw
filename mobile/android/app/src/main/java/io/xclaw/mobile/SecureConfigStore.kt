@@ -70,7 +70,9 @@ internal class SecureConfigStore(private val openPreferences: () -> SharedPrefer
         preferences.edit().putString("profiles", data.encode()).commitOrThrow()
     }
 
-    fun load(): Result<MobileConfig> = locked {
+    fun load(): Result<MobileConfig> = locked { readConfig() }
+
+    private fun readConfig(): MobileConfig =
         readProfiles().active.applyTo(MobileConfig(
             biometricLockEnabled = preferences.getBoolean("biometricLockEnabled", false),
             updateSource = preferences.getString("updateSource", "").orEmpty(),
@@ -80,7 +82,6 @@ internal class SecureConfigStore(private val openPreferences: () -> SharedPrefer
             diagnosticAlertsEnabled = preferences.getBoolean("diagnosticAlertsEnabled", false),
             diagnosticAlertIntervalMinutes = preferences.getInt("diagnosticAlertIntervalMinutes", 30),
         ))
-    }
 
     fun save(config: MobileConfig): Result<Unit> = updateProfiles(config) { it }.map { Unit }
 
@@ -97,16 +98,27 @@ internal class SecureConfigStore(private val openPreferences: () -> SharedPrefer
         val next = transform(edited)
         val editor = preferences.edit().putString("profiles", next.encode())
         if (config != null) editor
-            .putBoolean("biometricLockEnabled", config.biometricLockEnabled)
+            .putAppPreferences(config)
             .putString("updateSource", config.updateSource)
-            .putLong("biometricRelockTimeoutMs", config.biometricRelockTimeoutMs)
-            .putBoolean("screenSecurityEnabled", config.screenSecurityEnabled)
-            .putString("themeMode", config.themeMode)
-            .putBoolean("diagnosticAlertsEnabled", config.diagnosticAlertsEnabled)
-            .putInt("diagnosticAlertIntervalMinutes", config.diagnosticAlertIntervalMinutes)
         editor.commitOrThrow()
         next
     }
+
+    // Immediate preferences are global; never write a stale connection draft or profile.
+    fun savePreferences(config: MobileConfig): Result<MobileConfig> = locked {
+        val current = readConfig()
+        check(current.profileId == config.profileId) { "服务器配置档已切换" }
+        preferences.edit().putAppPreferences(config).commitOrThrow()
+        readConfig()
+    }
+
+    private fun SharedPreferences.Editor.putAppPreferences(config: MobileConfig) =
+        putBoolean("biometricLockEnabled", config.biometricLockEnabled)
+            .putLong("biometricRelockTimeoutMs", config.biometricRelockTimeoutMs)
+            .putBoolean("screenSecurityEnabled", config.screenSecurityEnabled)
+            .putString("themeMode", ThemeController.normalize(config.themeMode))
+            .putBoolean("diagnosticAlertsEnabled", config.diagnosticAlertsEnabled)
+            .putInt("diagnosticAlertIntervalMinutes", config.diagnosticAlertIntervalMinutes)
 
     fun saveThemeMode(mode: String): Result<Unit> = locked {
         preferences.edit().putString("themeMode", ThemeController.normalize(mode)).commitOrThrow()
