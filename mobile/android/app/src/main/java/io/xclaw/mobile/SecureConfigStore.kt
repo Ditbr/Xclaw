@@ -1,6 +1,7 @@
 package io.xclaw.mobile
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import java.io.IOException
@@ -15,59 +16,117 @@ internal data class MobileConfig(
     val napcatUrl: String = "",
     val napcatToken: String = "",
     val updateSource: String = "",
-)
+    val profileId: String = "default",
+    val profileName: String = "默认服务器",
+    val biometricRelockTimeoutMs: Long = 60_000L,
+    val screenSecurityEnabled: Boolean = true,
+    val themeMode: String = "system",
+    val diagnosticAlertsEnabled: Boolean = false,
+    val diagnosticAlertIntervalMinutes: Int = 30,
+) {
+    override fun toString() = "MobileConfig(profileId=$profileId)"
+}
 
 @Suppress("DEPRECATION")
-internal class SecureConfigStore(private val context: Context) {
-    private val preferences by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
+internal class SecureConfigStore(private val openPreferences: () -> SharedPreferences) {
+    constructor(context: Context) : this({
+        val masterKey = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
         EncryptedSharedPreferences.create(
-            context,
-            "xclaw_config",
-            masterKey,
+            context, "xclaw_config", masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
-    }
+    })
 
-    fun load(): Result<MobileConfig> = runCatching {
-        MobileConfig(
+    private val preferences by lazy(openPreferences)
+
+    private fun readProfiles(): ProfileStoreData {
+        preferences.getString("profiles", null)?.let { return ProfileStoreData.decode(it) }
+        val profile = ServerProfile(
+            id = "default", name = "默认服务器",
             targetUrl = preferences.getString("targetUrl", "").orEmpty(),
             dashboardToken = preferences.getString("dashboardToken", "").orEmpty(),
             tailscaleAuthKey = preferences.getString("tailscaleAuthKey", "").orEmpty(),
             hostname = preferences.getString("hostname", null) ?: "xclaw-mobile",
-            biometricLockEnabled = preferences.getBoolean("biometricLockEnabled", false),
             fallbackDnsServers = preferences.getString("fallbackDnsServers", "").orEmpty(),
             napcatUrl = preferences.getString("napcatUrl", "").orEmpty(),
             napcatToken = preferences.getString("napcatToken", "").orEmpty(),
-            updateSource = preferences.getString("updateSource", "").orEmpty(),
         )
+        val data = ProfileStoreData(profile.id, listOf(profile))
+        val editor = preferences.edit().putString("profiles", data.encode())
+        listOf("targetUrl", "dashboardToken", "tailscaleAuthKey", "hostname", "fallbackDnsServers",
+            "napcatUrl", "napcatToken").forEach { editor.remove(it) }
+        editor.commitOrThrow()
+        return data
     }
 
-    fun save(config: MobileConfig): Result<Unit> = runCatching {
-        if (!preferences.edit()
-                .putString("targetUrl", config.targetUrl)
-                .putString("dashboardToken", config.dashboardToken)
-                .putString("tailscaleAuthKey", config.tailscaleAuthKey)
-                .putString("hostname", config.hostname)
-                .putBoolean("biometricLockEnabled", config.biometricLockEnabled)
-                .putString("fallbackDnsServers", config.fallbackDnsServers)
-                .putString("napcatUrl", config.napcatUrl)
-                .putString("napcatToken", config.napcatToken)
-                .putString("updateSource", config.updateSource)
-                .commit()
-        ) throw IOException("无法保存加密配置")
+    fun loadProfiles(): Result<ProfileStoreData> = locked { readProfiles() }
+    fun saveProfiles(data: ProfileStoreData): Result<Unit> = locked { writeProfiles(data) }
+    fun switchProfile(id: String): Result<Unit> = locked { writeProfiles(readProfiles().switch(id)) }
+    fun addProfile(profile: ServerProfile): Result<Unit> = locked { writeProfiles(readProfiles().add(profile)) }
+    fun deleteProfile(id: String): Result<Unit> = locked { writeProfiles(readProfiles().delete(id)) }
+
+    private fun writeProfiles(data: ProfileStoreData) {
+        preferences.edit().putString("profiles", data.encode()).commitOrThrow()
     }
 
-    fun loadNapCatToken(): Result<String> = runCatching {
-        preferences.getString("napcatToken", "").orEmpty()
+    fun load(): Result<MobileConfig> = locked {
+        readProfiles().active.applyTo(MobileConfig(
+            biometricLockEnabled = preferences.getBoolean("biometricLockEnabled", false),
+            updateSource = preferences.getString("updateSource", "").orEmpty(),
+            biometricRelockTimeoutMs = preferences.getLong("biometricRelockTimeoutMs", 60_000L),
+            screenSecurityEnabled = preferences.getBoolean("screenSecurityEnabled", true),
+            themeMode = preferences.getString("themeMode", "system") ?: "system",
+            diagnosticAlertsEnabled = preferences.getBoolean("diagnosticAlertsEnabled", false),
+            diagnosticAlertIntervalMinutes = preferences.getInt("diagnosticAlertIntervalMinutes", 30),
+        ))
     }
 
-    fun saveNapCatToken(token: String): Result<Unit> = runCatching {
-        if (!preferences.edit().putString("napcatToken", token).commit()) {
-            throw IOException("无法保存 NapCat Token")
+    fun save(config: MobileConfig): Result<Unit> = updateProfiles(config) { it }.map { Unit }
+
+    // Save the current form and select the next profile in one encrypted preference transaction.
+    fun updateProfiles(
+        config: MobileConfig? = null,
+        transform: (ProfileStoreData) -> ProfileStoreData,
+    ): Result<ProfileStoreData> = locked {
+        val data = readProfiles()
+        val edited = if (config == null) data else {
+            check(data.activeProfileId == config.profileId) { "服务器配置档已切换" }
+            data.replace(config.toProfile())
         }
+        val next = transform(edited)
+        val editor = preferences.edit().putString("profiles", next.encode())
+        if (config != null) editor
+            .putBoolean("biometricLockEnabled", config.biometricLockEnabled)
+            .putString("updateSource", config.updateSource)
+            .putLong("biometricRelockTimeoutMs", config.biometricRelockTimeoutMs)
+            .putBoolean("screenSecurityEnabled", config.screenSecurityEnabled)
+            .putString("themeMode", config.themeMode)
+            .putBoolean("diagnosticAlertsEnabled", config.diagnosticAlertsEnabled)
+            .putInt("diagnosticAlertIntervalMinutes", config.diagnosticAlertIntervalMinutes)
+        editor.commitOrThrow()
+        next
+    }
+
+    fun saveThemeMode(mode: String): Result<Unit> = locked {
+        preferences.edit().putString("themeMode", ThemeController.normalize(mode)).commitOrThrow()
+    }
+
+    fun loadNapCatToken(): Result<String> = locked { readProfiles().active.napcatToken }
+
+    fun saveNapCatToken(token: String, expectedProfileId: String? = null): Result<Unit> = locked {
+        val data = readProfiles()
+        check(expectedProfileId == null || data.activeProfileId == expectedProfileId)
+        writeProfiles(data.replace(data.active.copy(napcatToken = token)))
+    }
+
+    private fun SharedPreferences.Editor.commitOrThrow() {
+        if (!commit()) throw IOException("无法保存加密配置")
+    }
+
+    private fun <T> locked(action: () -> T): Result<T> = synchronized(lock) { runCatching(action) }
+
+    private companion object {
+        val lock = Any()
     }
 }

@@ -57,15 +57,12 @@ class NapCatWebViewActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!app.unlocked) {
-            finish()
-            return
-        }
+        if (redirectIfLocked()) return
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         binding = ActivityNapcatWebviewBinding.inflate(layoutInflater)
         sessionCard = SessionLoadingCard(binding.stateCard)
         setContentView(binding.root)
-        applyLightSystemBars(binding.root)
+        applySystemBars(binding.root)
 
         binding.backButton.setOnClickListener { finish() }
         binding.fillTokenButton.setOnClickListener { fillToken() }
@@ -92,6 +89,11 @@ class NapCatWebViewActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         webView?.onResume()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        redirectIfLocked()
     }
 
     override fun onStop() {
@@ -183,6 +185,7 @@ class NapCatWebViewActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun makeWebView(origin: String): WebView = WebView(this).apply {
+        setBackgroundColor(androidx.core.content.ContextCompat.getColor(context, R.color.xclaw_background))
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true

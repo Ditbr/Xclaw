@@ -65,4 +65,19 @@ class UpdateNotesFormatterTest {
         assertEquals("更新说明", UpdateNotesFormatter.formatDisplayBlock("  更新说明 \n"))
         assertEquals("更新说明", UpdateNotesFormatter.formatDisplayBlock("### 更新日志\n更新说明"))
     }
+    @Test
+    fun parsesVersionHistoryAndPreservesOrder() {
+        val raw = "# Android 更新日志\r\n介绍\r\n## v1.2.0\r\n- 新增功能\r\n### 详情\r\n* 修复问题\r\n## 1.1.0\r\n1. 优化提示"
+        assertEquals(listOf(
+            ChangelogEntry("1.2.0", listOf("新增功能", "修复问题")),
+            ChangelogEntry("1.1.0", listOf("优化提示")),
+        ), UpdateNotesFormatter.parseHistory(raw))
+    }
+
+    @Test
+    fun emptyHistoryAndPrereleaseHeadings() {
+        assertEquals(emptyList<ChangelogEntry>(), UpdateNotesFormatter.parseHistory("# 更新日志\n- 介绍"))
+        assertEquals(listOf(ChangelogEntry("2.0.0-rc.1", emptyList())),
+            UpdateNotesFormatter.parseHistory("## v2.0.0-rc.1"))
+    }
 }

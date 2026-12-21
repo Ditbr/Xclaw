@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="napcat_log_background">#0B1120</color>
+    <color name="napcat_offline_tint">#202B3B</color>
+    <color name="napcat_protocol_tint">#203C59</color>
+    <color name="napcat_pending_tint">#473717</color>
+</resources>

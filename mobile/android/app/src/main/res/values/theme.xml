@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="xclaw_surface">#FFFFFF</color>
     <color name="xclaw_background">#F6F8FB</color>
+    <color name="xclaw_on_primary">#FFFFFF</color>
     <color name="xclaw_primary">#165DFF</color>
     <color name="xclaw_ink">#152238</color>
     <color name="xclaw_muted">#52617A</color>
@@ -9,17 +11,19 @@
     <color name="xclaw_relay">#165DFF</color>
     <color name="xclaw_pending">#A15B00</color>
 
+    <bool name="xclaw_light_system_bars">true</bool>
+
     <string name="app_name">Xclaw</string>
 
-    <style name="Theme.Xclaw" parent="Theme.Material3.Light.NoActionBar">
+    <style name="Theme.Xclaw" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/xclaw_primary</item>
-        <item name="colorOnPrimary">@android:color/white</item>
-        <item name="colorSurface">@android:color/white</item>
+        <item name="colorOnPrimary">@color/xclaw_on_primary</item>
+        <item name="colorSurface">@color/xclaw_surface</item>
         <item name="colorOnSurface">@color/xclaw_ink</item>
         <item name="colorOnSurfaceVariant">@color/xclaw_muted</item>
         <item name="colorOutline">@color/xclaw_line</item>
         <item name="android:windowBackground">@color/xclaw_background</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowLightStatusBar">@bool/xclaw_light_system_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/xclaw_light_system_bars</item>
     </style>
 </resources>

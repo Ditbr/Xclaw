@@ -245,7 +245,7 @@ internal class NapCatLogPanel(
                 loadHistory(refreshList = false)
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showSecure()
     }
 
     private fun setHistory(lines: List<String>, message: String) {

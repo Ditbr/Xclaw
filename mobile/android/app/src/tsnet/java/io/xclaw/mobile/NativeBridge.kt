@@ -7,7 +7,7 @@ import xclawts.Xclawts
 internal class NativeBridge {
     private val bridge = Xclawts.newBridge()
 
-    fun start(dir: String, config: MobileConfig, dns: String, events: BridgeEvents) {
+    fun start(dir: String, config: MobileConfig, dns: String, events: BridgeEvents): Unit {
         bridge.start(
             dir, config.hostname, config.targetUrl, config.tailscaleAuthKey, config.dashboardToken, dns,
             object : StatusListener {
@@ -19,17 +19,18 @@ internal class NativeBridge {
         )
     }
 
-    fun updateConfig(url: String, token: String) = bridge.updateConfig(url, token)
-    fun updateDns(dns: String) = bridge.updateDNSServers(dns)
-    fun updateNetwork(snapshot: NetworkSnapshot) =
+    fun updateConfig(url: String, token: String): Unit = bridge.updateConfig(url, token)
+    fun updateDns(dns: String): Unit = bridge.updateDNSServers(dns)
+    fun updateNetwork(snapshot: NetworkSnapshot): Unit =
         bridge.updateNetworkInterfaces(snapshot.interfaceName, snapshot.prefixes)
     fun proxyOrigin(): String = bridge.getProxyOrigin()
     fun bootstrapUrl(): String = bridge.getBootstrapURL()
     fun testConnection(): String = bridge.testTargetConnection()
+    fun fetchDashboardDiagnostics(probe: Boolean): String = bridge.fetchDashboardDiagnostics(probe)
     fun fetchDashboardUpdateManifest(refresh: Boolean): String = bridge.fetchDashboardUpdateManifest(refresh)
     fun downloadDashboardUpdateApk(
         expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,
-    ) = bridge.downloadDashboardUpdateAPK(
+    ): Unit = bridge.downloadDashboardUpdateAPK(
         expectedSha256, expectedSize, destPath,
         object : DownloadProgressListener {
             override fun onProgress(percent: Long) = onProgress.invoke(percent.toInt())
@@ -41,15 +42,15 @@ internal class NativeBridge {
     fun testNapCatConnection(): String = bridge.testNapCatConnection()
     fun napCatApiRequest(method: String, apiPath: String, bearerToken: String, bodyJSON: String): String =
         bridge.napCatAPIRequest(method, apiPath, bearerToken, bodyJSON)
-    fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener) =
+    fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener): Unit =
         bridge.startNapCatLogStream(bearerToken, object : xclawts.NapCatLogListener {
             override fun onLogLine(line: String) = listener.onLogLine(line)
             override fun onClosed(reason: String) = listener.onClosed(reason)
         })
-    fun stopNapCatLogStream() = bridge.stopNapCatLogStream()
-    fun logout() = bridge.logout()
-    fun stop() = bridge.stop()
-    fun trimMemory() = bridge.trimMemory()
+    fun stopNapCatLogStream(): Unit = bridge.stopNapCatLogStream()
+    fun logout(): Unit = bridge.logout()
+    fun stop(): Unit = bridge.stop()
+    fun trimMemory(): Unit = bridge.trimMemory()
 
     companion object {
         const val available = true

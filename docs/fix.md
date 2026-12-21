@@ -898,6 +898,27 @@
 
 ---
 
+### FIX-052: 通用 OneBot 插件机制、看板深色模式与 Android 客户端 P1/P2 全面升级
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-20
+* **影响位置**：`src/xclaw/channels/onebot_plugins.py`、`src/xclaw/channels/onebot.py`、`src/xclaw/config.py`、`src/xclaw/observability/index.html`、`.env.example`、`.gitignore`、`tests/test_onebot_plugins.py`、`tests/test_config.py`、`mobile/android/CHANGELOG.md`、`mobile/android/tsbridge/{update,diagnostics,diagnostics_test}.go`、`mobile/android/app/{build.gradle.kts,src/main/AndroidManifest.xml}`、`mobile/android/app/src/{tsnet,noTsnet}/java/io/xclaw/mobile/NativeBridge.kt`、`mobile/android/app/src/main/java/io/xclaw/mobile/{MainActivity,SettingsActivity,NapCatActivity,NapCatAuthenticationController,NapCatContactsDialog,NapCatQrController,NapCatSettingsPanels,NapCatPanelViews,AppLockManager,ServerProfile,SecureConfigStore,BridgeManager,NetworkDnsMonitor,ThemeController,UpdateDownloadNotifier,DiagnosticsAlertEvaluator,DiagnosticsAlertNotifier,DiagnosticsAlertScheduler,DiagnosticsAlertWorker,ActivityChrome,XclawApplication,UpdateNotesFormatter}.kt`、`mobile/android/app/src/main/res/{values,values-night,layout,raw}/`、`mobile/android/app/src/test/java/io/xclaw/mobile/*Test.kt`
+* **现象与复现**：
+  * 站点自定义扩展此前缺少外部插件机制，需要维护源码补丁与手动变基，维护成本高。
+  * 安卓端 `NapCatActivity.kt` 已膨胀至 1,011 行，且缺少切后台自动重锁、`FLAG_SECURE` 主页防护、下拉刷新/切网重连条、更新下载通知栏进度、历史更新日志、WorkManager 原生告警推送、Material 3 深色模式与多服务器配置档；看板端缺少深色主题、原生告警直达视图钩子与搜索候选项按需折叠设计。
+* **根因分析**：
+  * `OneBotService` 缺少外部本地插件加载器与标准扩展点；看板与安卓端未建立主题同步和视图直达 JS 桥接，且配置存储仅支持单服务器。
+* **修复方案**：
+  1. **通用 OneBot 插件机制**：新增 `onebot_plugins.py` 与 `XCLAW_ONEBOT_PLUGIN_PATHS`（并忽略 `config/plugins/`），提供存储初始化、提及别名回退、提示词/帮助注入、工具注册、消息拦截 6 项扩展点及异常隔离，且插件消息钩子严格位于权限/屏蔽/限流拦截之后。
+  2. **看板深色模式、联动钩子与按需隐藏极简设计**：在 `index.html` 新增 `:root[data-theme="dark"]` 语义色板、首帧防闪烁内联脚本（兼容自动 SHA-256 CSP）、顶栏三态主题切换按钮、`window.__xclawSetTheme` 及白名单校验的 `window.__xclawOpenView`；将三机器人「选择群 / 选择群成员 / 选择 QQ 个人」候选项与新增/编辑规则表单、顶栏 Token 鉴权表单、知识库高级筛选、流水线/链路追踪筛选与 NapCatQQ 联系人/日志搜索统一改造为默认收起、按需展开（支持 `Esc` 与选中后自动收起），大幅保持界面简洁。
+  3. **Android P1/P2 与架构重构**：
+     - Go `tsbridge` 新增 `FetchDashboardDiagnostics` 并在 `tsnet`/`noTsnet` 双源集同步暴露。
+     - `NapCatActivity.kt` 由 1,011 行模块化拆分为 452 行及 5 个高内聚协作组件。
+     - 新增生物识别切后台超时重锁（`AppLockManager`）+ `FLAG_SECURE` 开关、WebView 顶置下拉刷新与切网断连一键重连条、下载通知栏进度与历史更新日志弹窗、WorkManager 定期私网诊断告警推送（去重冷却 + 点击直达问题检测/NapCat）、Material 3 深色模式（`values-night` + 联动看板主题）及无缝迁移的多服务器配置档（`ServerProfile` + `tsnet` 状态目录隔离）。
+* **修复结果**：
+  * Python `ruff check`、`check-dashboard-frontend.py`、`git diff --check` 全绿，`pytest` **`1,587 passed`**（含 28 项新增插件/配置单测与 `test_android_release_notes.py`）。
+  * Android 全量 51 个 `.kt` 与 11 个 `.go` 文件通过 AST 语法校验、ViewBinding/资源 ID/局部作用域静态审计及双源集一致性校验；编译与单测由 GitHub Actions `Android APK` 流水线验证。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

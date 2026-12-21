@@ -174,6 +174,7 @@ class Settings(BaseSettings):
     onebot_admin_user_ids: str = ""
     onebot_allowed_groups: str = ""
     onebot_allowed_users: str = ""
+    onebot_plugin_paths: Annotated[list[str], NoDecode] = Field(default_factory=list)
     onebot_sanitize_urls: bool = False
     onebot_offline_alert_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
     onebot_alert_cooldown_seconds: float = Field(default=3600.0, ge=0.0, allow_inf_nan=False)
@@ -183,14 +184,14 @@ class Settings(BaseSettings):
     pushplus_topic: str = ""
     pushplus_channel: str = "wechat"
 
-    @field_validator("android_update_mirrors", mode="before")
+    @field_validator("android_update_mirrors", "onebot_plugin_paths", mode="before")
     @classmethod
-    def parse_android_update_mirrors(cls, value: object) -> object:
+    def parse_string_list(cls, value: object) -> object:
         if isinstance(value, str):
             value = value.strip()
             if value.startswith("["):
                 return json.loads(value)
-            return [prefix.strip() for prefix in value.split(",") if prefix.strip()]
+            return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
     @property

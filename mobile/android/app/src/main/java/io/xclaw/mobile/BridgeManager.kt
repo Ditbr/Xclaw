@@ -26,6 +26,9 @@ internal data class BridgeUiState(
     val napcatProxyOrigin: String = "",
     val napcatRevision: Long = 0,
     val napcatConfigured: Boolean = false,
+    val networkEvent: Long = 0,
+    val isNetworkOnline: Boolean = false,
+    val profileId: String = "default",
 )
 
 internal interface BridgeEvents {
@@ -34,12 +37,17 @@ internal interface BridgeEvents {
     fun onPeerInfo(tailscaleIP: String, peerSummary: String)
 }
 
-internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTransport {
+internal interface DashboardDiagnosticsClient {
+    fun isRunning(): Boolean
+    fun fetchDashboardDiagnostics(probe: Boolean): String
+}
+
+internal class BridgeManager(context: Context) : DashboardUpdateRelay, DashboardDiagnosticsClient, NapCatTransport {
     private val memoryTrimScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ioLock = Mutex()
     private val eventLock = Any()
     private val napCatTargetLock = ReentrantReadWriteLock()
-    private val stateDir = File(context.noBackupFilesDir, "tsnet")
+    private val stateRoot = context.noBackupFilesDir
     private val mutableState = MutableStateFlow(BridgeUiState())
     val state = mutableState.asStateFlow()
 
@@ -51,16 +59,18 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
     private var fallbackDns = ""
     private val networkMonitor = NetworkDnsMonitor(context, ::updateDns).also { it.start() }
 
-    suspend fun applyConfig(config: MobileConfig): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun applyConfig(config: MobileConfig, forceRestart: Boolean = false, requireCurrent: (() -> Boolean)? = null): Result<Unit> = withContext(Dispatchers.IO) {
         ioLock.withLock {
+            if (requireCurrent?.invoke() == false) return@withLock Result.failure(IllegalStateException("服务器配置已切换"))
             val napcatConfigured = config.napcatUrl.isNotBlank()
             if (config.targetUrl.isBlank()) {
-                stopLocked(BridgeUiState(napcatConfigured = napcatConfigured))
+                stopLocked(BridgeUiState(napcatConfigured = napcatConfigured, profileId = config.profileId))
                 return@withLock Result.success(Unit)
             }
             val current = synchronized(eventLock) { bridge }
             val previous = activeConfig
-            if (current != null && previous != null && previous.hostname == config.hostname &&
+            if (!forceRestart && current != null && previous != null && previous.profileId == config.profileId &&
+                mutableState.value.state !in listOf("error", "stopped") && previous.hostname == config.hostname &&
                 previous.tailscaleAuthKey == config.tailscaleAuthKey
             ) {
                 val changed = previous.targetUrl != config.targetUrl ||
@@ -83,7 +93,7 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
                 )
             }
 
-            stopLocked(BridgeUiState("connecting", "正在启动 Tailscale", napcatConfigured = napcatConfigured))
+            stopLocked(BridgeUiState("connecting", "正在启动 Tailscale", napcatConfigured = napcatConfigured, profileId = config.profileId))
             val result = runCatching {
                 val node = NativeBridge()
                 val id: Long
@@ -94,6 +104,7 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
                     dns = combinedDns()
                     node.updateNetwork(network)
                 }
+                val stateDir = File(stateRoot, profileStateDirectoryName(config.profileId))
                 node.start(stateDir.absolutePath, config, dns, events(id))
                 synchronized(eventLock) {
                     bridge = node
@@ -107,7 +118,7 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
             if (result.isFailure) {
                 val message = if (NativeBridge.available) "无法启动 Tailscale，请重试"
                 else "此构建缺少 Tailscale 桥接库，请安装完整 APK"
-                stopLocked(BridgeUiState("error", message, napcatConfigured = napcatConfigured))
+                stopLocked(BridgeUiState("error", message, napcatConfigured = napcatConfigured, profileId = config.profileId))
             }
             result.fold(
                 onSuccess = { node -> applyNapCat(node, config, "") },
@@ -139,7 +150,13 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
 
     fun updateDns(snapshot: NetworkSnapshot) = synchronized(eventLock) {
         if (network != snapshot) {
+            val ui = mutableState.value
+            val changed = network.connectionChanged(snapshot)
             network = snapshot
+            mutableState.value = ui.copy(
+                isNetworkOnline = snapshot.isOnline,
+                networkEvent = ui.networkEvent + if (changed) 1 else 0,
+            )
             bridge?.updateDns(combinedDns())
             bridge?.updateNetwork(snapshot)
         }
@@ -159,6 +176,18 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
             } catch (_: Exception) {
                 // Trimming is best effort.
             }
+        }
+    }
+
+    override fun fetchDashboardDiagnostics(probe: Boolean): String = updateBridge().fetchDashboardDiagnostics(probe)
+
+    suspend fun fetchDiagnosticsFor(config: MobileConfig, probe: Boolean): String = withContext(Dispatchers.IO) {
+        ioLock.withLock {
+            check(activeConfig?.let {
+                it.profileId == config.profileId && it.targetUrl == config.targetUrl &&
+                    it.dashboardToken == config.dashboardToken
+            } == true) { "服务器配置已切换" }
+            fetchDashboardDiagnostics(probe)
         }
     }
 
@@ -254,7 +283,7 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
                 val node = synchronized(eventLock) { bridge } ?: error("连接尚未启动")
                 node.logout()
                 stopLocked(
-                    BridgeUiState("stopped", "已退出 Tailscale 登录", napcatConfigured = mutableState.value.napcatConfigured),
+                    BridgeUiState("stopped", "已退出 Tailscale 登录", napcatConfigured = mutableState.value.napcatConfigured, profileId = mutableState.value.profileId),
                 )
             }
         }
@@ -262,14 +291,17 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, NapCatTra
 
     suspend fun stop() = withContext(Dispatchers.IO) {
         ioLock.withLock {
-            stopLocked(BridgeUiState("stopped", "连接已停止", napcatConfigured = mutableState.value.napcatConfigured))
+            stopLocked(BridgeUiState("stopped", "连接已停止", napcatConfigured = mutableState.value.napcatConfigured, profileId = mutableState.value.profileId))
         }
     }
 
     private fun stopLocked(next: BridgeUiState) {
         val old = synchronized(eventLock) {
             generation++
-            mutableState.value = next.copy(napcatRevision = napcatRevision)
+            napcatRevision++
+            mutableState.value = next.copy(napcatRevision = napcatRevision,
+                dashboardRevision = mutableState.value.dashboardRevision + 1,
+                isNetworkOnline = network.isOnline, networkEvent = mutableState.value.networkEvent)
             bridge.also { bridge = null }
         }
         activeConfig = null

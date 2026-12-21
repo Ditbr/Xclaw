@@ -12,7 +12,7 @@ from _thread import LockType
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine, Iterable, Iterator
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from xclaw.channels.core import (
     AssistantBehavior,
+    _normalize_incoming_text,
     _parse_job_id,
     _parse_job_schedule,
     configure_bot_thread_pool,
@@ -37,6 +38,7 @@ from xclaw.channels.core import (
 )
 from xclaw.channels.feishu import _CHAT_MATH_PROMPT, FeishuBotService
 from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
+from xclaw.channels.onebot_plugins import OneBotPlugin, OneBotPluginContext, load_onebot_plugins
 from xclaw.channels.qq import (
     _CONTEXT_LIMIT,
     _DOCUMENT_SUFFIXES,
@@ -476,6 +478,7 @@ class OneBotAPIMessenger:
         self._lock = Lock()
         self._replies: OrderedDict[str, OneBotReplyContext] = OrderedDict()
         self._attachments: OrderedDict[tuple[str, str], OneBotAttachment] = OrderedDict()
+        self._fallback_aliases: dict[str, str] = {}
         self._group_members: OrderedDict[int, tuple[float, dict[str, dict[str, Any]]]] = (
             OrderedDict()
         )
@@ -589,6 +592,16 @@ class OneBotAPIMessenger:
             return None
         return next((member for member in members if member["user_id"] == uid), None)
 
+    def set_fallback_aliases(self, aliases: Mapping[str, str]) -> None:
+        """Replace aliases used when the group roster cannot resolve a mention."""
+        normalized = {
+            key: value for name, value in aliases.items()
+            if isinstance(name, str) and isinstance(value, str) and _id(value) is not None
+            and (key := name.strip().lstrip("@").strip().lower())
+        }
+        with self._lock:
+            self._fallback_aliases = normalized
+
     def _mention(self, group_id: int, target: str, sender_id: str) -> str:
         key = target.lower()
         if key in _EVERYONE_MENTIONS:
@@ -598,7 +611,8 @@ class OneBotAPIMessenger:
         member = self._db.resolve_qq_group_member(_group_key(group_id), target)
         if member and _id(member["member_openid"]):
             return member["member_openid"]
-        key = target.strip().lstrip("@").strip().casefold()
+        name = target.strip().lstrip("@").strip()
+        key = name.casefold()
         if not key:
             return ""
         with self._lock:
@@ -609,7 +623,7 @@ class OneBotAPIMessenger:
                     member[name].casefold() == key for name in ("card", "nickname", "display_name")
                 )
             ]
-        return matches[0] if len(matches) == 1 else ""
+            return matches[0] if len(matches) == 1 else self._fallback_aliases.get(name.lower(), "")
 
     def _segments(
         self, text: str, *, group_id: int | None, sender_id: str, resolve_mentions: bool,
@@ -843,12 +857,35 @@ class OneBotService:
         chat_semaphore: asyncio.Semaphore | None = None,
         embed_provider: EmbeddingProvider | None = None,
         embedding_stack: AsyncExitStack | None = None,
+        plugins: Sequence[OneBotPlugin] | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
         self._messenger = messenger
         self._embedding_stack = embedding_stack if embed_provider is None else None
         self._embedding_lock = asyncio.Lock()
+        self._plugin_context = OneBotPluginContext(db, settings, messenger)
+        self._plugins = tuple(
+            load_onebot_plugins(settings.onebot_plugin_paths, settings=settings)
+            if plugins is None else plugins
+        )
+        self._plugin_messages: set[str] = set()
+        for plugin in self._plugins:
+            try:
+                if hook := getattr(plugin, "init_storage", None):
+                    hook(db)
+            except (Exception, SystemExit):
+                logger.exception("OneBot plugin %s failed to initialize storage", plugin.name)
+        aliases: dict[str, str] = {}
+        for plugin in self._plugins:
+            try:
+                if hook := getattr(plugin, "fallback_aliases", None):
+                    aliases.update(dict(hook(self._plugin_context)))
+            except (Exception, SystemExit):
+                logger.exception("OneBot plugin %s failed to provide fallback aliases", plugin.name)
+        messenger.set_fallback_aliases(aliases)
+        extra_prompt = self._plugin_text("extra_prompt")
+        extra_help = self._plugin_text("extra_casual_help")
         self._service = FeishuBotService(
             db, settings, messenger, vault=vault, router=router, embed_provider=embed_provider,
             chat_semaphore=chat_semaphore,
@@ -859,7 +896,7 @@ class OneBotService:
             channel_name=_CHANNEL_NAME,
             reply_prefix_setting_key=ONEBOT_REPLY_PREFIX_KEY,
             default_reply_prefix="",
-            assistant_prompt=_QQ_ASSISTANT_PROMPT,
+            assistant_prompt="\n".join(filter(None, (_QQ_ASSISTANT_PROMPT, extra_prompt))),
             image_prompt=_QQ_IMAGE_PROMPT,
             prompt_context_provider=self._group_prompt_context,
             speaker_label_provider=self._group_speaker_label,
@@ -868,7 +905,7 @@ class OneBotService:
             tool_output_limit=32_000,
         )
         self._casual_behavior = AssistantBehavior(
-            assistant_prompt=_ONEBOT_CASUAL_PROMPT,
+            assistant_prompt="\n".join(filter(None, (_ONEBOT_CASUAL_PROMPT, extra_prompt))),
             image_prompt=_ONEBOT_CASUAL_IMAGE_PROMPT,
             image_prompt_with_caption=True,
             enable_knowledge_tools=False,
@@ -876,11 +913,25 @@ class OneBotService:
             enable_watchlist=False,
             enable_memory=False,
             enable_ingest=False,
-            help_text=_ONEBOT_CASUAL_HELP,
+            help_text="\n".join(filter(None, (_ONEBOT_CASUAL_HELP, extra_help))),
         )
 
+    def _plugin_text(self, hook_name: str) -> str:
+        sections = []
+        for plugin in self._plugins:
+            try:
+                if hook := getattr(plugin, hook_name, None):
+                    section = hook(self._plugin_context)
+                    if not isinstance(section, str):
+                        raise TypeError(f"{hook_name} must return a string")
+                    if section:
+                        sections.append(section)
+            except (Exception, SystemExit):
+                logger.exception("OneBot plugin %s failed in %s", plugin.name, hook_name)
+        return "\n".join(sections)
+
     def _is_onebot_admin(self, sender_id: str) -> bool:
-        return bool(sender_id and sender_id in self._settings.onebot_admin_user_id_set)
+        return self._plugin_context.is_admin(sender_id)
 
     def _watch_chat_enabled(self, chat_id: str) -> bool:
         if chat_id.startswith(ONEBOT_GROUP_PREFIX):
@@ -900,42 +951,18 @@ class OneBotService:
                 self._service._watch_scheduler._embed_provider = provider
                 self._embedding_stack = None
 
-    def _local_group_members(self, group_id: int) -> list[dict[str, str]]:
-        legacy = self._db.list_qq_group_members(_group_key(group_id), limit=-1)
-        prefixed = self._db.list_qq_group_members(f"{ONEBOT_GROUP_PREFIX}{group_id}", limit=-1)
-        members = {row["member_openid"]: row for row in prefixed}
-        members.update({row["member_openid"]: row for row in legacy})
-        return list(members.values())
-
-    async def _live_group_members(
-        self, group_id: int, *, no_cache: bool = False,
-    ) -> list[dict[str, Any]]:
-        members = await self._messenger.get_group_member_list(group_id, no_cache=no_cache)
-        try:
-            local = await asyncio.to_thread(
-                self._local_group_members, group_id,
-            )
-        except SQLiteError:
-            logger.warning("Could not read OneBot group aliases", exc_info=True)
-            local = []
-        aliases = {row["member_openid"]: row["alias"] for row in local if row["alias"]}
-        for member in members:
-            member["alias"] = aliases.get(member["user_id"], "")
-            member["display_name"] = member["alias"] or member["display_name"]
-        return members
-
     async def _query_group_members(
         self, group_id: int, args: GroupMembersArgs, sender_open_id: str,
     ) -> dict[str, Any]:
         try:
             if _id(group_id) is None:
                 raise OneBotActionError("Group ID exceeds OneBot transport range")
-            members = await self._live_group_members(group_id, no_cache=args.refresh)
+            members = await self._plugin_context.live_group_members(group_id, no_cache=args.refresh)
             source = "onebot"
         except OneBotActionError:
             source = "local_cache"
             local = await asyncio.to_thread(
-                self._local_group_members, group_id,
+                self._plugin_context.local_group_members, group_id,
             )
             members = []
             for row in local:
@@ -959,10 +986,7 @@ class OneBotService:
         _sort_group_members(matched)
         returned = [
             {
-                **{
-                    key: value.replace("[", "［") if isinstance(value, str) else value
-                    for key, value in member.items() if key != "shut_up_timestamp"
-                },
+                **self._plugin_context.sanitize_member_tool_data(member),
                 "is_caller": member["user_id"] == sender_open_id,
             }
             for member in matched[:args.limit]
@@ -1255,21 +1279,25 @@ class OneBotService:
     def _register_tools(self, registry: ToolRegistry, chat_id: str, sender_open_id: str) -> None:
         if chat_id.startswith(ONEBOT_PRIVATE_PREFIX) and self._is_onebot_admin(sender_open_id):
             self._register_admin_tools(registry, sender_open_id)
-            return
-        if not chat_id.startswith(ONEBOT_GROUP_PREFIX):
-            return
-        group_id = _id(chat_id.removeprefix(ONEBOT_GROUP_PREFIX))
-        if group_id is None:
-            return
+        elif chat_id.startswith(ONEBOT_GROUP_PREFIX) and (
+            group_id := _id(chat_id.removeprefix(ONEBOT_GROUP_PREFIX))
+        ) is not None:
+            async def get_group_members(args: GroupMembersArgs) -> dict[str, Any]:
+                return await self._query_group_members(group_id, args, sender_open_id)
 
-        async def get_group_members(args: GroupMembersArgs) -> dict[str, Any]:
-            return await self._query_group_members(group_id, args, sender_open_id)
+            registry.register(
+                "get_group_members",
+                "查询本群人数和成员资料，可按关键词或身份筛选。"
+                "source 为 local_cache 时仅有本地记录。",
+                GroupMembersArgs, get_group_members, timeout=_ACTION_TIMEOUT + 10,
+            )
 
-        registry.register(
-            "get_group_members",
-            "查询本群人数和成员资料，可按关键词或身份筛选。source 为 local_cache 时仅有本地记录。",
-            GroupMembersArgs, get_group_members, timeout=_ACTION_TIMEOUT + 10,
-        )
+        for plugin in self._plugins:
+            try:
+                if hook := getattr(plugin, "register_tools", None):
+                    hook(registry, chat_id, sender_open_id, self._plugin_context)
+            except (Exception, SystemExit):
+                logger.exception("OneBot plugin %s failed to register tools", plugin.name)
 
     def _group_speaker_label(self, chat_id: str, sender_id: str) -> str:
         if not chat_id.startswith(ONEBOT_GROUP_PREFIX) or not sender_id:
@@ -1322,7 +1350,7 @@ class OneBotService:
                 return f"昵称登记失败：{error}。"
             return f"已登记你的群昵称「{name}」，之后大家可以用这个称呼让我 @你。"
         try:
-            members = await self._live_group_members(group_id)
+            members = await self._plugin_context.live_group_members(group_id)
         except OneBotActionError:
             pass
         else:
@@ -1354,6 +1382,48 @@ class OneBotService:
         behavior = self._casual_behavior if casual else self._service._default_behavior
         with self._service.use_message_controls(policy, behavior):
             return await self._handle_message_event(event, policy, casual=casual)
+
+    async def _handle_plugin_message(
+        self, *, chat_id: str, message_id: str, sender_open_id: str, sender_name: str,
+        group_id: str, text: str, command: str,
+    ) -> bool | None:
+        if message_id in self._service._seen_messages or message_id in self._plugin_messages:
+            return False
+        self._plugin_messages.add(message_id)
+        try:
+            intercepted = await self._service.intercept_message(
+                chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
+                command=command,
+            )
+            reply = None
+            if intercepted is None:
+                for plugin in self._plugins:
+                    try:
+                        if hook := getattr(plugin, "handle_message", None):
+                            result = await hook(
+                                self._plugin_context, chat_id=chat_id, group_id=group_id,
+                                sender_id=sender_open_id, sender_name=sender_name, text=text,
+                                is_admin=self._is_onebot_admin(sender_open_id),
+                                is_group=bool(group_id),
+                            )
+                            if result is not None:
+                                if not isinstance(result, str):
+                                    raise TypeError("handle_message must return a string or None")
+                                reply = result
+                                break
+                    except (Exception, SystemExit):
+                        logger.exception("OneBot plugin %s failed to handle message", plugin.name)
+            if intercepted is None and reply is None:
+                return None
+            self._service._mark_seen(message_id)
+            if self._service._reporter is not None:
+                self._service._reporter.record_message_received()
+            if intercepted is not None:
+                return intercepted
+            await self._service._send_text(message_id, reply)
+            return True
+        finally:
+            self._plugin_messages.discard(message_id)
 
     async def _handle_message_event(
         self, event: dict[str, Any], policy: BotControlsPolicy, *, casual: bool,
@@ -1462,6 +1532,17 @@ class OneBotService:
             return True
         if not casual and "onebot" not in policy.paused_channels:
             await self._ensure_embeddings()
+        if self._plugins:
+            command = ""
+            if attachment is None or (casual and document and image is None):
+                cleaned = _normalize_incoming_text(text).split(maxsplit=1)
+                command = cleaned[0] if cleaned else ""
+            handled = await self._handle_plugin_message(
+                **metadata, sender_name=sender_name, group_id=str(target_id) if group else "",
+                text=text, command=command,
+            )
+            if handled is not None:
+                return handled
         if casual and document and image is None:
             if text:
                 return await self._service.handle_text_message(text=text, **metadata)

@@ -29,7 +29,7 @@ func (b *Bridge) FetchDashboardUpdateManifest(refresh bool) (string, error) {
 	if refresh {
 		query.Set("refresh", "1")
 	}
-	ctx, cancel, res, err := b.requestDashboardUpdate("api/app-update/manifest", query, 20*time.Second)
+	ctx, cancel, res, err := b.requestDashboardAPI("api/app-update/manifest", query, 20*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -60,7 +60,7 @@ func (b *Bridge) DownloadDashboardUpdateAPK(expectedSha256 string, expectedSize 
 		return errors.New("缺少安装包保存位置")
 	}
 	query := url.Values{"sha256": {strings.ToLower(expectedSha256)}}
-	ctx, cancel, res, err := b.requestDashboardUpdate("api/app-update/apk", query, 5*time.Minute)
+	ctx, cancel, res, err := b.requestDashboardAPI("api/app-update/apk", query, 5*time.Minute)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func (b *Bridge) DownloadDashboardUpdateAPK(expectedSha256 string, expectedSize 
 	return nil
 }
 
-func (b *Bridge) requestDashboardUpdate(path string, query url.Values, timeout time.Duration) (context.Context, context.CancelFunc, *http.Response, error) {
+func (b *Bridge) requestDashboardAPI(path string, query url.Values, timeout time.Duration) (context.Context, context.CancelFunc, *http.Response, error) {
 	session := b.current()
 	if session == nil || b.GetState() != "running" {
 		return nil, nil, nil, errors.New("请先连接 Tailscale")
@@ -135,14 +135,18 @@ func (b *Bridge) requestDashboardUpdate(path string, query url.Values, timeout t
 	target := cfg.target.JoinPath(path)
 	params := target.Query()
 	for key, values := range query {
-		params[key] = values
+		if values == nil {
+			delete(params, key)
+		} else {
+			params[key] = values
+		}
 	}
 	target.RawQuery = params.Encode()
 	ctx, cancel := context.WithTimeout(session.ctx, timeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		cancel()
-		return nil, nil, nil, errors.New("无法创建看板更新请求")
+		return nil, nil, nil, errors.New("无法创建看板 API 请求")
 	}
 	if cfg.token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.token)
@@ -151,12 +155,12 @@ func (b *Bridge) requestDashboardUpdate(path string, query url.Values, timeout t
 	res, err := session.client.Do(req)
 	if err != nil {
 		cancel()
-		return nil, nil, nil, errors.New("无法连接看板更新中继")
+		return nil, nil, nil, errors.New("无法连接看板 API")
 	}
 	if res.StatusCode != http.StatusOK || (res.Header.Get("Content-Encoding") != "" && res.Header.Get("Content-Encoding") != "identity") {
 		_ = res.Body.Close()
 		cancel()
-		return nil, nil, nil, fmt.Errorf("看板更新请求失败（HTTP %d）", res.StatusCode)
+		return nil, nil, nil, fmt.Errorf("看板 API 请求失败（HTTP %d）", res.StatusCode)
 	}
 	return ctx, cancel, res, nil
 }

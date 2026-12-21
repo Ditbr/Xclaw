@@ -10,7 +10,7 @@
         android:id="@+id/toolbar"
         android:layout_width="match_parent"
         android:layout_height="?attr/actionBarSize"
-        android:background="@android:color/white"
+        android:background="@color/xclaw_surface"
         app:title="设置" />
 
     <ScrollView
@@ -27,6 +27,42 @@
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="16dp">
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.Xclaw.NapCatCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+                <LinearLayout style="@style/Widget.Xclaw.NapCatCardBody">
+                    <TextView style="@style/Widget.Xclaw.NapCatTitle" android:text="服务器配置档" />
+                    <com.google.android.material.button.MaterialButton
+                    android:id="@+id/profile_selector"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="默认服务器 ▾" />
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:orientation="horizontal">
+                        <com.google.android.material.button.MaterialButton
+                    android:id="@+id/profile_new"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:text="新建" android:layout_weight="1"/>
+                        <com.google.android.material.button.MaterialButton
+                    android:id="@+id/profile_rename"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:text="重命名" android:layout_weight="1"/>
+                        <com.google.android.material.button.MaterialButton
+                    android:id="@+id/profile_delete"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:text="删除" android:layout_weight="1"/>
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
 
             <com.google.android.material.textfield.TextInputLayout
                 android:id="@+id/target_layout"
@@ -159,6 +195,50 @@
                 android:saveEnabled="false"
                 android:text="生物识别锁" />
 
+            <com.google.android.material.button.MaterialButton
+                    android:id="@+id/relock_timeout"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="切后台自动重锁：1 分钟" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/screen_security"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:saveEnabled="false"
+                    android:text="防截屏与最近任务缩略图保护 (FLAG_SECURE)" />
+
+            <com.google.android.material.button.MaterialButton
+                    android:id="@+id/theme_mode"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="外观主题：跟随系统" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/diagnostic_alerts"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:saveEnabled="false"
+                    android:text="后台系统告警推送" />
+
+            <com.google.android.material.button.MaterialButton
+                    android:id="@+id/alert_interval"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="告警检测间隔：30 分钟" />
+
+            <com.google.android.material.button.MaterialButton
+                    android:id="@+id/check_diagnostics"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="立即检测一次" />
+
             <com.google.android.material.textfield.TextInputLayout
                 android:id="@+id/update_source_layout"
                 style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
@@ -190,6 +270,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
+                app:cardBackgroundColor="@color/xclaw_surface"
                 app:cardCornerRadius="24dp"
                 app:strokeColor="@color/xclaw_line"
                 app:strokeWidth="1dp">
@@ -275,6 +356,13 @@
                         android:text="检查更新" />
 
                     <com.google.android.material.button.MaterialButton
+                    android:id="@+id/history_button"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="历史更新日志" />
+
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/download_update"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -288,6 +376,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
+                app:cardBackgroundColor="@color/xclaw_surface"
                 app:cardCornerRadius="24dp"
                 app:strokeColor="@color/xclaw_line"
                 app:strokeWidth="1dp">

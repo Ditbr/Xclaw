@@ -11,6 +11,7 @@ build/
 # Environment & Secrets
 .env
 .env.local
+config/plugins/
 
 # Local Runtime Data (SQLite & Generated Vault)
 data/

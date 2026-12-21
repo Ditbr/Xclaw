@@ -5,10 +5,11 @@ internal class NativeBridge {
     fun start(dir: String, config: MobileConfig, dns: String, events: BridgeEvents): Unit = missing()
     fun updateConfig(url: String, token: String): Unit = missing()
     fun updateDns(dns: String): Unit = missing()
-    fun updateNetwork(snapshot: NetworkSnapshot) = Unit
+    fun updateNetwork(snapshot: NetworkSnapshot): Unit = Unit
     fun proxyOrigin(): String = missing()
     fun bootstrapUrl(): String = missing()
     fun testConnection(): String = missing()
+    fun fetchDashboardDiagnostics(probe: Boolean): String = missing()
     fun fetchDashboardUpdateManifest(refresh: Boolean): String = missing()
     fun downloadDashboardUpdateApk(
         expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,
@@ -19,10 +20,10 @@ internal class NativeBridge {
     fun testNapCatConnection(): String = missing()
     fun napCatApiRequest(method: String, apiPath: String, bearerToken: String, bodyJSON: String): String = missing()
     fun startNapCatLogStream(bearerToken: String, listener: NapCatLogListener): Unit = missing()
-    fun stopNapCatLogStream() = Unit
+    fun stopNapCatLogStream(): Unit = Unit
     fun logout(): Unit = missing()
     fun stop(): Unit = missing()
-    fun trimMemory() = Unit
+    fun trimMemory(): Unit = Unit
 
     private fun missing(): Nothing = error("此构建缺少 Tailscale 桥接库")
 

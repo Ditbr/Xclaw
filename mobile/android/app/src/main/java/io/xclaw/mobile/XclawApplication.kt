@@ -1,6 +1,9 @@
 package io.xclaw.mobile
 
 import android.app.Application
+import android.app.Activity
+import android.os.Bundle
+import android.os.SystemClock
 import android.content.ComponentCallbacks2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -21,6 +24,49 @@ class XclawApplication : Application() {
     internal val bridgeManager by lazy { BridgeManager(this) }
 
     internal var unlocked = false
+    private val lockManager = AppLockManager()
+    private var startedActivities = 0
+    internal var preferences = MobileConfig()
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        configStore.load().onSuccess {
+            preferences = it
+            DiagnosticsAlertScheduler.apply(this, it)
+        }
+        ThemeController.apply(preferences.themeMode)
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityStarted(activity: Activity) {
+                if (startedActivities++ == 0 && lockManager.onForeground(
+                        SystemClock.elapsedRealtime(), preferences.biometricLockEnabled,
+                        preferences.biometricRelockTimeoutMs,
+                    )) unlocked = false
+            }
+
+            override fun onActivityStopped(activity: Activity) {
+                if (--startedActivities == 0 && !activity.isChangingConfigurations) {
+                    lockManager.onBackground(SystemClock.elapsedRealtime())
+                }
+            }
+
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
+    }
+
+    internal fun updatePreferences(config: MobileConfig) {
+        if (preferences.profileId != config.profileId || preferences.targetUrl != config.targetUrl) {
+            DiagnosticsAlertNotifier(this).clear()
+        }
+        preferences = config
+        DiagnosticsAlertScheduler.apply(this, config)
+        ThemeController.apply(config.themeMode)
+    }
+
     private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _startupUpdate = MutableStateFlow<StartupUpdate?>(null)
     internal val startupUpdate = _startupUpdate.asStateFlow()

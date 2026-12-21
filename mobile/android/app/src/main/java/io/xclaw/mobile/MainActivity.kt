@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.text.format.Formatter
 import android.view.View
+import android.view.WindowManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -28,12 +30,15 @@ import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.xclaw.mobile.databinding.ActivityMainBinding
 import io.xclaw.mobile.databinding.DialogUpdateChangelogBinding
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -58,6 +63,13 @@ class MainActivity : AppCompatActivity() {
     private val settingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         handlePermissionJumpResult(it)
     }
+    private var pendingOpenView = false
+    private var pendingOpenNapCat = false
+    private var refreshTimeout: Job? = null
+    private var previousBridgeState: BridgeUiState? = null
+    private var reconnecting = false
+    private var authenticating = false
+    private var entered = false
     private var readingConfig = false
     private var pendingBridgeState: BridgeUiState? = null
     private var startupFailed = false
@@ -68,10 +80,14 @@ class MainActivity : AppCompatActivity() {
         pendingPermissionJump = savedInstanceState?.let {
             PermissionJumpTarget.fromIntent(BundleCompat.getParcelable(it, STATE_PERMISSION_JUMP, Intent::class.java))
         }
+        pendingOpenView = savedInstanceState?.getBoolean(EXTRA_OPEN_VIEW) == true
+        pendingOpenNapCat = savedInstanceState?.getBoolean(EXTRA_OPEN_NAPCAT) == true
+        if (savedInstanceState == null) handleLaunchIntent(intent)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         binding = ActivityMainBinding.inflate(layoutInflater)
         sessionCard = SessionLoadingCard(binding.stateCard)
         setContentView(binding.root)
-        applyLightSystemBars(binding.root)
+        applySystemBars(binding.root)
         downloads = DashboardDownloads(this, savedInstanceState)
         binding.settingsButton.setOnClickListener { openSettings() }
         val showChangelog = View.OnClickListener {
@@ -80,11 +96,14 @@ class MainActivity : AppCompatActivity() {
         binding.updateNoticeContent.setOnClickListener(showChangelog)
         binding.openUpdate.setOnClickListener(showChangelog)
         binding.dismissUpdate.setOnClickListener { app.dismissStartupUpdate() }
+        binding.swipeRefresh.setOnChildScrollUpCallback { _, _ -> (webView?.scrollY ?: 0) > 0 || sessionCard.isShowing }
+        binding.swipeRefresh.setOnRefreshListener { refreshDashboard() }
+        binding.dismissReconnect.setOnClickListener { binding.reconnectBanner.isVisible = false }
+        binding.reconnectButton.setOnClickListener { reconnect() }
         binding.refreshButton.setOnClickListener {
             val view = webView
             if (view != null && !sessionCard.isShowing) {
-                dashboardPageReady = false
-                view.reload()
+                refreshDashboard()
             } else {
                 hideDashboard()
                 val state = manager.state.value
@@ -109,7 +128,8 @@ class MainActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     manager.state.collect {
-                        if (app.unlocked && !startupFailed && !readingConfig && it != pendingBridgeState) render(it)
+                        if (app.unlocked && !startupFailed && !readingConfig && it != pendingBridgeState &&
+                            it.profileId == app.preferences.profileId) render(it)
                     }
                 }
                 launch { app.startupUpdate.collect(::renderUpdateNotice) }
@@ -119,7 +139,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadConfig() {
-        if (readingConfig || pendingBridgeState != null) return
+        if (readingConfig || authenticating || (pendingBridgeState != null && app.unlocked)) return
         readingConfig = true
         showCard("正在启动 Xclaw", "正在读取本机配置。", stage = LoadingStage.CONFIG)
         lifecycleScope.launch {
@@ -135,6 +155,8 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
             startupFailed = false
+            if (config != app.preferences) app.updatePreferences(config)
+            applyScreenSecurity(config)
             if (config.biometricLockEnabled && !app.unlocked) {
                 showCard("Xclaw 已锁定", "请验证生物识别后继续。", "解锁", { unlock(config) })
                 unlock(config)
@@ -145,12 +167,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun unlock(config: MobileConfig) {
+        if (authenticating) return
+        authenticating = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                authenticating = false
                 enter(config)
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                authenticating = false
                 showCard("Xclaw 已锁定", errString.toString(), "解锁", { unlock(config) })
             }
         })
@@ -165,10 +191,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun enter(config: MobileConfig) {
         app.unlocked = true
+        entered = true
+        applyScreenSecurity(config)
         binding.topBar.isVisible = true
         val state = manager.state.value
         val startingBridge = config.targetUrl.isNotBlank() &&
-            (state.state == "unconfigured" || state.state == "stopped" || state.state == "error")
+            (state.profileId != config.profileId || state.state in listOf("unconfigured", "stopped", "error"))
         if (startingBridge) {
             pendingBridgeState = state
             render(state.copy(state = "connecting", message = "正在启动 Tailscale 私网通道。"))
@@ -177,11 +205,12 @@ class MainActivity : AppCompatActivity() {
         }
         renderUpdateNotice(app.startupUpdate.value)
         app.checkStartupUpdate(config.updateSource)
+        dispatchLaunchIntent()
         lifecycleScope.launch {
             manager.applyConfig(config)
             if (startingBridge) {
                 pendingBridgeState = null
-                render(manager.state.value)
+                if (app.unlocked) render(manager.state.value)
             }
         }
     }
@@ -212,6 +241,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render(state: BridgeUiState) {
+        val previous = previousBridgeState
+        if (previous != null && ((previous.state == "running" && state.state != "running") ||
+                (state.state == "running" && previous.networkEvent != state.networkEvent) ||
+                (state.state == "error" && previous.state != "error"))) {
+            showReconnect(if (!state.isNetworkOnline) "网络已断开" else "网络或连接状态已变化")
+        }
+        previousBridgeState = state
         val (label, color) = when {
             state.peerSummary.startsWith("直连") -> "直连" to R.color.xclaw_direct
             state.peerSummary.startsWith("中继") -> "中继" to R.color.xclaw_relay
@@ -291,6 +327,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun makeWebView(origin: String): WebView = WebView(this).apply {
+        setBackgroundColor(androidx.core.content.ContextCompat.getColor(context, R.color.xclaw_background))
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -311,6 +348,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         webViewClient = object : WebViewClient() {
+            private var mainFrameFailed = false
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url.toString()
                 if (ConfigValidator.isAllowedWebViewUrl(target, origin)) return false
@@ -327,23 +366,47 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                if (webView === view) dashboardPageReady = false
+                if (webView === view) {
+                    dashboardPageReady = false
+                    mainFrameFailed = false
+                }
                 if (!ConfigValidator.isAllowedWebViewUrl(url, origin)) {
                     view.stopLoading()
                     openExternal(url)
                 }
             }
 
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (webView === view && request.isForMainFrame) {
+                    mainFrameFailed = true
+                    dashboardPageReady = false
+                    stopRefresh()
+                    showReconnect("看板连接中断")
+                }
+            }
+
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                if (webView === view && request.isForMainFrame) {
+                    mainFrameFailed = true
+                    dashboardPageReady = false
+                    stopRefresh()
+                    showReconnect("看板连接异常")
+                }
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
-                if (webView === view && ConfigValidator.isAllowedWebViewUrl(url, origin) &&
+                if (webView === view && !mainFrameFailed && app.unlocked && ConfigValidator.isAllowedWebViewUrl(url, origin) &&
                     requestIsDashboard(url)
                 ) {
+                    stopRefresh()
                     sessionCard.hide()
                     downloads.onPageFinished(view)
                     syncWebViewAppCapabilities(view, manager.state.value.napcatConfigured)
                     if (isDashboardPage(url, origin) && isDashboardPage(view.url, webOrigin)) {
                         dashboardPageReady = true
+                        view.evaluateJavascript(ThemeController.script(app.preferences.themeMode), null)
                         dispatchPermissionJump()
+                        dispatchLaunchIntent()
                     }
                 }
             }
@@ -359,7 +422,7 @@ class MainActivity : AppCompatActivity() {
     private fun dispatchPermissionJump() {
         val target = pendingPermissionJump ?: return
         val view = webView ?: return
-        if (dashboardPageReady && view.isAttachedToWindow && isDashboardPage(view.url, webOrigin)) {
+        if (app.unlocked && dashboardPageReady && view.isAttachedToWindow && isDashboardPage(view.url, webOrigin)) {
             view.evaluateJavascript(target.toBridgeScript(), null)
             pendingPermissionJump = null
         }
@@ -380,6 +443,7 @@ class MainActivity : AppCompatActivity() {
         url.toUri().path != "/__xclaw_app/bootstrap"
 
     private fun hideDashboard() {
+        stopRefresh()
         dashboardPageReady = false
         val view = webView ?: return
         webView = null
@@ -424,10 +488,112 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyScreenSecurity(config: MobileConfig) {
+        if (config.screenSecurityEnabled) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    private fun refreshDashboard() {
+        val view = webView
+        if (!app.unlocked || view == null || sessionCard.isShowing) {
+            stopRefresh()
+            return
+        }
+        dashboardPageReady = false
+        view.reload()
+        refreshTimeout?.cancel()
+        refreshTimeout = lifecycleScope.launch {
+            delay(20_000)
+            stopRefresh()
+        }
+    }
+
+    private fun stopRefresh() {
+        refreshTimeout?.cancel()
+        refreshTimeout = null
+        if (::binding.isInitialized) binding.swipeRefresh.isRefreshing = false
+    }
+
+    private fun showReconnect(message: String) {
+        if (!app.unlocked) return
+        binding.reconnectMessage.text = message
+        binding.reconnectBanner.isVisible = true
+    }
+
+    private fun reconnect() {
+        if (reconnecting || !app.unlocked) return
+        reconnecting = true
+        binding.reconnectButton.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val config = withContext(Dispatchers.IO) { app.configStore.load().getOrThrow() }
+                if (manager.isRunning() && dashboardPageReady) refreshDashboard()
+                else {
+                    hideDashboard()
+                    manager.applyConfig(config, forceRestart = !manager.isRunning()).getOrThrow()
+                    render(manager.state.value)
+                }
+                binding.reconnectBanner.isVisible = false
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                showReconnect("重连失败，请重试")
+            } finally {
+                reconnecting = false
+                binding.reconnectButton.isEnabled = true
+            }
+        }
+    }
+
+    private fun handleLaunchIntent(intent: Intent) {
+        pendingOpenView = pendingOpenView || intent.getStringExtra(EXTRA_OPEN_VIEW) == "diagnostics"
+        pendingOpenNapCat = pendingOpenNapCat || intent.getBooleanExtra(EXTRA_OPEN_NAPCAT, false)
+        intent.removeExtra(EXTRA_OPEN_VIEW)
+        intent.removeExtra(EXTRA_OPEN_NAPCAT)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+        dispatchLaunchIntent()
+    }
+
+    private fun dispatchLaunchIntent() {
+        if (!app.unlocked || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        if (pendingOpenNapCat) {
+            pendingOpenNapCat = false
+            napCatLauncher.launch(Intent(this, NapCatActivity::class.java))
+        }
+        val view = webView
+        if (pendingOpenView && dashboardPageReady && view != null && isDashboardPage(view.url, webOrigin)) {
+            view.evaluateJavascript("window.__xclawOpenView?.(\"diagnostics\")", null)
+            pendingOpenView = false
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyScreenSecurity(app.preferences)
+        if (!app.unlocked && entered) {
+            entered = false
+            hideDashboard()
+            binding.topBar.isVisible = false
+            binding.reconnectBanner.isVisible = false
+            renderUpdateNotice(null)
+            loadConfig()
+        } else if (app.unlocked) {
+            if (!readingConfig && !startupFailed && pendingBridgeState == null &&
+                manager.state.value.profileId == app.preferences.profileId) render(manager.state.value)
+            webView?.takeIf { dashboardPageReady }?.evaluateJavascript(ThemeController.script(app.preferences.themeMode), null)
+        }
+        lifecycleScope.launch { lifecycle.withResumed { dispatchLaunchIntent() } }
+    }
+
     override fun onStart() {
         super.onStart()
         webView?.onResume()
-        dispatchPermissionJump()
+        if (app.unlocked) dispatchPermissionJump()
     }
 
     override fun onStop() {
@@ -444,6 +610,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         downloads.saveState(outState)
+        outState.putBoolean(EXTRA_OPEN_VIEW, pendingOpenView)
+        outState.putBoolean(EXTRA_OPEN_NAPCAT, pendingOpenNapCat)
         pendingPermissionJump?.let { outState.putParcelable(STATE_PERMISSION_JUMP, it.toIntent()) }
         super.onSaveInstanceState(outState)
     }
@@ -453,7 +621,9 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private companion object {
+    companion object {
+        internal const val EXTRA_OPEN_VIEW = "open_view"
+        internal const val EXTRA_OPEN_NAPCAT = "open_napcat"
         const val STATE_PERMISSION_JUMP = "pendingPermissionJump"
     }
 }

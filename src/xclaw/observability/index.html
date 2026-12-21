@@ -4,6 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Xclaw Dashboard</title>
+<script>
+/* paint the stored theme before the shell renders to avoid a light flash */
+(function () {
+  try {
+    var mode = window.localStorage.getItem('xclaw_theme_mode') || 'system';
+    var dark = mode === 'dark' ||
+      (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  } catch (error) {}
+})();
+</script>
 <style>
 :root {
   color-scheme: light;
@@ -35,10 +46,91 @@
   --onebot: #7C3AED;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-md: 0 6px 16px rgba(15, 23, 42, 0.06);
+  --shadow-chip: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-pop: 0 12px 32px rgba(15, 23, 42, 0.14);
+  --shadow-drawer: -16px 0 40px rgba(15, 23, 42, 0.12);
+  --shadow-drop: rgba(15, 23, 42, 0.2);
+  --shadow-drop-strong: rgba(15, 23, 42, 0.25);
+  --brand-hover: #0E4FE0;
+  --brand-line: #DBEAFE;
+  --brand-ink: #1E40AF;
+  --brand-ring: rgba(22, 93, 255, 0.12);
+  --brand-ring-strong: rgba(22, 93, 255, 0.35);
+  --good-line: #A7F3D0;
+  --good-ink: #047857;
+  --warn-line: #FDE68A;
+  --warn-line-strong: #FCD34D;
+  --warn-ink: #92400E;
+  --warn-ink-strong: #B45309;
+  --bad-line: #FECACA;
+  --bad-ink: #B42318;
+  --info-line: #BFDBFE;
+  --on-brand: #FFFFFF;
+  --on-bad: #FFFFFF;
+  --knob: #FFFFFF;
+  --nav-glass: rgba(255, 255, 255, 0.94);
+  --scrim: rgba(15, 23, 42, 0.32);
+  --scrim-soft: rgba(15, 23, 42, 0.28);
   --radius: 12px;
   --radius-sm: 8px;
   --sidebar: 236px;
   --topbar: 60px;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #0B1120;
+  --surface: #111827;
+  --surface-2: #1E293B;
+  --surface-3: #273449;
+  --border: #243044;
+  --border-strong: #334155;
+  --text: #F1F5F9;
+  --text-2: #CBD5E1;
+  --muted: #94A3B8;
+  --faint: #7F8FA8;
+  --brand: #60A5FA;
+  --brand-soft: rgba(96, 165, 250, 0.16);
+  --brand-hover: #7DB5FF;
+  --brand-line: rgba(96, 165, 250, 0.34);
+  --brand-ink: #93C5FD;
+  --brand-ring: rgba(96, 165, 250, 0.28);
+  --brand-ring-strong: rgba(96, 165, 250, 0.45);
+  --good: #34D399;
+  --good-soft: rgba(52, 211, 153, 0.16);
+  --good-line: rgba(52, 211, 153, 0.32);
+  --good-ink: #6EE7B7;
+  --warn: #FBBF24;
+  --warn-soft: rgba(251, 191, 36, 0.16);
+  --warn-line: rgba(251, 191, 36, 0.34);
+  --warn-line-strong: rgba(251, 191, 36, 0.5);
+  --warn-ink: #FCD34D;
+  --warn-ink-strong: #FBBF24;
+  --bad: #F87171;
+  --bad-soft: rgba(248, 113, 113, 0.16);
+  --bad-line: rgba(248, 113, 113, 0.34);
+  --bad-ink: #FCA5A5;
+  --info: #60A5FA;
+  --info-soft: rgba(96, 165, 250, 0.16);
+  --info-line: rgba(96, 165, 250, 0.34);
+  --neutral: #94A3B8;
+  --neutral-soft: rgba(148, 163, 184, 0.16);
+  --track: #1E293B;
+  --feishu: #60A5FA;
+  --qq: #38BDF8;
+  --onebot: #A78BFA;
+  --on-brand: #061021;
+  --on-bad: #2B0B0B;
+  --knob: #F1F5F9;
+  --nav-glass: rgba(11, 17, 32, 0.88);
+  --scrim: rgba(2, 6, 23, 0.62);
+  --scrim-soft: rgba(2, 6, 23, 0.58);
+  --shadow: 0 1px 2px rgba(2, 6, 23, 0.55);
+  --shadow-md: 0 10px 26px rgba(2, 6, 23, 0.6);
+  --shadow-chip: 0 1px 2px rgba(2, 6, 23, 0.6);
+  --shadow-pop: 0 12px 32px rgba(2, 6, 23, 0.62);
+  --shadow-drawer: -16px 0 40px rgba(2, 6, 23, 0.6);
+  --shadow-drop: rgba(2, 6, 23, 0.5);
+  --shadow-drop-strong: rgba(2, 6, 23, 0.55);
 }
 * , *::before, *::after { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -151,7 +243,7 @@ button:disabled { opacity: .5; cursor: default; }
 .menu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu-badge {
   min-width: 20px; padding: 1px 6px; border-radius: 999px;
-  background: var(--bad); color: #FFFFFF; font-size: 11px; font-weight: 650; text-align: center;
+  background: var(--bad); color: var(--on-bad); font-size: 11px; font-weight: 650; text-align: center;
   font-variant-numeric: tabular-nums;
 }
 .menu-badge[hidden] { display: none; }
@@ -204,6 +296,13 @@ button:disabled { opacity: .5; cursor: default; }
 #sidebar-collapse[aria-expanded=false] .sidebar-pane { opacity: 0; }
 #sidebar-collapse[aria-expanded=false] .sidebar-chevron { transform: scaleX(-1); }
 
+/* theme toggle: system -> light -> dark, one glyph per mode */
+#theme-toggle { display: grid; }
+#theme-toggle .theme-glyph { display: none; }
+#theme-toggle[data-mode="system"] .theme-glyph-system,
+#theme-toggle[data-mode="light"] .theme-glyph-light,
+#theme-toggle[data-mode="dark"] .theme-glyph-dark { display: block; }
+
 .btn {
   display: inline-flex; align-items: center; gap: 6px;
   height: 32px; padding: 0 12px;
@@ -211,8 +310,8 @@ button:disabled { opacity: .5; cursor: default; }
   background: var(--surface); color: var(--text-2); font-size: 13px; white-space: nowrap;
 }
 .btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); color: var(--text); }
-.btn.primary { background: var(--brand); border-color: var(--brand); color: #FFFFFF; font-weight: 550; }
-.btn.primary:hover:not(:disabled) { background: #0E4FE0; border-color: #0E4FE0; color: #FFFFFF; }
+.btn.primary { background: var(--brand); border-color: var(--brand); color: var(--on-brand); font-weight: 550; }
+.btn.primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); color: var(--on-brand); }
 .btn.ghost { border-color: transparent; background: transparent; color: var(--brand); }
 .btn.ghost:hover:not(:disabled) { background: var(--brand-soft); border-color: transparent; color: var(--brand); }
 .btn.link { border: 0; background: none; padding: 0; height: auto; color: var(--brand); font-size: 13px; }
@@ -231,7 +330,7 @@ button:disabled { opacity: .5; cursor: default; }
 .auth-fields[hidden] { display: none; }
 .auth-managed {
   display: flex; align-items: center; gap: 8px; padding: 3px 6px 3px 10px; border-radius: 999px;
-  background: var(--good-soft); border: 1px solid #A7F3D0; color: #047857; font-size: 12px;
+  background: var(--good-soft); border: 1px solid var(--good-line); color: var(--good-ink); font-size: 12px;
   white-space: nowrap;
 }
 .auth-managed[hidden] { display: none; }
@@ -258,7 +357,7 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
 
 .status {
   margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
-  background: var(--warn-soft); border: 1px solid #FDE68A; color: #92400E; font-size: 13px;
+  background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn-ink); font-size: 13px;
 }
 .status[hidden] { display: none; }
 
@@ -396,10 +495,10 @@ button.pill:hover { border-color: var(--tone, var(--brand)); }
   display: grid; gap: 3px; min-width: 0; padding: 10px 12px;
   border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
 }
-.health-count.bad { --tone-line: #FECACA; }
-.health-count.warn { --tone-line: #FDE68A; }
-.health-count.info { --tone-line: #BFDBFE; }
-.health-count.good { --tone-line: #A7F3D0; }
+.health-count.bad { --tone-line: var(--bad-line); }
+.health-count.warn { --tone-line: var(--warn-line); }
+.health-count.info { --tone-line: var(--info-line); }
+.health-count.good { --tone-line: var(--good-line); }
 .health-count-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .health-count-value { font-size: 20px; font-weight: 700; line-height: 1.2; color: var(--faint);
   font-variant-numeric: tabular-nums; }
@@ -457,7 +556,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
 }
 .healthy-note {
   display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-radius: 10px;
-  background: var(--good-soft); border: 1px solid #A7F3D0; color: #047857; font-size: 13px;
+  background: var(--good-soft); border: 1px solid var(--good-line); color: var(--good-ink); font-size: 13px;
 }
 .healthy-note .icon { width: 20px; height: 20px; }
 
@@ -477,12 +576,12 @@ button.cat-row:hover, button.cat-row:focus-visible {
 }
 .bot-error {
   padding: 9px 12px; border-radius: 9px; font-size: 12.5px; overflow-wrap: anywhere;
-  background: var(--bad-soft); border: 1px solid #FECACA; color: #B42318;
+  background: var(--bad-soft); border: 1px solid var(--bad-line); color: var(--bad-ink);
 }
 
 /* ---------- bot controls ---------- */
 .pill.paused {
-  background: var(--warn-soft); border-color: #FCD34D; color: #B45309; font-weight: 650;
+  background: var(--warn-soft); border-color: var(--warn-line-strong); color: var(--warn-ink-strong); font-weight: 650;
 }
 .btn.compact { height: 26px; padding: 0 9px; font-size: 12px; border-radius: 7px; }
 .bot-ctrl-row {
@@ -494,7 +593,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
 .ctrl-confirm {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; width: 100%;
   padding: 7px 9px; border-radius: 8px; font-size: 12px;
-  background: var(--warn-soft); border: 1px solid #FDE68A; color: #92400E;
+  background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn-ink);
 }
 .ctrl-panel { display: grid; gap: 14px; min-width: 0; }
 .ctrl-block { display: grid; gap: 10px; min-width: 0; }
@@ -527,7 +626,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
 }
 .ctrl-segments button[aria-pressed=true] {
   background: var(--surface); color: var(--text); font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-chip);
 }
 .ctrl-empty { justify-self: start; }
 .ctrl-empty[hidden] { display: none; }
@@ -600,7 +699,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
 .mp-tab-text { font-size: 13px; }
 .mp-tab-hint { font-size: 11px; color: var(--faint); }
 .mp-tabs button[aria-pressed=true] {
-  color: var(--brand); box-shadow: 0 1px 2px rgba(15, 23, 42, .08), inset 0 0 0 1px #DBEAFE;
+  color: var(--brand); box-shadow: var(--shadow-chip), inset 0 0 0 1px var(--brand-line);
 }
 .mp-tabs button[aria-pressed=true] .mp-tab-hint { color: var(--muted); }
 .mp-channels { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
@@ -614,9 +713,88 @@ button.cat-row:hover, button.cat-row:focus-visible {
   box-shadow: inset 0 0 0 1px var(--brand);
 }
 .mp-tip {
-  padding: 8px 12px; border-radius: 9px; font-size: 12px; line-height: 1.6;
-  background: var(--brand-soft); border: 1px solid #DBEAFE; color: #1E40AF; overflow-wrap: anywhere;
+  padding: 6px 10px; border-radius: 8px; font-size: 11.5px; line-height: 1.5;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  overflow-wrap: anywhere;
 }
+.mp-current {
+  display: inline-flex; align-items: center; gap: 2px 6px; flex-wrap: wrap;
+  min-width: 0; max-width: 100%; font-size: 12px; color: var(--muted);
+}
+.mp-current strong { font-weight: 600; color: var(--text-2); overflow-wrap: anywhere; }
+.mp-current .btn.link { font-size: 12px; white-space: nowrap; }
+.mp-search { flex-wrap: wrap; row-gap: 6px; }
+.mp-search .mp-current { flex: 0 1 auto; }
+.mp-search .mp-search-field { flex: 1 1 12rem; min-width: 0; }
+.mp-toggle[aria-expanded=true] {
+  border-color: var(--brand); background: var(--brand-soft); color: var(--brand);
+}
+.mp-form-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.mp-form-wrap[hidden] { display: none; }
+.mp-cross-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px 12px;
+  flex-wrap: wrap; width: 100%; min-width: 0; max-width: 100%; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2);
+  font-size: 12.5px; color: var(--text-2); text-align: left;
+  transition: border-color .16s ease, background .16s ease;
+}
+.mp-cross-toggle:hover { border-color: var(--border-strong); background: var(--surface-3); }
+.mp-cross-toggle strong { font-weight: 600; color: var(--text); overflow-wrap: anywhere; min-width: 0; }
+.mp-cross-toggle .mp-cross-meta { font-size: 11.5px; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) {
+  .mp-cross-toggle { transition: none; }
+}
+
+/* ---------- progressive disclosure: filter bars, docs, auth ---------- */
+.filter-shell { display: grid; gap: 10px; min-width: 0; margin-bottom: 14px; }
+.filter-shell .filters { margin-bottom: 0; }
+.filters[hidden] { display: none; }
+.filter-trigger-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.filter-summary { min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.filter-badge {
+  min-width: 18px; padding: 0 5px; border-radius: 999px; flex: none;
+  background: var(--brand); color: var(--on-brand);
+  font-size: 11px; font-weight: 650; line-height: 16px; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.filter-badge[hidden] { display: none; }
+
+.docs-bar { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.docs-bar .field { flex: 1 1 12rem; min-width: 0; }
+.docs-bar .field input { width: 100%; min-width: 0; }
+.docs-advanced {
+  display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; min-width: 0;
+  margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--surface-2);
+}
+.docs-advanced[hidden] { display: none; }
+
+.auth-trigger {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+  color: var(--text-2); font-size: 13px; white-space: nowrap;
+}
+.auth-trigger:hover { border-color: var(--border-strong); background: var(--surface-2); color: var(--text); }
+.auth-trigger .icon { width: 15px; height: 15px; }
+.auth-trigger .auth-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--faint); }
+.auth-trigger[data-token=yes] .auth-dot { background: var(--good); }
+.auth-trigger[aria-expanded=true] {
+  border-color: var(--brand); background: var(--brand-soft); color: var(--brand);
+}
+.auth-trigger.is-alert { border-color: var(--bad); background: var(--bad-soft); color: var(--bad-ink); }
+.auth-trigger.is-alert .auth-dot { background: var(--bad); }
+.auth.is-alert {
+  padding: 5px 7px; border: 1px solid var(--bad-line); border-radius: 10px; background: var(--bad-soft);
+}
+
+/* ---------- NapCatQQ disclosure ---------- */
+.nap-compact .nap-rows { gap: 6px; max-height: 320px; overflow-y: auto; }
+.nap-compact .nap-row { padding: 7px 10px; }
+.nap-compact .nap-field input { height: 30px; }
+.nap-search-toggle { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; }
+.nap-log-filter { flex: 1 1 12rem; min-width: 0; }
+.nap-log-filter[hidden] { display: none; }
+
 .mp-section { display: grid; gap: 14px; min-width: 0; }
 .mp-strip { display: grid; gap: 8px; min-width: 0; }
 .mp-search { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -626,7 +804,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
   border: 1px solid var(--border); border-radius: 9px; background: var(--surface);
 }
 .mp-search-field:focus-within {
-  border-color: var(--brand); box-shadow: 0 0 0 3px rgba(22, 93, 255, .12);
+  border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-ring);
 }
 .mp-search-icon { width: 15px; height: 15px; color: var(--faint); }
 .mp-search-field input {
@@ -667,11 +845,11 @@ button.cat-row:hover, button.cat-row:focus-visible {
   padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border);
   background: var(--surface-3);
 }
-.mp-tag.good { color: var(--good); border-color: #A7F3D0; background: var(--good-soft); }
-.mp-tag.info { color: var(--brand); border-color: #DBEAFE; background: var(--brand-soft); }
+.mp-tag.good { color: var(--good); border-color: var(--good-line); background: var(--good-soft); }
+.mp-tag.info { color: var(--brand); border-color: var(--brand-line); background: var(--brand-soft); }
 .mp-dot {
   padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
-  background: var(--brand-soft); border: 1px solid #DBEAFE; color: var(--brand);
+  background: var(--brand-soft); border: 1px solid var(--brand-line); color: var(--brand);
 }
 .mp-suggest {
   border-style: dashed; border-color: var(--brand); border-left-style: solid;
@@ -680,16 +858,11 @@ button.cat-row:hover, button.cat-row:focus-visible {
 .mp-suggest strong { font-size: 13px; font-weight: 650; color: var(--brand); overflow-wrap: anywhere; }
 .mp-suggest-hint { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 .mp-more { font-size: 11.5px; color: var(--faint); overflow-wrap: anywhere; }
-.mp-cross-head {
-  display: flex; align-items: baseline; justify-content: space-between;
-  gap: 6px 12px; flex-wrap: wrap; min-width: 0;
-}
-.mp-cross-head strong { font-size: 13px; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
 .mp-cross-meta { font-size: 11.5px; color: var(--muted); }
 .mp-flash { animation: mp-flash 1.4s ease; }
 @keyframes mp-flash {
-  from { box-shadow: 0 0 0 0 rgba(22, 93, 255, .35); }
-  to { box-shadow: 0 0 0 10px rgba(22, 93, 255, 0); }
+  from { box-shadow: 0 0 0 0 var(--brand-ring-strong); }
+  to { box-shadow: 0 0 0 10px transparent; }
 }
 @media (prefers-reduced-motion: reduce) {
   .mp-chip, .mp-card, .mp-suggest { transition: none; }
@@ -790,7 +963,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
 .storage-bar > span:only-child { border-radius: 999px; }
 .storage-bar.is-animated > span { animation: storage-grow .6s cubic-bezier(.22, 1, .36, 1) backwards; }
 .storage-bar > span:hover, .storage-bar > span:focus-visible {
-  transform: scaleY(1.7); filter: brightness(1.1) drop-shadow(0 2px 5px rgba(15, 23, 42, .25));
+  transform: scaleY(1.7); filter: brightness(1.1) drop-shadow(0 2px 5px var(--shadow-drop-strong));
   position: relative; z-index: 1;
 }
 @keyframes storage-grow { from { transform: scaleX(0); } }
@@ -841,8 +1014,8 @@ button.cat-row:hover, button.cat-row:focus-visible {
 .trend-cursor.is-active { opacity: 1; }
 .trend-cursor-line { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 3 3; }
 .trend-cursor-halo { fill: var(--series, var(--brand)); fill-opacity: .16; }
-.trend-cursor-dot { fill: #FFFFFF; stroke: var(--series, var(--brand)); stroke-width: 2; }
-.trend-marker { pointer-events: none; }
+.trend-cursor-dot { fill: var(--surface); stroke: var(--series, var(--brand)); stroke-width: 2; }
+.trend-marker { pointer-events: none; fill: var(--surface); }
 .trend-scrub {
   display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 18px; margin-top: -4px;
   font-size: 11.5px; line-height: 18px; color: var(--faint); transition: color .16s ease;
@@ -876,7 +1049,7 @@ button.cat-row:hover, button.cat-row:focus-visible {
 }
 .chart-bar:hover, .chart-bar:focus-visible {
   transform: scale(1.08, 1.05);
-  filter: brightness(1.08) drop-shadow(0 4px 8px rgba(15, 23, 42, .2));
+  filter: brightness(1.08) drop-shadow(0 4px 8px var(--shadow-drop));
 }
 .chart:focus, .chart:focus-visible, .chart *:focus, .chart *:focus-visible,
 .storage-bar > span:focus, .storage-bar > span:focus-visible { outline: none; }
@@ -931,7 +1104,7 @@ tbody tr:hover { background: var(--surface-2); }
 .segments button:hover { color: var(--text); }
 .segments button[aria-pressed=true] {
   background: var(--surface); color: var(--text); font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-chip);
 }
 .checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .check-card { display: grid; gap: 8px; border-left: 3px solid var(--tone, var(--neutral)); }
@@ -943,7 +1116,7 @@ pre {
   border: 1px solid var(--border); color: var(--text-2); font-size: 12.5px;
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.scrim { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.32); z-index: 35; }
+.scrim { display: none; position: fixed; inset: 0; background: var(--scrim); z-index: 35; }
 
 /* ---------- interactive cards ---------- */
 .is-clickable { cursor: pointer; transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease; }
@@ -966,7 +1139,7 @@ button.cat-card[aria-pressed=true] {
 
 /* ---------- detail drawer ---------- */
 .detail-scrim {
-  position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, 0.32);
+  position: fixed; inset: 0; z-index: 60; background: var(--scrim);
   opacity: 0; visibility: hidden; pointer-events: none;
   transition: opacity .22s cubic-bezier(.2, 0, 0, 1), visibility 0s linear .22s;
 }
@@ -979,7 +1152,7 @@ button.cat-card[aria-pressed=true] {
   width: min(680px, 94vw); height: 100vh; height: 100dvh;
   display: flex; flex-direction: column;
   background: var(--surface); border-left: 1px solid var(--border);
-  box-shadow: -16px 0 40px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-drawer);
   transform: translateX(100%); visibility: hidden; pointer-events: none;
   transition: transform .26s cubic-bezier(.2, 0, 0, 1), visibility 0s linear .26s;
 }
@@ -1056,9 +1229,9 @@ body.detail-lock { overflow: hidden; }
 .detail-action-note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .detail-action-confirm {
   display: grid; gap: 8px; padding: 10px 12px; border-radius: 9px; min-width: 0;
-  background: var(--warn-soft); border: 1px solid #FDE68A;
+  background: var(--warn-soft); border: 1px solid var(--warn-line);
 }
-.detail-action-confirm-text { font-size: 12.5px; color: #92400E; overflow-wrap: anywhere; }
+.detail-action-confirm-text { font-size: 12.5px; color: var(--warn-ink); overflow-wrap: anywhere; }
 .detail-action-confirm-buttons { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .detail-action-notice {
   display: grid; gap: 4px; padding: 10px 12px; border-radius: 9px; font-size: 12.5px;
@@ -1085,7 +1258,7 @@ body.detail-lock { overflow: hidden; }
 }
 .detail-error {
   display: grid; gap: 8px; padding: 14px 16px; border-radius: 10px; font-size: 13px;
-  background: var(--bad-soft); border: 1px solid #FECACA; color: #B42318;
+  background: var(--bad-soft); border: 1px solid var(--bad-line); color: var(--bad-ink);
 }
 .detail-error strong { font-size: 13.5px; font-weight: 650; }
 .detail-error .btn { justify-self: start; }
@@ -1202,7 +1375,7 @@ body.detail-lock { overflow: hidden; }
 }
 
 /* ---------- mobile-only shells: tools panel scrim, drawer footer, bottom nav ---------- */
-.tools-scrim { display: none; position: fixed; inset: 0; z-index: 25; background: rgba(15, 23, 42, 0.28); }
+.tools-scrim { display: none; position: fixed; inset: 0; z-index: 25; background: var(--scrim-soft); }
 body.tools-open .tools-scrim { display: block; }
 .drawer-updated { display: none; margin-top: 10px; padding: 0 6px; font-size: 12px; color: var(--muted); }
 .bottom-nav { display: none; }
@@ -1248,7 +1421,7 @@ body.tools-open .tools-scrim { display: block; }
     display: none; position: absolute; top: calc(100% + 8px); left: 12px; right: 12px; z-index: 45;
     flex-direction: column; align-items: stretch; gap: 10px; width: auto;
     padding: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface);
-    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+    box-shadow: var(--shadow-pop);
   }
   body.tools-open .topbar .top-tools { display: flex; }
   .top-tools > * { width: 100%; min-width: 0; }
@@ -1303,6 +1476,9 @@ body.tools-open .tools-scrim { display: block; }
   .mp-tabs button { flex: 1 1 auto; justify-content: center; min-height: 34px; }
   .mp-channel { min-height: 32px; }
   .mp-search-field { height: 38px; }
+  .mp-search .mp-search-field { flex: 1 1 100%; }
+  .mp-search .btn, .mp-form-bar .btn { min-height: 34px; }
+  .mp-cross-toggle { min-height: 38px; }
   .health, .health.stacked {
     grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 12px;
   }
@@ -1317,6 +1493,17 @@ body.tools-open .tools-scrim { display: block; }
   .filters .field { min-width: 0; }
   .filters .field input, .filters .field select { min-width: 0; width: 100%; height: 38px; }
   .filters .btn { grid-column: 1 / -1; min-height: 38px; justify-content: center; }
+  .filter-trigger-row .btn { min-height: 36px; }
+  .docs-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+  .docs-bar .docs-query { grid-column: 1 / -1; }
+  .docs-bar .field { min-width: 0; }
+  .docs-bar .field input { width: 100%; min-width: 0; height: 38px; }
+  .docs-bar .btn { min-height: 38px; justify-content: center; }
+  .docs-advanced { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .docs-advanced .field { min-width: 0; }
+  .docs-advanced .field input, .docs-advanced .field select { width: 100%; min-width: 0; height: 38px; }
+  .docs-advanced .btn { min-height: 38px; justify-content: center; }
+  .nap-log-filter { flex: 1 1 100%; }
   .table, .table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .table table:has(thead th:nth-child(4)) {
     width: max-content; min-width: 100%; max-width: 60rem;
@@ -1332,7 +1519,7 @@ body.tools-open .tools-scrim { display: block; }
     display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
     padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
-    background: rgba(255, 255, 255, .94);
+    background: var(--nav-glass);
     -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
     border-top: 1px solid var(--border);
     transition: transform .22s cubic-bezier(.2, 0, 0, 1);
@@ -1344,10 +1531,10 @@ body.tools-open .tools-scrim { display: block; }
     background: transparent; color: var(--muted); font-size: 11px; font-weight: 550;
   }
   .bottom-nav .icon { width: 20px; height: 20px; }
-  .bottom-nav button[aria-current=true] { color: #165DFF; background: var(--brand-soft); }
+  .bottom-nav button[aria-current=true] { color: var(--brand); background: var(--brand-soft); }
   .bottom-nav button[aria-current=true]::before {
     content: ''; position: absolute; top: 0; left: 50%; width: 22px; height: 2.5px;
-    transform: translateX(-50%); border-radius: 0 0 3px 3px; background: #165DFF;
+    transform: translateX(-50%); border-radius: 0 0 3px 3px; background: var(--brand);
   }
   .bottom-nav .menu-badge {
     position: absolute; top: 3px; left: calc(50% + 6px);
@@ -1435,7 +1622,7 @@ button.nap-tile[aria-pressed=true] {
 }
 .nap-switch::after {
   content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
-  border-radius: 50%; background: #FFFFFF; box-shadow: 0 1px 2px rgba(15, 23, 42, .2);
+  border-radius: 50%; background: var(--knob); box-shadow: 0 1px 2px rgba(15, 23, 42, .2);
   transition: transform .16s cubic-bezier(.2, 0, 0, 1);
 }
 .nap-switch[aria-checked=true] { background: var(--brand); border-color: var(--brand); }
@@ -1619,6 +1806,18 @@ button.nap-tile[aria-pressed=true] {
       </div>
       <div class="top-right">
         <button class="pill signal neutral" type="button" id="health-pill">健康分 —</button>
+        <button class="icon-btn" type="button" id="theme-toggle" data-mode="system"
+                aria-label="主题：跟随系统（点击切换）" title="主题：跟随系统（点击切换）">
+          <svg class="icon theme-glyph theme-glyph-system" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>
+          </svg>
+          <svg class="icon theme-glyph theme-glyph-light" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/>
+          </svg>
+          <svg class="icon theme-glyph theme-glyph-dark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z"/>
+          </svg>
+        </button>
         <button class="icon-btn" type="button" id="mobile-tools-toggle" aria-label="页面工具"
                 aria-controls="top-tools" aria-expanded="false" title="页面工具">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1633,6 +1832,12 @@ button.nap-tile[aria-pressed=true] {
           <button class="btn" type="button" id="refresh">刷新</button>
           <button class="btn" type="button" id="export">导出诊断 JSON</button>
           <form class="auth" id="auth">
+            <button class="auth-trigger" type="button" id="auth-toggle" aria-controls="auth-fields"
+                    aria-expanded="false" title="Dashboard token 鉴权">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 7a4 4 0 1 1-3.9 4.9L5 17.5V20h2.5v-2H10v-2.2l.6-.6A4 4 0 0 1 14.5 7Z"/></svg>
+              <span>鉴权</span>
+              <span class="auth-dot"></span>
+            </button>
             <div class="auth-managed" id="auth-managed" hidden>
               <span class="dot good"></span>
               <span>Token 已由 App 加密托管</span>
@@ -1700,6 +1905,8 @@ const toolsToggle = document.querySelector('#mobile-tools-toggle');
 const toolsScrim = document.querySelector('#tools-scrim');
 const authManaged = document.querySelector('#auth-managed');
 const authFields = document.querySelector('#auth-fields');
+const authToggle = document.querySelector('#auth-toggle');
+const authForm = document.querySelector('#auth');
 const drawerUpdated = document.querySelector('#drawer-updated');
 const appToolsGroup = document.querySelector('#app-tools-group');
 const napcatEntry = document.querySelector('#nav-napcat');
@@ -1723,9 +1930,52 @@ function storageWrite(store, key, value) {
     else window[store].removeItem(key);
   } catch {}
 }
+
+/* ---------- theme: system / light / dark ---------- */
+const themeKey = 'xclaw_theme_mode';
+const themeModes = ['system', 'light', 'dark'];
+const themeTitles = {
+  system: '主题：跟随系统（点击切换）',
+  light: '主题：浅色（点击切换）',
+  dark: '主题：深色（点击切换）'
+};
+const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+const themeToggle = document.querySelector('#theme-toggle');
+const storedThemeMode = storageRead('localStorage', themeKey);
+let themeMode = themeModes.includes(storedThemeMode) ? storedThemeMode : 'system';
+function applyTheme() {
+  const dark = themeMode === 'dark' || (themeMode === 'system' && themeQuery.matches);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  themeToggle.setAttribute('data-mode', themeMode);
+  themeToggle.setAttribute('aria-label', themeTitles[themeMode]);
+  themeToggle.title = themeTitles[themeMode];
+}
+function setThemeMode(mode) {
+  if (!themeModes.includes(mode)) return false;
+  themeMode = mode;
+  storageWrite('localStorage', themeKey, mode);
+  applyTheme();
+  return true;
+}
+window.__xclawSetTheme = mode => setThemeMode(mode);
+themeToggle.addEventListener('click', () => {
+  setThemeMode(themeModes[(themeModes.indexOf(themeMode) + 1) % themeModes.length]);
+});
+const onSystemThemeChange = () => { if (themeMode === 'system') applyTheme(); };
+if (typeof themeQuery.addEventListener === 'function') {
+  themeQuery.addEventListener('change', onSystemThemeChange);
+} else if (typeof themeQuery.addListener === 'function') {
+  themeQuery.addListener(onSystemThemeChange);
+}
+applyTheme();
+let proxyAuth = false;
+let authOverride = false;
+let authExpanded = false;
+let authFailed = false;
 function syncClearToken() {
   clearTokenButton.hidden = !(token || tokenBox.value ||
     storageRead('localStorage', savedTokenKey) || storageRead('sessionStorage', sessionTokenKey));
+  paintAuthState();
 }
 const locationURL = new URL(location.href);
 const encoded = encodeURIComponent;
@@ -1750,19 +2000,44 @@ if (urlToken) {
 tokenBox.value = token;
 syncClearToken();
 
-let proxyAuth = false;
-let authOverride = false;
 const hasAuth = () => Boolean(token || proxyAuth);
+function paintAuthState() {
+  authToggle.dataset.token = token || tokenBox.value ? 'yes' : 'no';
+  authToggle.classList.toggle('is-alert', authFailed);
+  authForm.classList.toggle('is-alert', authFailed);
+  authToggle.title = authFailed
+    ? '鉴权失败：请输入 Dashboard token 后重新连接'
+    : 'Dashboard token 鉴权';
+}
+function setAuthExpanded(open) {
+  authExpanded = Boolean(open);
+  authToggle.setAttribute('aria-expanded', String(authExpanded));
+  paintProxyAuth();
+}
+function noteAuthResponse(response) {
+  if (response.status === 401) {
+    if (!authFailed) authFailed = true;
+    setAuthExpanded(true);
+    if (window.matchMedia('(max-width: 640px)').matches) setToolsOpen(true);
+    return;
+  }
+  if (response.ok && authFailed) {
+    authFailed = false;
+    paintAuthState();
+  }
+}
 function paintProxyAuth() {
   const managed = proxyAuth && !token;
   tokenBox.placeholder = managed ? 'App 已托管' : '可选';
   document.body.classList.toggle('in-app', proxyAuth);
   authManaged.hidden = !managed;
-  authFields.hidden = managed && !authOverride;
+  authFields.hidden = (managed && !authOverride) || !authExpanded;
+  paintAuthState();
 }
 function syncProxyAuth(response) {
   proxyAuth = response.headers.get('X-Xclaw-Proxy-Auth') === '1';
   paintProxyAuth();
+  noteAuthResponse(response);
 }
 function setToolsOpen(open) {
   document.body.classList.toggle('tools-open', open);
@@ -1902,7 +2177,21 @@ function panel(parent, title, className = 'panel', note) {
   return node;
 }
 function filters(parent, fields, action, submit) {
-  const form = add(parent, 'form', undefined, 'filters');
+  const shell = add(parent, 'div', undefined, 'filter-shell');
+  const row = add(shell, 'div', undefined, 'filter-trigger-row');
+  const toggle = add(row, 'button', undefined, 'btn compact');
+  toggle.type = 'button';
+  const toggleText = add(toggle, 'span', action);
+  const badge = add(toggle, 'span', undefined, 'filter-badge');
+  badge.hidden = true;
+  const summary = add(row, 'span', '', 'filter-summary');
+  const reset = add(row, 'button', '重置', 'btn compact ghost');
+  reset.type = 'button';
+  reset.hidden = true;
+
+  const form = add(shell, 'form', undefined, 'filters');
+  form.hidden = true;
+  const inputs = [];
   for (const {name, label, choices, type, value} of fields) {
     const field = add(form, 'label', label, 'field' + (type === 'checkbox' ? ' check' : ''));
     const input = add(field, choices ? 'select' : 'input');
@@ -1910,12 +2199,53 @@ function filters(parent, fields, action, submit) {
     if (choices) choices.forEach(([key, title]) => { add(input, 'option', title).value = key; });
     if (type) input.type = type;
     if (value) input.value = value;
+    inputs.push({input, label, fallback: String(value ?? '')});
   }
   add(form, 'button', action, 'btn').type = 'submit';
+
+  const collect = () => new URLSearchParams(
+    [...new FormData(form)].filter(([, value]) => String(value).trim()));
+  const shown = input => input.tagName === 'SELECT'
+    ? (input.selectedOptions[0]?.textContent ?? input.value)
+    : String(input.value);
+  const paint = () => {
+    const active = inputs.filter(({input, fallback}) =>
+      String(input.value).trim() && String(input.value).trim() !== fallback);
+    toggle.setAttribute('aria-expanded', String(!form.hidden));
+    toggleText.textContent = form.hidden ? action : '收起' + action;
+    badge.hidden = !active.length;
+    badge.textContent = String(active.length);
+    summary.textContent = active.map(({input, label}) => label + '：' + shown(input)).join(' · ');
+    reset.hidden = !active.length;
+  };
+  const collapse = () => {
+    form.hidden = true;
+    paint();
+  };
+
+  toggle.onclick = () => {
+    form.hidden = !form.hidden;
+    paint();
+    if (!form.hidden) form.querySelector('input, select')?.focus();
+  };
+  reset.onclick = () => {
+    for (const {input, fallback} of inputs) input.value = fallback;
+    submit(collect());
+    collapse();
+  };
   form.onsubmit = event => {
     event.preventDefault();
-    submit(new URLSearchParams([...new FormData(form)].filter(([, value]) => value.trim())));
+    submit(collect());
+    collapse();
   };
+  form.oninput = paint;
+  form.onchange = paint;
+  shell.onkeydown = event => {
+    if (event.key !== 'Escape' || form.hidden) return;
+    event.preventDefault();
+    collapse();
+  };
+  paint();
 }
 function kpi(parent, {name, label, value, sub, tone}) {
   const card = add(parent, 'div', undefined, 'kpi ' + (tone || ''));
@@ -2785,7 +3115,9 @@ let permFeedback = null;
 let permPending = null;
 const permState = {
   tab: 'group', channel: '', groupKey: '', groupQuery: '', memberQuery: '',
-  personQuery: '', person: null
+  personQuery: '', person: null,
+  groupOpen: false, memberOpen: false, personOpen: false,
+  groupFormOpen: false, privateFormOpen: false, crossOpen: false
 };
 const permChannels = ['onebot', 'qq', 'feishu'];
 const permChannelChoices = [
@@ -2928,8 +3260,9 @@ function permSelectedGroup() {
     ? {channel: '', groupId: ''}
     : {channel: key.slice(0, at), groupId: key.slice(at + 1)};
 }
-function permSearchBar(host, {label, placeholder, value, onInput}) {
+function permPickerBar(host, {label, placeholder, value, onInput}) {
   const bar = add(host, 'div', undefined, 'mp-search');
+  const current = add(bar, 'span', undefined, 'mp-current');
   const field = add(bar, 'label', undefined, 'mp-search-field');
   icon(field, 'search', 'mp-search-icon');
   const input = add(field, 'input');
@@ -2941,14 +3274,30 @@ function permSearchBar(host, {label, placeholder, value, onInput}) {
   const clear = add(bar, 'button', '清空', 'btn compact');
   clear.type = 'button';
   clear.hidden = !input.value;
-  input.oninput = () => { clear.hidden = !input.value; onInput(input.value); };
+  const toggle = add(bar, 'button', '展开', 'btn compact mp-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  input.oninput = () => { clear.hidden = !input.value; onInput(input.value, 'open'); };
+  input.onfocus = () => onInput(input.value, 'open');
   clear.onclick = () => {
     input.value = '';
     clear.hidden = true;
-    onInput('');
+    onInput('', 'open');
     input.focus();
   };
-  return {input, clear};
+  toggle.onclick = () => onInput(input.value, 'toggle');
+  return {bar, current, input, clear, toggle};
+}
+function permSetToggle(toggle, open, count, verb) {
+  if (!toggle) return;
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.textContent = open ? '收起' + verb : '展开' + verb + ' (' + num(count) + ')';
+}
+function permCollapseCandidates() {
+  if (!permState.groupOpen && !permState.memberOpen && !permState.personOpen) return false;
+  permState.groupOpen = permState.memberOpen = permState.personOpen = false;
+  permPaintAll();
+  return true;
 }
 function permPaintStats(host, controls) {
   host.replaceChildren();
@@ -2997,6 +3346,9 @@ function permRuleCard(host, rule, {scope, reason, form}) {
     edit.onclick = () => {
       if (!form) return;
       form.load(rule);
+      if (scope === 'group') permState.groupFormOpen = true;
+      else permState.privateFormOpen = true;
+      permPaintAll();
       permScrollTo(form);
     };
     mute.onclick = async () => {
@@ -3027,6 +3379,7 @@ function permRuleCard(host, rule, {scope, reason, form}) {
 }
 function permSelectGroup(group) {
   permState.groupKey = group ? permGroupKey(group.channel, group.group_id) : '';
+  permState.groupOpen = false;
   if (group && permGroupFormNode && !permGroupFormNode.editing()) {
     permGroupFormNode.prefill({channel: group.channel, group_id: group.group_id});
   }
@@ -3034,6 +3387,8 @@ function permSelectGroup(group) {
 }
 function permPickMember(member, rule) {
   permState.groupKey = permGroupKey(member.channel, member.group_id);
+  permState.memberOpen = false;
+  permState.groupFormOpen = true;
   if (rule) permGroupFormNode?.load(rule);
   else permGroupFormNode?.prefill({
     channel: member.channel, group_id: member.group_id, user_id: member.user_id,
@@ -3044,6 +3399,8 @@ function permPickMember(member, rule) {
 }
 function permPickPerson(person) {
   permState.person = {channel: person.channel, user_id: person.user_id};
+  permState.personOpen = false;
+  permState.privateFormOpen = true;
   const rule = permFindPrivateRule(permData, person.channel, person.user_id);
   if (rule) permPrivateFormNode?.load(rule);
   else permPrivateFormNode?.prefill({
@@ -3061,14 +3418,48 @@ function permJumpToGroupRule(rule, focus) {
   permState.groupKey = rule ? permGroupKey(rule.channel, rule.group_id) : '';
   permState.groupQuery = '';
   permState.memberQuery = userId;
+  permState.memberOpen = false;
+  permState.groupFormOpen = true;
   permSyncInputs();
   permPaintAll();
   if (rule) permGroupFormNode?.load(rule);
   else permGroupFormNode?.prefill({channel, user_id: userId});
   permScrollTo(permGroupFormNode);
 }
+function permPaintGroupCurrent(node) {
+  if (!node) return;
+  node.replaceChildren();
+  const selected = permSelectedGroup();
+  if (!selected.groupId) {
+    add(node, 'span', '当前：全部群');
+    return;
+  }
+  add(node, 'span', '当前：');
+  add(node, 'strong', '群 ' + selected.groupId + ' · ' + channelLabel(selected.channel));
+  const restore = add(node, 'button', '恢复全部群', 'btn link');
+  restore.type = 'button';
+  restore.onclick = () => permSelectGroup(null);
+}
+function permPaintPersonCurrent(node) {
+  if (!node) return;
+  node.replaceChildren();
+  const person = permState.person;
+  if (!person) {
+    add(node, 'span', '当前：未选择个人');
+    return;
+  }
+  add(node, 'span', '当前：');
+  add(node, 'strong', 'QQ/ID ' + person.user_id + ' · ' + channelLabel(person.channel));
+  const clear = add(node, 'button', '清除', 'btn link');
+  clear.type = 'button';
+  clear.onclick = () => {
+    permState.person = null;
+    permPaintAll();
+  };
+}
 function permPaintGroups(host, controls) {
   host.replaceChildren();
+  host.hidden = !permState.groupOpen;
   const dir = permDirectory(controls);
   const query = permState.groupQuery.trim();
   const strip = add(host, 'div', undefined, 'mp-chips');
@@ -3110,9 +3501,15 @@ function permPaintGroups(host, controls) {
       'mp-suggest-hint');
     card.onclick = () => permSelectGroup({channel, group_id: groupId});
   }
+  const picker = permParts?.inputs.group;
+  if (picker) {
+    permPaintGroupCurrent(picker.current);
+    permSetToggle(picker.toggle, permState.groupOpen, matches.length, '选择');
+  }
 }
 function permPaintMembers(host, controls) {
   host.replaceChildren();
+  host.hidden = !permState.memberOpen;
   const dir = permDirectory(controls);
   const query = permState.memberQuery.trim();
   const selected = permSelectedGroup();
@@ -3160,6 +3557,8 @@ function permPaintMembers(host, controls) {
       if (groupId && permIdValid(channel, groupId)) {
         permState.groupKey = permGroupKey(channel, groupId);
       }
+      permState.memberOpen = false;
+      permState.groupFormOpen = true;
       permGroupFormNode?.prefill({
         channel, group_id: groupId && permIdValid(channel, groupId) ? groupId : undefined,
         user_id: query
@@ -3168,6 +3567,7 @@ function permPaintMembers(host, controls) {
       permScrollTo(permGroupFormNode);
     };
   }
+  permSetToggle(permParts?.inputs.member?.toggle, permState.memberOpen, matches.length, '成员');
 }
 function permPaintGroupRules(host, controls, reason) {
   host.replaceChildren();
@@ -3189,6 +3589,7 @@ function permPaintGroupRules(host, controls, reason) {
 }
 function permPaintPersons(host, controls) {
   host.replaceChildren();
+  host.hidden = !permState.personOpen;
   const dir = permDirectory(controls);
   const query = permState.personQuery.trim();
   const matches = dir.users.filter(user =>
@@ -3236,6 +3637,11 @@ function permPaintPersons(host, controls) {
       'mp-suggest-hint');
     card.onclick = () => permPickPerson({channel, user_id: query, display_name: ''});
   }
+  const picker = permParts?.inputs.person;
+  if (picker) {
+    permPaintPersonCurrent(picker.current);
+    permSetToggle(picker.toggle, permState.personOpen, matches.length, '个人');
+  }
 }
 function permPaintPrivateRules(host, controls, reason) {
   host.replaceChildren();
@@ -3261,16 +3667,21 @@ function permPaintCrossGroup(host, controls, reason) {
   const guessed = permSuggestChannel(query, permState.channel);
   const focus = permState.person ??
     (permIdValid(guessed, query) ? {channel: guessed, user_id: query} : null);
-  if (!focus) {
-    add(host, 'p', '在上方选择或输入一个 QQ 号后，这里会列出该用户在所有群中的规则。', 'gur-empty');
-    return;
-  }
+  host.hidden = !focus;
+  if (!focus) return;
   const rules = dir.groupRules.filter(rule =>
     rule.channel === focus.channel && rule.user_id === focus.user_id);
-  const head = add(host, 'div', undefined, 'mp-cross-head');
-  add(head, 'strong', channelLabel(focus.channel) + ' · QQ/ID ' + focus.user_id);
-  add(head, 'span', rules.length ? '共 ' + rules.length + ' 条群规则' : '该 QQ 号暂未配置群规则',
-    'mp-cross-meta');
+  const toggle = add(host, 'button', undefined, 'mp-cross-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(permState.crossOpen));
+  add(toggle, 'strong', '跨群规则关联 · ' + channelLabel(focus.channel) + ' · QQ/ID ' + focus.user_id);
+  add(toggle, 'span', (rules.length ? '共 ' + rules.length + ' 条群规则' : '该 QQ 号暂未配置群规则') +
+    ' · ' + (permState.crossOpen ? '收起' : '展开'), 'mp-cross-meta');
+  toggle.onclick = () => {
+    permState.crossOpen = !permState.crossOpen;
+    permPaintCrossGroup(host, controls, reason);
+  };
+  if (!permState.crossOpen) return;
   if (rules.length) {
     const list = add(host, 'div', undefined, 'gur-list');
     for (const rule of rules) {
@@ -3567,7 +3978,11 @@ function buildPermRuleForm(scope, reason) {
       : (isGroup ? '已新增群成员规则' : '已新增个人规则'));
     save.disabled = Boolean(reason);
     if (done === null) return;
-    if (done) setDirty(false);
+    if (done) {
+      setDirty(false);
+      if (isGroup) permState.groupFormOpen = false;
+      else permState.privateFormOpen = false;
+    }
     permRefresh();
   };
   return form;
@@ -3609,67 +4024,116 @@ function buildPermPanel() {
     channelButtons[value] = button;
   }
   add(body, 'p',
-    'QQ 小号管理员也可以直接在私聊中用 /grouprule、/groupjob 或自然语言配置群规则与群定时任务。',
+    'QQ 小号管理员也可以在私聊中用 /grouprule、/groupjob 或自然语言配置群规则与定时任务。',
     'mp-tip');
 
   const groupSection = add(body, 'div', undefined, 'mp-section');
   const groupDirBlock = add(groupSection, 'div', undefined, 'gur-block');
   add(groupDirBlock, 'h4', '① 选择群');
   const inputs = {};
-  inputs.group = permSearchBar(groupDirBlock, {
+  inputs.group = permPickerBar(groupDirBlock, {
     label: '搜索群号', placeholder: '输入群号筛选群（支持直接输入新群号）',
     value: permState.groupQuery,
-    onInput: value => { permState.groupQuery = value; permPaintGroups(permParts.groupStripHost, permData); }
+    onInput: (value, action) => {
+      permState.groupQuery = value;
+      permState.groupOpen = action === 'toggle' ? !permState.groupOpen : true;
+      permPaintGroups(permParts.groupStripHost, permData);
+    }
   });
   const groupStripHost = add(groupDirBlock, 'div', undefined, 'mp-strip');
+  groupStripHost.id = 'mp-group-strip';
+  inputs.group.toggle.setAttribute('aria-controls', groupStripHost.id);
   const memberBlock = add(groupSection, 'div', undefined, 'gur-block');
   add(memberBlock, 'h4', '② 群成员 QQ 号快捷搜索与填充');
-  inputs.member = permSearchBar(memberBlock, {
+  inputs.member = permPickerBar(memberBlock, {
     label: '搜索群成员 QQ 号或昵称',
     placeholder: '输入 QQ 号或昵称快捷搜索成员（支持直接输入新 QQ 号）',
     value: permState.memberQuery,
-    onInput: value => {
+    onInput: (value, action) => {
       permState.memberQuery = value;
+      permState.memberOpen = action === 'toggle' ? !permState.memberOpen : true;
       permPaintMembers(permParts.memberHost, permData);
       permPaintGroupRules(permParts.groupListHost, permData, controlsBlockReason(permData));
     }
   });
   const memberHost = add(memberBlock, 'div', undefined, 'mp-strip');
+  memberHost.id = 'mp-member-strip';
+  inputs.member.toggle.setAttribute('aria-controls', memberHost.id);
   const groupListBlock = add(groupSection, 'div', undefined, 'gur-block');
   add(groupListBlock, 'h4', '已配置群成员规则');
   const groupListHost = add(groupListBlock, 'div', undefined, 'mp-strip');
   const groupFormBlock = add(groupSection, 'div', undefined, 'gur-block');
   add(groupFormBlock, 'h4', '新增 / 编辑群成员规则');
-  const groupFormHost = add(groupFormBlock, 'div');
+  const groupFormBar = add(groupFormBlock, 'div', undefined, 'mp-form-bar');
+  const groupAdd = add(groupFormBar, 'button', '+ 新增群成员规则', 'btn compact primary');
+  groupAdd.type = 'button';
+  const groupFold = add(groupFormBar, 'button', '取消', 'btn compact');
+  groupFold.type = 'button';
+  const groupFormHost = add(groupFormBlock, 'div', undefined, 'mp-form-wrap');
 
   const privateSection = add(body, 'div', undefined, 'mp-section');
   const personBlock = add(privateSection, 'div', undefined, 'gur-block');
   add(personBlock, 'h4', '① 个人 QQ 号快捷搜索');
-  inputs.person = permSearchBar(personBlock, {
+  inputs.person = permPickerBar(personBlock, {
     label: '搜索个人 QQ 号或昵称',
     placeholder: '输入 QQ 号或昵称快捷搜索个人（私聊与跨群规则一站管理）',
     value: permState.personQuery,
-    onInput: value => {
+    onInput: (value, action) => {
       permState.personQuery = value;
+      permState.personOpen = action === 'toggle' ? !permState.personOpen : true;
       permPaintPersons(permParts.personHost, permData);
       permPaintPrivateRules(permParts.privateListHost, permData, controlsBlockReason(permData));
       permPaintCrossGroup(permParts.crossHost, permData, controlsBlockReason(permData));
     }
   });
   const personHost = add(personBlock, 'div', undefined, 'mp-strip');
+  personHost.id = 'mp-person-strip';
+  inputs.person.toggle.setAttribute('aria-controls', personHost.id);
   const privateListBlock = add(privateSection, 'div', undefined, 'gur-block');
   add(privateListBlock, 'h4', '已配置个人（私聊）规则');
   const privateListHost = add(privateListBlock, 'div', undefined, 'mp-strip');
   const privateFormBlock = add(privateSection, 'div', undefined, 'gur-block');
   add(privateFormBlock, 'h4', '新增 / 编辑个人（私聊）规则');
-  const privateFormHost = add(privateFormBlock, 'div');
+  const privateFormBar = add(privateFormBlock, 'div', undefined, 'mp-form-bar');
+  const privateAdd = add(privateFormBar, 'button', '+ 新增个人规则', 'btn compact primary');
+  privateAdd.type = 'button';
+  const privateFold = add(privateFormBar, 'button', '取消', 'btn compact');
+  privateFold.type = 'button';
+  const privateFormHost = add(privateFormBlock, 'div', undefined, 'mp-form-wrap');
   const crossBlock = add(privateSection, 'div', undefined, 'gur-block');
-  add(crossBlock, 'h4', '跨群规则关联');
   const crossHost = add(crossBlock, 'div', undefined, 'mp-strip');
+
+  groupAdd.onclick = () => {
+    permState.groupFormOpen = true;
+    permGroupDirty = false;
+    permPaintAll();
+    permScrollTo(permParts.groupFormHost);
+  };
+  groupFold.onclick = () => {
+    permState.groupFormOpen = false;
+    permGroupDirty = false;
+    permPaintAll();
+  };
+  privateAdd.onclick = () => {
+    permState.privateFormOpen = true;
+    permPrivateDirty = false;
+    permPaintAll();
+    permScrollTo(permParts.privateFormHost);
+  };
+  privateFold.onclick = () => {
+    permState.privateFormOpen = false;
+    permPrivateDirty = false;
+    permPaintAll();
+  };
+  node.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (permCollapseCandidates()) event.preventDefault();
+  });
 
   return {
     node, bannerHost, noteHost, statsHost, tabs, channelButtons, inputs,
     groupSection, privateSection, groupStripHost, memberHost, groupListHost, groupFormHost,
+    groupAdd, groupFold, privateAdd, privateFold,
     personHost, privateListHost, privateFormHost, crossHost
   };
 }
@@ -3702,6 +4166,12 @@ function permPaintAll() {
   }
   permParts.groupFormHost.replaceChildren(permGroupFormNode);
   permParts.privateFormHost.replaceChildren(permPrivateFormNode);
+  permParts.groupFormHost.hidden = !permState.groupFormOpen;
+  permParts.groupAdd.hidden = permState.groupFormOpen;
+  permParts.groupFold.hidden = !permState.groupFormOpen;
+  permParts.privateFormHost.hidden = !permState.privateFormOpen;
+  permParts.privateAdd.hidden = permState.privateFormOpen;
+  permParts.privateFold.hidden = !permState.privateFormOpen;
   permPaintGroups(permParts.groupStripHost, controls);
   permPaintMembers(permParts.memberHost, controls);
   permPaintGroupRules(permParts.groupListHost, controls, reason);
@@ -3721,6 +4191,9 @@ function permApplyPending() {
   permState.memberQuery = isGroup ? target.user_id : '';
   permState.personQuery = isGroup ? '' : target.user_id;
   permState.person = isGroup ? null : {channel: target.channel, user_id: target.user_id};
+  permState.groupOpen = permState.memberOpen = permState.personOpen = false;
+  if (isGroup) permState.groupFormOpen = true;
+  else permState.privateFormOpen = true;
   permSyncInputs();
   permPaintAll();
   if (isGroup && !target.user_id) {
@@ -5645,7 +6118,22 @@ const pages = {
   },
   documents() {
     const block = panel(view,'知识库','panel','分层浏览或使用 Hybrid / BM25 检索，点击标题阅读正文');
-    const browseForm = add(block,'form',undefined,'filters');
+    const searchForm = add(block,'form',undefined,'docs-bar');
+    const queryField = add(searchForm,'label','关键词','field docs-query');
+    const query = add(queryField,'input');
+    query.name = 'q';
+    query.value = documentsState.q;
+    query.placeholder = '输入关键词检索知识库';
+    add(searchForm,'button','搜索','btn primary').type = 'submit';
+    const advancedToggle = add(searchForm,'button',undefined,'btn');
+    advancedToggle.type = 'button';
+    advancedToggle.setAttribute('aria-expanded','false');
+    const advancedText = add(advancedToggle,'span','高级筛选');
+    const advancedBadge = add(advancedToggle,'span',undefined,'filter-badge');
+    advancedBadge.hidden = true;
+
+    const browseForm = add(block,'form',undefined,'docs-advanced');
+    browseForm.hidden = true;
     const tierField = add(browseForm,'label','层级','field');
     const tier = add(tierField,'select');
     tier.name = 'doc_tier';
@@ -5653,6 +6141,11 @@ const pages = {
       add(tier,'option',label).value = value;
     }
     tier.value = documentsState.doc_tier;
+    const modeField = add(browseForm,'label','检索模式','field');
+    const mode = add(modeField,'select');
+    mode.name = 'mode';
+    for (const [value,label] of [['hybrid','Hybrid'],['bm25','BM25']]) add(mode,'option',label).value = value;
+    mode.value = documentsState.searchMode;
     const inboxField = add(browseForm,'label',undefined,'field check');
     const inbox = add(inboxField,'input');
     inbox.type = 'checkbox';
@@ -5661,17 +6154,29 @@ const pages = {
     add(inboxField,'span','包含 Inbox');
     add(browseForm,'button','浏览','btn').type = 'submit';
 
-    const searchForm = add(block,'form',undefined,'filters');
-    const queryField = add(searchForm,'label','关键词','field');
-    const query = add(queryField,'input');
-    query.name = 'q';
-    query.value = documentsState.q;
-    const modeField = add(searchForm,'label','模式','field');
-    const mode = add(modeField,'select');
-    mode.name = 'mode';
-    for (const [value,label] of [['hybrid','Hybrid'],['bm25','BM25']]) add(mode,'option',label).value = value;
-    mode.value = documentsState.searchMode;
-    add(searchForm,'button','搜索','btn').type = 'submit';
+    const paintAdvanced = () => {
+      const active = (tier.value ? 1 : 0) + (inbox.checked ? 1 : 0) + (mode.value !== 'hybrid' ? 1 : 0);
+      advancedToggle.setAttribute('aria-expanded',String(!browseForm.hidden));
+      advancedText.textContent = browseForm.hidden ? '高级筛选' : '收起高级筛选';
+      advancedBadge.hidden = !active;
+      advancedBadge.textContent = String(active);
+    };
+    const collapseAdvanced = () => {
+      browseForm.hidden = true;
+      paintAdvanced();
+    };
+    advancedToggle.onclick = () => {
+      browseForm.hidden = !browseForm.hidden;
+      paintAdvanced();
+      if (!browseForm.hidden) tier.focus();
+    };
+    browseForm.oninput = paintAdvanced;
+    browseForm.onchange = paintAdvanced;
+    block.onkeydown = event => {
+      if (event.key !== 'Escape' || browseForm.hidden) return;
+      event.preventDefault();
+      collapseAdvanced();
+    };
 
     const results = add(block,'div');
     const browse = () => {
@@ -5720,6 +6225,7 @@ const pages = {
       documentsState.include_inbox = inbox.checked;
       documentsState.offset = 0;
       browse();
+      collapseAdvanced();
     };
     searchForm.onsubmit = event => {
       event.preventDefault();
@@ -5734,6 +6240,7 @@ const pages = {
       documentsState.searchMode = mode.value;
       search();
     };
+    paintAdvanced();
     if (documentsState.mode === 'search' && documentsState.q) search();
     else browse();
   }
@@ -5831,8 +6338,14 @@ toolsToggle.onclick = () => setToolsOpen(!document.body.classList.contains('tool
 toolsScrim.onclick = closeToolsPanel;
 document.querySelector('#auth-override').onclick = () => {
   authOverride = true;
-  paintProxyAuth();
+  setAuthExpanded(true);
   tokenBox.focus();
+};
+authToggle.onclick = () => setAuthExpanded(!authExpanded);
+authForm.onkeydown = event => {
+  if (event.key !== 'Escape' || !authExpanded) return;
+  event.preventDefault();
+  setAuthExpanded(false);
 };
 document.querySelector('#health-pill').onclick = () => selectView('diagnostics');
 document.querySelector('#side-health').onclick = () => selectView('diagnostics');
@@ -5849,6 +6362,9 @@ document.querySelector('#auth').onsubmit = event => {
     rememberBox.checked = false;
   }
   syncClearToken();
+  authFailed = false;
+  authExpanded = false;
+  authToggle.setAttribute('aria-expanded', 'false');
   paintProxyAuth();
   clearMonitoringCache();
   lastDiagnostics = undefined;
@@ -5869,7 +6385,7 @@ clearTokenButton.onclick = () => {
   storageWrite('localStorage', savedTokenKey, '');
   storageWrite('sessionStorage', sessionTokenKey, '');
   syncClearToken();
-  paintProxyAuth();
+  setAuthExpanded(true);
   clearMonitoringCache();
   lastDiagnostics = undefined;
   resetProbeState();
@@ -5934,6 +6450,7 @@ const napcatState = {
   logFiles: [],
   level: '',
   keyword: '',
+  keywordOpen: false,
   lines: [],
   held: [],
   logTimer: 0,
@@ -6070,6 +6587,7 @@ function napcatTeardown() {
   napcatState.contactsQuery = '';
   napcatState.contactsLoading = false;
   napcatState.contactsError = '';
+  napcatState.keywordOpen = false;
   napcatState.lines = [];
   napcatState.held = [];
   napcatState.paused = false;
@@ -6411,7 +6929,7 @@ function napcatPaintContacts() {
   host.replaceChildren();
   if (!napcatState.contactsOpen) return;
   const isFriends = napcatState.contactsKind === 'friends';
-  const card = panel(host, isFriends ? '好友列表' : '群聊列表', 'panel');
+  const card = panel(host, isFriends ? '好友列表' : '群聊列表', 'panel nap-compact');
   const close = add(card.head, 'button', '收起', 'btn compact');
   close.type = 'button';
   close.onclick = () => {
@@ -6425,6 +6943,13 @@ function napcatPaintContacts() {
   input.placeholder = '按 ID、名称或备注搜索';
   input.value = napcatState.contactsQuery;
   const rows = add(card, 'div', undefined, 'nap-rows');
+  card.onkeydown = event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    napcatState.contactsOpen = false;
+    napcatPaintContacts();
+    napcatPaintStatus();
+  };
   const renderRows = () => {
     rows.replaceChildren();
     if (napcatState.contactsLoading) {
@@ -7020,18 +7545,43 @@ function napcatPaintLogs() {
     };
     napcatState.nodes.levelButtons.push([value, button]);
   }
-  const search = add(toolbar, 'label', '关键词', 'nap-field');
+  const searchToggle = add(toolbar, 'button', undefined, 'btn compact nap-search-toggle');
+  searchToggle.type = 'button';
+  const search = add(toolbar, 'label', '关键词', 'nap-field nap-log-filter');
   const keyword = add(search, 'input');
   keyword.type = 'search';
   keyword.placeholder = '过滤日志内容';
   keyword.value = napcatState.keyword;
+  const paintSearch = () => {
+    const open = !search.hidden;
+    searchToggle.setAttribute('aria-expanded', String(open));
+    searchToggle.textContent = napcatState.keyword
+      ? '关键词：' + napcatState.keyword
+      : '搜索日志';
+  };
+  search.hidden = !napcatState.keywordOpen && !napcatState.keyword;
+  searchToggle.onclick = () => {
+    search.hidden = !search.hidden;
+    napcatState.keywordOpen = !search.hidden;
+    paintSearch();
+    if (!search.hidden) keyword.focus();
+  };
   keyword.oninput = () => {
     napcatState.keyword = keyword.value;
+    paintSearch();
     napcatRenderLog();
+  };
+  paintSearch();
+  toolbar.onkeydown = event => {
+    if (event.key !== 'Escape' || search.hidden) return;
+    event.preventDefault();
+    search.hidden = true;
+    napcatState.keywordOpen = false;
+    paintSearch();
   };
   const actions = add(body, 'div', undefined, 'nap-actions');
   if (napcatState.mode === 'live') {
-    const pause = add(actions, 'button', napcatState.paused ? '继续' : '暂停', 'btn');
+    const pause = add(actions, 'button', napcatState.paused ? '继续' : '暂停', 'btn compact');
     pause.type = 'button';
     pause.setAttribute('aria-pressed', String(napcatState.paused));
     pause.onclick = () => {
@@ -7049,14 +7599,14 @@ function napcatPaintLogs() {
   } else {
     napcatState.nodes.pauseButton = null;
   }
-  const clear = add(actions, 'button', '清空显示', 'btn');
+  const clear = add(actions, 'button', '清空显示', 'btn compact');
   clear.type = 'button';
   clear.onclick = () => {
     napcatState.lines = [];
     napcatState.held = [];
     napcatRenderLog();
   };
-  const copy = add(actions, 'button', '复制当前日志', 'btn');
+  const copy = add(actions, 'button', '复制当前日志', 'btn compact');
   copy.type = 'button';
   copy.onclick = () => {
     const visible = napcatVisibleLines();
@@ -7227,6 +7777,15 @@ function napcatPage() {
   napcatLoadUpdate(false);
 }
 pages.napcat = napcatPage;
+/* native deep link: jump straight to a whitelisted view, e.g. an alert notification */
+const openableViews = ['monitor', 'bots', 'diagnostics', 'hardware', 'analytics', 'overview',
+  'runs', 'traces', 'documents', 'jobs', 'napcat'];
+window.__xclawOpenView = viewName => {
+  if (!openableViews.includes(viewName)) return false;
+  closeDrawer();
+  selectView(viewName);
+  return true;
+};
 intervalBox.onchange = resetTimer;
 selectView(current);
 resetTimer();
