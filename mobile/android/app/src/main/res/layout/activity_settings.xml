@@ -10,8 +10,14 @@
         android:id="@+id/toolbar"
         android:layout_width="match_parent"
         android:layout_height="?attr/actionBarSize"
-        android:background="@color/xclaw_surface"
-        app:title="设置" />
+        android:background="@color/xclaw_surface_subtle"
+        app:title="设置"
+        app:titleTextColor="@color/xclaw_ink" />
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/xclaw_line"
+        android:importantForAccessibility="no" />
     <ScrollView
         android:id="@+id/settings_scroll"
         android:layout_width="match_parent"
@@ -50,7 +56,9 @@
                             android:singleLine="true"
                             android:ellipsize="end"
                             android:clickable="false"
-                            android:focusable="false" />
+                            android:focusable="false"
+                            android:textColor="@color/xclaw_ink"
+                            app:chipBackgroundColor="@color/xclaw_soft" />
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/profile_selector"
                             style="@style/Widget.Material3.Button.TextButton"
@@ -367,10 +375,11 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="12dp"
                         android:visibility="gone"
-                        app:cardBackgroundColor="@color/xclaw_background"
-                        app:cardCornerRadius="12dp"
+                        app:cardBackgroundColor="@color/xclaw_surface_subtle"
+                        app:cardCornerRadius="20dp"
                         app:cardElevation="0dp"
-                        app:strokeWidth="0dp">
+                        app:strokeColor="@color/xclaw_line"
+                        app:strokeWidth="1dp">
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"

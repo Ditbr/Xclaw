@@ -9,7 +9,7 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:background="@color/xclaw_surface"
+        android:background="@color/xclaw_surface_subtle"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -29,7 +29,8 @@
             android:maxLines="1"
             android:text="QQ 小号登录"
             android:textAppearance="?attr/textAppearanceTitleMedium"
-            android:textColor="@color/xclaw_ink" />
+            android:textColor="@color/xclaw_ink"
+            android:textStyle="bold" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/fill_token_button"
@@ -58,6 +59,11 @@
             android:contentDescription="刷新"
             android:src="@drawable/ic_refresh" />
     </LinearLayout>
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/xclaw_line"
+        android:importantForAccessibility="no" />
 
     <FrameLayout
         android:id="@+id/web_container"

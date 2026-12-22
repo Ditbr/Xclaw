@@ -20,6 +20,7 @@
         <item name="android:layout_width">wrap_content</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:textAppearance">?attr/textAppearanceTitleMedium</item>
+        <item name="android:textStyle">bold</item>
         <item name="android:textColor">@color/xclaw_ink</item>
     </style>
     <style name="Widget.Xclaw.NapCatDetail" parent="">
@@ -28,8 +29,8 @@
         <item name="android:textAppearance">?attr/textAppearanceBodyMedium</item>
         <item name="android:textColor">@color/xclaw_muted</item>
     </style>
-    <color name="napcat_log_background">#F1F4F8</color>
-    <color name="napcat_offline_tint">#EEF2F7</color>
-    <color name="napcat_protocol_tint">#E0EAF8</color>
-    <color name="napcat_pending_tint">#FFF3DB</color>
+    <color name="napcat_log_background">@color/xclaw_soft</color>
+    <color name="napcat_offline_tint">@color/xclaw_soft</color>
+    <color name="napcat_protocol_tint">#E5EDF9</color>
+    <color name="napcat_pending_tint">#FBF0DA</color>
 </resources>

@@ -9,7 +9,7 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:background="@color/xclaw_surface"
+        android:background="@color/xclaw_surface_subtle"
         android:gravity="center_vertical"
         android:orientation="horizontal">
         <ImageButton
@@ -43,6 +43,11 @@
             android:paddingHorizontal="8dp"
             android:text="原版 WebUI" />
     </LinearLayout>
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/xclaw_line"
+        android:importantForAccessibility="no" />
     <androidx.core.widget.NestedScrollView
         android:id="@+id/gate_page"
         android:layout_width="match_parent"
@@ -185,6 +190,7 @@
         android:layout_weight="1">
         <com.google.android.material.button.MaterialButtonToggleGroup
             android:id="@+id/page_tabs"
+            android:theme="@style/ThemeOverlay.Xclaw.Selection"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginHorizontal="16dp"
@@ -334,7 +340,7 @@
                             android:layout_gravity="center_horizontal"
                             android:layout_marginTop="12dp"
                             app:cardBackgroundColor="@color/xclaw_surface"
-                            app:cardCornerRadius="16dp"
+                            app:cardCornerRadius="20dp"
                             app:cardElevation="0dp"
                             app:strokeColor="@color/xclaw_line"
                             app:strokeWidth="1dp">
@@ -537,6 +543,7 @@
                             android:text="控制台日志级别" />
                         <com.google.android.material.button.MaterialButtonToggleGroup
                             android:id="@+id/console_level"
+                            android:theme="@style/ThemeOverlay.Xclaw.Selection"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             app:selectionRequired="true"
@@ -590,6 +597,7 @@
             android:layout_weight="1">
             <com.google.android.material.button.MaterialButtonToggleGroup
                 android:id="@+id/log_mode"
+                android:theme="@style/ThemeOverlay.Xclaw.Selection"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="0dp"
@@ -623,6 +631,7 @@
                     android:layout_weight="1">
                     <com.google.android.material.chip.ChipGroup
                         android:id="@+id/log_level"
+                        android:theme="@style/ThemeOverlay.Xclaw.Selection"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         app:checkedChip="@id/log_level_all"

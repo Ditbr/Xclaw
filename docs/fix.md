@@ -938,6 +938,36 @@
 
 ---
 
+### FIX-054: 看板 Web 端双向对齐 Android `v0.1.13` 极简布局与按需日志流
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-21
+* **影响位置**：`src/xclaw/observability/index.html`
+* **现象与复现**：
+  * Android 客户端在 `v0.1.13` 中已将设置页与原生 NapCat 页分别重构为分组折叠与三段标签页，而 Web 看板的 NapCatQQ 页仍纵向堆叠 8 组面板并默认建立 SSE 日志流，三机器人全局控制表单也仍平铺展示全部白名单文本框与配额输入框。
+* **根因分析**：
+  * 看板 Web 端 `napcatPage` 与 `buildControlsForm` 尚未采用与 Android 端一致的分页式导航、核心项直出 + 高级项按需折叠及按需 SSE 连接逻辑。
+* **修复方案**：
+  1. **Web 版 NapCatQQ 三段标签页与按需 SSE**：新增 `状态` | `配置` | `日志` 三段分段切换栏（未鉴权/加载态隐藏聚焦登录）；「账号管理（自动登录 / 重启）」默认折叠；改造 `napcatSyncStream()` 仅在位于「日志」标签页且为实时模式时建立 SSE，切离即断开以节省浏览器与服务端资源。
+  2. **三机器人全局控制表单减繁**：顶部直接展示 3 项高频核心开关（仅管理员生图、QQ 群聊 `/help`、QQ 私聊 `/help`），将 4 项白名单文本框与 4 项频率配额收进「白名单设置 ▾」与「频率与配额限制 ▾」折叠区并附状态摘要徽标，提交校验失败时自动展开对应折叠区并聚焦错误项。
+* **修复结果**：
+  * `check-dashboard-frontend.py`、`git diff --check` 与看板回归测试全绿；1440px/390px 双视口、浅色/深色双主题零报错、零水平溢出。
+
+---
+
+### FIX-055: 全新 Signal OS 双端视觉升级（默认新版看板 + `/classic` 原版保留 + Android `v0.1.14`）
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-22
+* **影响位置**：`src/xclaw/observability/{index.html,index_classic.html,app.py}`、`tests/test_observability.py`、`mobile/android/CHANGELOG.md`、`mobile/android/app/src/main/java/io/xclaw/mobile/{MainActivity,SessionLoaderView}.kt`、`mobile/android/app/src/main/res/{values,values-night,color,drawable,layout,raw}/`、`mobile/android/app/src/test/java/io/xclaw/mobile/MainActivityTest.kt`
+* **现象与复现**：
+  * 希望为 Web 看板与 Android 客户端采用统一的全新 Signal OS 极简现代视觉语言，同时保留经典原版看板可一键切换对比与回退。
+* **根因分析**：
+  * 看板此前仅提供单一 `/` 入口；Android 客户端主题色板与顶部栏、更新横幅、设置与 NapCat 卡片样式沿用旧蓝灰配色，且 WebView 桥接仅放行 `/` 路径未覆盖 `/classic`。
+* **修复方案**：
+  1. **Web 看板默认新版 + `/classic` 原版共存**：将全新离线单文件 Signal OS 看板落地为 `index.html`（移除演示回退，保留真实鉴权/错误态，完整接入 5 项 Android WebView 桥接钩子与「经典原版 `/classic`」入口）；原版（含 `FIX-054` 三段 NapCat 与折叠控制表单）保留为 `index_classic.html` 并新增「新版界面 `/`」切回入口；`app.py` 新增 `GET /classic` 路由及独立按路由计算的 SHA-256 CSP 哈希、gzip 与 ETag 304。
+  2. **Android 客户端 `v0.1.14` 视觉统一**：全量落地 Signal OS 浅/深色 16 色语义色板（温润米灰 / 深橄榄炭黑 / 荧光青柠强调色）、优化主页顶栏/更新横幅/重连条与 5 卡片设置页/三段 NapCat 卡片细节；`MainActivity.isDashboardPage` 同时放行 `/` 与 `/classic`，确保 App 内切回经典原版时所有原生桥接功能完整可用。
+* **修复结果**：
+  * `index.html` 与 `index_classic.html` 双文件通过 `check-dashboard-frontend.py` 与 1440px/390px 双主题无头浏览器验收；`ruff check`、`git diff --check`、全量 Python `pytest` 及 Android Debug 构建与 **90/90** 项单测全绿。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

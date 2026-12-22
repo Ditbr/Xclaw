@@ -1,16 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="xclaw_background">#F2F4EF</color>
     <color name="xclaw_surface">#FFFFFF</color>
-    <color name="xclaw_background">#F6F8FB</color>
-    <color name="xclaw_on_primary">#FFFFFF</color>
-    <color name="xclaw_primary">#165DFF</color>
-    <color name="xclaw_ink">#152238</color>
-    <color name="xclaw_muted">#52617A</color>
-    <color name="xclaw_line">#DBE3EF</color>
-    <color name="xclaw_direct">#14804A</color>
-    <color name="xclaw_relay">#165DFF</color>
-    <color name="xclaw_pending">#A15B00</color>
-
+    <color name="xclaw_surface_subtle">#FAFBF8</color>
+    <color name="xclaw_soft">#EDF1EB</color>
+    <color name="xclaw_primary">#17211C</color>
+    <color name="xclaw_on_primary">#F3F8F3</color>
+    <color name="xclaw_accent">#B9ED78</color>
+    <color name="xclaw_accent_soft">#EFF8E1</color>
+    <color name="xclaw_accent_ink">#193410</color>
+    <color name="xclaw_ink">#17211C</color>
+    <color name="xclaw_muted">#738078</color>
+    <color name="xclaw_line">#DDE3DC</color>
+    <color name="xclaw_direct">#278768</color>
+    <color name="xclaw_relay">#5D82C4</color>
+    <color name="xclaw_pending">#C88428</color>
+    <color name="xclaw_danger">#D25F54</color>
+    <color name="xclaw_inverse_surface">#17211C</color>
+    <color name="xclaw_inverse_ink">#F3F8F3</color>
+    <color name="xclaw_primary_inverse">@color/xclaw_accent</color>
+    <color name="xclaw_danger_soft">#FCEAE7</color>
+    <color name="xclaw_danger_ink">#792C24</color>
+    <color name="xclaw_danger_label">#0C100E</color>
     <bool name="xclaw_light_system_bars">true</bool>
 
     <string name="app_name">Xclaw</string>
@@ -18,12 +29,62 @@
     <style name="Theme.Xclaw" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/xclaw_primary</item>
         <item name="colorOnPrimary">@color/xclaw_on_primary</item>
+        <item name="colorPrimaryInverse">@color/xclaw_primary_inverse</item>
+        <item name="colorPrimaryContainer">@color/xclaw_accent_soft</item>
+        <item name="colorOnPrimaryContainer">@color/xclaw_accent_ink</item>
+        <item name="colorSecondary">@color/xclaw_primary</item>
+        <item name="colorOnSecondary">@color/xclaw_on_primary</item>
+        <item name="colorSecondaryContainer">@color/xclaw_soft</item>
+        <item name="colorOnSecondaryContainer">@color/xclaw_ink</item>
+        <item name="colorTertiary">@color/xclaw_primary</item>
+        <item name="colorOnTertiary">@color/xclaw_on_primary</item>
+        <item name="colorTertiaryContainer">@color/xclaw_accent_soft</item>
+        <item name="colorOnTertiaryContainer">@color/xclaw_accent_ink</item>
+        <item name="android:colorBackground">@color/xclaw_background</item>
+        <item name="colorOnBackground">@color/xclaw_ink</item>
         <item name="colorSurface">@color/xclaw_surface</item>
         <item name="colorOnSurface">@color/xclaw_ink</item>
+        <item name="colorSurfaceVariant">@color/xclaw_soft</item>
         <item name="colorOnSurfaceVariant">@color/xclaw_muted</item>
+        <item name="colorSurfaceInverse">@color/xclaw_inverse_surface</item>
+        <item name="colorOnSurfaceInverse">@color/xclaw_inverse_ink</item>
+        <item name="colorSurfaceBright">@color/xclaw_surface</item>
+        <item name="colorSurfaceDim">@color/xclaw_background</item>
+        <item name="colorSurfaceContainer">@color/xclaw_surface_subtle</item>
+        <item name="colorSurfaceContainerLowest">@color/xclaw_background</item>
+        <item name="colorSurfaceContainerLow">@color/xclaw_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/xclaw_surface</item>
+        <item name="colorSurfaceContainerHighest">@color/xclaw_soft</item>
         <item name="colorOutline">@color/xclaw_line</item>
+        <item name="colorOutlineVariant">@color/xclaw_line</item>
+        <item name="colorError">@color/xclaw_danger</item>
+        <item name="colorOnError">@color/xclaw_danger_label</item>
+        <item name="colorErrorContainer">@color/xclaw_danger_soft</item>
+        <item name="colorOnErrorContainer">@color/xclaw_danger_ink</item>
+        <item name="android:textColorPrimary">@color/xclaw_text_primary</item>
+        <item name="android:textColorPrimaryDisableOnly">@color/xclaw_text_primary</item>
+        <item name="android:textColorSecondary">@color/xclaw_text_secondary</item>
+        <item name="android:textColorTertiary">@color/xclaw_text_secondary</item>
+        <item name="android:textColorHint">@color/xclaw_text_secondary</item>
+        <item name="android:textColorAlertDialogListItem">@color/xclaw_text_primary</item>
+        <item name="android:textColorHighlight">@color/xclaw_text_highlight</item>
         <item name="android:windowBackground">@color/xclaw_background</item>
         <item name="android:windowLightStatusBar">@bool/xclaw_light_system_bars</item>
         <item name="android:windowLightNavigationBar">@bool/xclaw_light_system_bars</item>
+        <item name="materialSwitchStyle">@style/Widget.Xclaw.MaterialSwitch</item>
+    </style>
+
+    <style name="Widget.Xclaw.MaterialSwitch" parent="Widget.Material3.CompoundButton.MaterialSwitch">
+        <item name="materialThemeOverlay">@style/ThemeOverlay.Xclaw.Switch</item>
+    </style>
+
+    <style name="ThemeOverlay.Xclaw.Switch" parent="">
+        <item name="colorOutline">@color/xclaw_muted</item>
+    </style>
+
+    <style name="ThemeOverlay.Xclaw.Selection" parent="">
+        <item name="colorSurface">@color/xclaw_soft</item>
+        <item name="colorSecondaryContainer">@color/xclaw_primary</item>
+        <item name="colorOnSecondaryContainer">@color/xclaw_on_primary</item>
     </style>
 </resources>

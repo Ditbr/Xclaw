@@ -31,10 +31,12 @@ class SessionLoaderView @JvmOverloads constructor(
     enum class Style { XCLAW, NAPCAT }
 
     private val primary = context.getColor(R.color.xclaw_primary)
+    private val highlight = context.getColor(R.color.xclaw_accent)
     private val tint = context.getColor(R.color.xclaw_loading_tint)
-    private val emerald = context.getColor(R.color.xclaw_direct)
-    private val violet = 0xFF7C3AED.toInt()
-    private val cyan = 0xFF0EA5E9.toInt()
+    private val surface = context.getColor(R.color.xclaw_surface)
+    private val line = context.getColor(R.color.xclaw_line)
+    private val direct = context.getColor(R.color.xclaw_direct)
+    private val relay = context.getColor(R.color.xclaw_relay)
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -85,10 +87,10 @@ class SessionLoaderView @JvmOverloads constructor(
         floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP,
     )
     private val badgeGradient = LinearGradient(
-        -16f, -19f, 16f, 19f, Color.WHITE, tint, Shader.TileMode.CLAMP,
+        -16f, -19f, 16f, 19f, surface, tint, Shader.TileMode.CLAMP,
     )
-    private val xclawGlow = nodeGlow(emerald)
-    private val napcatGlow = nodeGlow(cyan)
+    private val xclawGlow = nodeGlow(highlight)
+    private val napcatGlow = nodeGlow(relay)
 
     var style: Style = Style.XCLAW
         set(value) {
@@ -188,7 +190,7 @@ class SessionLoaderView @JvmOverloads constructor(
         val rotation = phase * 360f
         val breath = (1f - cos(phase * PI * 4).toFloat()) * 0.5f
         val napcat = style == Style.NAPCAT
-        val accent = if (napcat) violet else emerald
+        val accent = if (napcat) relay else direct
         canvas.save()
         canvas.translate(width * 0.5f, height * 0.5f)
         canvas.scale(scale, scale)
@@ -207,7 +209,7 @@ class SessionLoaderView @JvmOverloads constructor(
         stroke.alpha = 165
         stroke.strokeWidth = 1.65f
         canvas.drawArc(secondaryOrbit, nodeAngle, 68f, false, stroke)
-        drawNode(canvas, nodeAngle, if (napcat) cyan else emerald, if (napcat) napcatGlow else xclawGlow)
+        drawNode(canvas, nodeAngle, accent, if (napcat) napcatGlow else xclawGlow)
 
         drawBadge(canvas, breath, napcat)
         canvas.restore()
@@ -236,6 +238,7 @@ class SessionLoaderView @JvmOverloads constructor(
         fill.shader = glow
         canvas.drawCircle(0f, 0f, 6f, fill)
         fill.shader = null
+        fill.color = surface
         canvas.drawCircle(0f, 0f, 3.25f, fill)
         fill.color = color
         canvas.drawCircle(0f, 0f, 2.4f, fill)
@@ -250,16 +253,16 @@ class SessionLoaderView @JvmOverloads constructor(
         fill.shader = badgeGradient
         canvas.drawPath(badge, fill)
         fill.shader = null
-        stroke.color = 0xFFC8D9FF.toInt()
+        stroke.color = line
         stroke.strokeWidth = 1f
         canvas.drawPath(badge, stroke)
         if (napcat) {
             stroke.color = primary
             stroke.strokeWidth = 1.65f
             canvas.drawPath(catMark, stroke)
-            fill.color = violet
+            fill.color = direct
             canvas.drawCircle(-3f, 1f, 1.25f, fill)
-            fill.color = cyan
+            fill.color = relay
             canvas.drawCircle(3f, 1f, 1.25f, fill)
         } else {
             fill.color = primary

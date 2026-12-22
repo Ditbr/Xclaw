@@ -139,13 +139,16 @@ def workspace(tmp_path):
 
 
 @pytest.mark.parametrize(("path", "status"), [
-    ("/", 200), ("/api/overview", 200), ("/api/snapshot", 200), ("/missing", 404),
+    ("/", 200), ("/classic", 200), ("/api/overview", 200), ("/api/snapshot", 200),
+    ("/missing", 404),
 ])
 def test_dashboard_security_headers(workspace, path, status):
     response = TestClient(create_dashboard_app(*workspace)).get(path)
-    page = Path(dashboard_app.__file__).with_name("index.html").read_text(encoding="utf-8")
+    filename = "index_classic.html" if path == "/classic" else "index.html"
+    page = Path(dashboard_app.__file__).with_name(filename).read_text(encoding="utf-8")
     assert response.status_code == status
-    if path == "/":
+    if path in {"/", "/classic"}:
+        assert response.content == page.encode()
         assert response.headers["Cache-Control"] == "private, no-cache"
         assert response.headers["ETag"] == f'"{sha256(page.encode()).hexdigest()[:24]}"'
         assert response.headers["Vary"] == "Accept-Encoding"
@@ -167,6 +170,9 @@ def test_dashboard_security_headers(workspace, path, status):
     )
 
 
+@pytest.mark.parametrize(("path", "filename"), [
+    ("/", "index.html"), ("/classic", "index_classic.html"),
+])
 @pytest.mark.parametrize(("accept_encoding", "compressed"), [
     ("gzip", True),
     ("br, GZip; q=0.5", True),
@@ -175,10 +181,10 @@ def test_dashboard_security_headers(workspace, path, status):
     ("gzip;q=0.000, *;q=1", False),
     ("br", False),
 ])
-def test_dashboard_shell_negotiates_gzip(workspace, accept_encoding, compressed):
+def test_dashboard_shell_negotiates_gzip(workspace, path, filename, accept_encoding, compressed):
     client = TestClient(create_dashboard_app(*workspace))
-    page = Path(dashboard_app.__file__).with_name("index.html").read_bytes()
-    with client.stream("GET", "/", headers={"Accept-Encoding": accept_encoding}) as response:
+    page = Path(dashboard_app.__file__).with_name(filename).read_bytes()
+    with client.stream("GET", path, headers={"Accept-Encoding": accept_encoding}) as response:
         assert response.status_code == 200
         assert response.headers["Content-Type"] == "text/html; charset=utf-8"
         body = b"".join(response.iter_raw())
@@ -192,12 +198,13 @@ def test_dashboard_shell_negotiates_gzip(workspace, accept_encoding, compressed)
             assert body == page
 
 
+@pytest.mark.parametrize("path", ["/", "/classic"])
 @pytest.mark.parametrize("validator", ["{etag}", "W/{etag}", '"stale,tag", W/{etag}', "*"])
-def test_dashboard_shell_not_modified(workspace, validator):
+def test_dashboard_shell_not_modified(workspace, path, validator):
     client = TestClient(create_dashboard_app(*workspace))
-    initial = client.get("/", headers={"Accept-Encoding": "identity"})
+    initial = client.get(path, headers={"Accept-Encoding": "identity"})
     etag = initial.headers["ETag"]
-    response = client.get("/", headers={
+    response = client.get(path, headers={
         "Accept-Encoding": "gzip", "If-None-Match": validator.format(etag=etag),
     })
     assert response.status_code == 304
@@ -211,12 +218,15 @@ def test_dashboard_shell_not_modified(workspace, validator):
         assert response.headers[name] == initial.headers[name]
 
 
-def test_dashboard_shell_stale_etag_returns_body(workspace):
+@pytest.mark.parametrize(("path", "filename"), [
+    ("/", "index.html"), ("/classic", "index_classic.html"),
+])
+def test_dashboard_shell_stale_etag_returns_body(workspace, path, filename):
     client = TestClient(create_dashboard_app(*workspace))
-    response = client.get("/", headers={"If-None-Match": '"stale"', "Accept-Encoding": "gzip"})
+    response = client.get(path, headers={"If-None-Match": '"stale"', "Accept-Encoding": "gzip"})
     assert response.status_code == 200
     assert response.headers["Content-Encoding"] == "gzip"
-    assert response.content == Path(dashboard_app.__file__).with_name("index.html").read_bytes()
+    assert response.content == Path(dashboard_app.__file__).with_name(filename).read_bytes()
 
 
 def test_dashboard_hashes_each_inline_script(workspace, tmp_path, monkeypatch):
@@ -235,14 +245,34 @@ def test_dashboard_hashes_each_inline_script(workspace, tmp_path, monkeypatch):
     assert f"script-src {hashes};" in csp
 
 
+def test_dashboard_without_classic(workspace, tmp_path, monkeypatch):
+    page = tmp_path / "index.html"
+    page.write_text("<script>const dashboard = true;</script>", encoding="utf-8")
+    monkeypatch.setattr(dashboard_app, "__file__", str(tmp_path / "app.py"))
+    client = TestClient(create_dashboard_app(*workspace))
+    index = client.get("/")
+    assert index.status_code == 200
+    assert index.content == page.read_bytes()
+    response = client.get("/classic")
+    assert response.status_code == 404
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Content-Security-Policy"] == index.headers["Content-Security-Policy"]
+
+
 def test_overview_and_offline_shell(workspace):
     client = TestClient(create_dashboard_app(*workspace))
     page = client.get("/")
-    assert page.status_code == 200
-    assert page.headers["Cache-Control"] == "private, no-cache"
+    classic = client.get("/classic")
+    for shell in (page, classic):
+        assert shell.status_code == 200
+        assert shell.headers["Cache-Control"] == "private, no-cache"
+        assert "<script src=" not in shell.text and "<link rel=" not in shell.text
     assert "Xclaw Dashboard" in page.text
-    assert "Scheduled Jobs" in page.text and "Manual Ingests" in page.text
-    assert "<script src=" not in page.text and "<link rel=" not in page.text
+    assert 'href="/classic"' in page.text
+    assert "定时任务" in page.text
+    assert "Xclaw Dashboard" in classic.text
+    assert 'href="/"' in classic.text
+    assert "Scheduled Jobs" in classic.text and "Manual Ingests" in classic.text
     overview = client.get("/api/overview").json()
     assert overview["sources_count"] == 1
     assert overview["by_source"][0]["item_count"] == 1

@@ -144,6 +144,43 @@ class _InlineScripts(HTMLParser):
             self._script = None
 
 
+class _DashboardPage:
+    def __init__(self, path: Path) -> None:
+        page = path.read_text(encoding="utf-8")
+        self._body = page.encode("utf-8")
+        self._gzip = gzip.compress(self._body, compresslevel=6)
+        self._etag = f'"{sha256(self._body).hexdigest()[:24]}"'
+        self._headers = {
+            "ETag": self._etag, "Vary": "Accept-Encoding", "Cache-Control": "private, no-cache",
+        }
+        scripts = _InlineScripts()
+        scripts.feed(page)
+        scripts.close()
+        script_sources = " ".join(scripts.hashes) or "'none'"
+        self.security_headers = {
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": (
+                f"default-src 'none'; script-src {script_sources}; style-src 'unsafe-inline'; "
+                "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
+                "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            ),
+        }
+
+    def response(self, request: Request) -> Response:
+        validators = ",".join(request.headers.getlist("if-none-match"))
+        tags = re.findall(r'(?:^|,)[ \t]*(\*|(?:W/)?"[^"]*")[ \t]*(?=,|$)', validators)
+        if any(tag == "*" or tag.removeprefix("W/") == self._etag for tag in tags):
+            return Response(status_code=304, headers=self._headers)
+        if _accepts_gzip(request.headers):
+            return Response(
+                self._gzip, media_type="text/html; charset=utf-8",
+                headers={**self._headers, "Content-Encoding": "gzip"},
+            )
+        return Response(self._body, media_type="text/html; charset=utf-8", headers=self._headers)
+
+
 class _ResetBotControls(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reset: Literal[True]
@@ -270,17 +307,9 @@ def create_dashboard_app(
     app = FastAPI(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
     )
-    page = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
-    page_bytes = page.encode("utf-8")
-    page_gzip = gzip.compress(page_bytes, compresslevel=6)
-    page_etag = f'"{sha256(page_bytes).hexdigest()[:24]}"'
-    page_headers = {
-        "ETag": page_etag, "Vary": "Accept-Encoding", "Cache-Control": "private, no-cache",
-    }
-    scripts = _InlineScripts()
-    scripts.feed(page)
-    scripts.close()
-    script_sources = " ".join(scripts.hashes) or "'none'"
+    page = _DashboardPage(Path(__file__).with_name("index.html"))
+    classic_path = Path(__file__).with_name("index_classic.html")
+    classic = _DashboardPage(classic_path) if classic_path.is_file() else None
 
     def authorize(
         request: Request,
@@ -305,29 +334,24 @@ def create_dashboard_app(
     api = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
     app.add_middleware(_api_gzip)
 
-    security_headers = {
-        "Referrer-Policy": "no-referrer",
-        "X-Content-Type-Options": "nosniff",
-        "X-Frame-Options": "DENY",
-        "Content-Security-Policy": (
-            f"default-src 'none'; script-src {script_sources}; style-src 'unsafe-inline'; "
-            "connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; "
-            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-        ),
-    }
+    security_headers = page.security_headers
+    classic_security_headers = classic.security_headers if classic is not None else None
 
     def protect_response(request: Request, response: Response) -> Response:
         path = get_route_path(request.scope)
         if not (
-            path == "/" and request.method == "GET" and response.status_code in (200, 304)
-            and "Cache-Control" in response.headers
+            path in {"/", "/classic"} and request.method == "GET"
+            and response.status_code in (200, 304) and "Cache-Control" in response.headers
         ):
             response.headers["Cache-Control"] = "no-store"
         if path.startswith("/api/"):
             vary = response.headers.get("Vary", "").lower().split(",")
             if not any(value.strip() in {"accept-encoding", "*"} for value in vary):
                 response.headers.add_vary_header("Accept-Encoding")
-        response.headers.update(security_headers)
+        response.headers.update(
+            classic_security_headers
+            if path == "/classic" and classic_security_headers is not None else security_headers
+        )
         return response
 
     @app.middleware("http")
@@ -351,16 +375,13 @@ def create_dashboard_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
-        validators = ",".join(request.headers.getlist("if-none-match"))
-        tags = re.findall(r'(?:^|,)[ \t]*(\*|(?:W/)?"[^"]*")[ \t]*(?=,|$)', validators)
-        if any(tag == "*" or tag.removeprefix("W/") == page_etag for tag in tags):
-            return Response(status_code=304, headers=page_headers)
-        if _accepts_gzip(request.headers):
-            return Response(
-                page_gzip, media_type="text/html; charset=utf-8",
-                headers={**page_headers, "Content-Encoding": "gzip"},
-            )
-        return Response(page_bytes, media_type="text/html; charset=utf-8", headers=page_headers)
+        return page.response(request)
+
+    @app.get("/classic", response_class=HTMLResponse)
+    async def classic_index(request: Request) -> Response:
+        if classic is None:
+            raise HTTPException(404, "Not Found")
+        return classic.response(request)
 
     @api.get("/app-update/manifest")
     async def app_update_manifest(refresh: bool = False):

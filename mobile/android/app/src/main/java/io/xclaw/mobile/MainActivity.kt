@@ -96,6 +96,8 @@ class MainActivity : AppCompatActivity() {
         binding.updateNoticeContent.setOnClickListener(showChangelog)
         binding.openUpdate.setOnClickListener(showChangelog)
         binding.dismissUpdate.setOnClickListener { app.dismissStartupUpdate() }
+        binding.swipeRefresh.setColorSchemeResources(R.color.xclaw_primary)
+        binding.swipeRefresh.setProgressBackgroundColorSchemeResource(R.color.xclaw_surface)
         binding.swipeRefresh.setOnChildScrollUpCallback { _, _ -> (webView?.scrollY ?: 0) > 0 || sessionCard.isShowing }
         binding.swipeRefresh.setOnRefreshListener { refreshDashboard() }
         binding.dismissReconnect.setOnClickListener { binding.reconnectBanner.isVisible = false }
@@ -436,9 +438,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun isDashboardPage(url: String?, origin: String): Boolean =
-        ConfigValidator.isAllowedWebViewUrl(url, origin) && url?.toUri()?.path == "/"
-
     private fun requestIsDashboard(url: String): Boolean =
         url.toUri().path != "/__xclaw_app/bootstrap"
 
@@ -625,5 +624,12 @@ class MainActivity : AppCompatActivity() {
         internal const val EXTRA_OPEN_VIEW = "open_view"
         internal const val EXTRA_OPEN_NAPCAT = "open_napcat"
         const val STATE_PERMISSION_JUMP = "pendingPermissionJump"
+
+        internal fun isDashboardPage(url: String?, origin: String): Boolean =
+            ConfigValidator.isAllowedWebViewUrl(url, origin) &&
+                when (url?.toUri()?.path) {
+                    "/", "/classic" -> true
+                    else -> false
+                }
     }
 }

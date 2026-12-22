@@ -5,6 +5,6 @@
         android:fillColor="#1FFFFFFF"
         android:pathData="M54,26a28,28 0,1 1,0 56a28,28 0,1 1,0 -56z" />
     <path
-        android:fillColor="@android:color/white"
+        android:fillColor="@color/xclaw_on_primary"
         android:pathData="M39,37L48,37L54,47L60,37L69,37L59,54L69,71L60,71L54,61L48,71L39,71L49,54z" />
 </vector>
