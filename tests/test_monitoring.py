@@ -1483,10 +1483,39 @@ class DashboardMarkup(HTMLParser):
 
 
 def test_offline_dashboard_markup(db, settings):
-    page = TestClient(create_dashboard_app(settings, db)).get("/")
+    client = TestClient(create_dashboard_app(settings, db))
+
+    page = client.get("/")
     assert page.status_code == 200
+    modern = DashboardMarkup()
+    modern.feed(page.text)
+    assert list(dict.fromkeys(modern.views)) == [
+        "overview",
+        "bots",
+        "diagnostics",
+        "hardware",
+        "analytics",
+        "workspace",
+        "napcat",
+    ]
+    assert not modern.external
+    assert 'href="/classic"' in page.text
+    for hook in (
+        "__xclawSetTheme",
+        "__xclawSetNapCatAvailable",
+        "__xclawOpenView",
+        "__xclawOpenPermissionRule",
+        "__xclawBack",
+    ):
+        assert hook in page.text
+    assert "<script src=" not in page.text and "<link rel=" not in page.text
+    assert "innerHTML" not in page.text
+    assert "Xclaw Dashboard" in page.text
+
+    classic = client.get("/classic")
+    assert classic.status_code == 200
     shell = DashboardMarkup()
-    shell.feed(page.text)
+    shell.feed(classic.text)
     assert shell.views == [
         "monitor",
         "bots",
@@ -1502,10 +1531,10 @@ def test_offline_dashboard_markup(db, settings):
     ]
     assert {"health-pill", "interval", "refresh", "updated", "export", "auth", "token"} <= shell.ids
     assert "sidebar-collapse" in shell.ids
-    assert "xclaw-sidebar-collapsed" in page.text
-    assert "container-type: inline-size" in page.text
-    assert "sidebar-collapsed" in page.text
-    assert "max-width: 640px" in page.text
+    assert "xclaw-sidebar-collapsed" in classic.text
+    assert "container-type: inline-size" in classic.text
+    assert "sidebar-collapsed" in classic.text
+    assert "max-width: 640px" in classic.text
     assert shell.refresh_intervals == ["0", "10", "30", "60"]
     assert not shell.external
     for label in (
@@ -1518,10 +1547,10 @@ def test_offline_dashboard_markup(db, settings):
         "24h 实时对话 p95",
         "24h 后台流水线 p95",
     ):
-        assert label in page.text
-    assert "<script src=" not in page.text and "<link rel=" not in page.text
-    assert "innerHTML" not in page.text
-    assert "document.createElementNS" in page.text and "history.replaceState" in page.text
+        assert label in classic.text
+    assert "<script src=" not in classic.text and "<link rel=" not in classic.text
+    assert "innerHTML" not in classic.text
+    assert "document.createElementNS" in classic.text and "history.replaceState" in classic.text
 
 
 @pytest.mark.parametrize(
