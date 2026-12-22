@@ -968,6 +968,21 @@
 
 ---
 
+### FIX-056: 新版 Signal OS 看板补齐成员/个人细粒度权限限制与经典版全量功能对齐
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-22
+* **影响位置**：`src/xclaw/observability/index.html`
+* **现象与复现**：
+  * 客户端升级至 Signal OS 新版看板后，在「机器人与权限」页无法对私聊个人或群成员配置进一步权限限制（仅能填写群号/用户 ID/显示名并开关 `/help`），同时缺少经典版的白名单编辑、全量配额、NapCat 鉴权/快速登录/自动登录/重启/Android 免 VPN 更新卡片、白名单自愈运维操作与定时任务编辑能力。
+* **根因分析**：
+  * 初版 Signal OS `index.html` 精简了 `openRuleEditor` 与 `renderRuleList`，硬编码省略了 `GroupUserRule`/`PrivateUserRule` 的 `muted`、四项三态能力权限与两项配额覆盖，且未接入部分控制与运维 API。
+* **修复方案**：
+  1. **完整成员与个人权限工作台**：补齐全部渠道筛选与 5 项统计；规则编辑器（新建/编辑/Android `__xclawOpenPermissionRule` 跳转/NapCat 联系人跳转）完整开放 `muted`（完全屏蔽）、四项三态功能权限（`/help`、生图与文件、联网工具、定时提醒与监控，支持跟随全局/明确允许/明确禁止）与两项独立配额覆盖（每小时对话上限 `0–500`、每日生图配额 `0–100`）；规则卡片展示完整限制徽章并提供「编辑」「屏蔽/解除屏蔽」「删除」及私聊用户「跨群规则」展开；保留候选项默认隐藏，新增「展开 (N)」按需开关、直接输入新 ID 快捷建规则与按群二级筛选。
+  2. **全局控制与全视图功能同步**：OneBot 与 QQ 官方卡片同步展示群聊/私聊 `/help` 开关，支持 `onebot_mode_override` 跟随环境默认、4 项白名单（含 `onebot_allowed_users`）继承 `.env` 或自定义覆盖、`media_max_images_per_turn`/`media_max_files_per_turn` 与「恢复默认」；NapCat 补齐 WebUI 鉴权/2FA、快速登录、自动登录 QQ、重启、二维码下载、历史日志切换及 Android 客户端免 VPN 更新下载卡片，并修正 `/api/napcat/config` 载荷；问题检测页补齐端点探测表、白名单自愈动作与审计；工作区补齐定时任务 `PATCH` 编辑与知识库 `hybrid`/`bm25` 检索切换。
+* **修复结果**：
+  * `check-dashboard-frontend.py`、`git diff --check`、400 项看板/监控/动作/NapCat 单测全绿；本地预览实测 1440px 桌面端与 390px 移动端零控制台报错、零水平溢出。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown
