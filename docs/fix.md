@@ -983,6 +983,19 @@
 
 ---
 
+### FIX-057: 品牌图标升级为「极简螯影（Cyber Claw Crest）」并同步双端（Android `v0.1.15` + Web 看板）
+* **状态**：`VERIFIED` | **优先级**：`P2` | **发现日期**：2026-12-22
+* **影响位置**：`mobile/android/app/src/main/res/drawable/{ic_launcher_background,ic_launcher_foreground,ic_launcher_monochrome}.xml`、`mobile/android/app/src/main/res/mipmap-anydpi-v26/{ic_launcher,ic_launcher_round}.xml`、`src/xclaw/observability/index.html`、`mobile/android/CHANGELOG.md`、`mobile/android/app/src/main/res/raw/changelog_history.md`
+* **现象与复现**：
+  * 原启动图标与看板标志仅为圆底配纯字母 `X`，辨识度偏弱且缺乏 Xclaw 品牌意象；同时原自适应图标背景直接引用 `@color/xclaw_primary`，在深色模式下会反色为高饱和亮绿。
+* **修复方案**：
+  1. **Android 自适应图标全套升级（`v0.1.15`）**：落地「极简螯影（Cyber Claw Crest）」纯矢量背景层（固定深林炭黑 `#152019` / `#17211C`）、前景层（几何螯影 + 翠绿切面 + 青柠脉冲核，严格位于 `[21..87]` 安全区）及 Android 13+ Material You 单色主题层 `ic_launcher_monochrome.xml`。
+  2. **Web 看板品牌标志同步**：在 `index.html` 新增独立 `<symbol id="i-brand" viewBox="0 0 108 108">` 替换侧边栏 `.brand-mark`（保留 `#i-x` 弹窗关闭图标与 `/classic` 原版不受影响）。
+* **修复结果**：
+  * `check-dashboard-frontend.py`、`test_android_release_notes.py`、`test_observability.py`、`test_monitoring.py` 及 Android VectorDrawable XML 严格校验全绿；推送触发 GitHub Actions `Android APK` 自动构建 `v0.1.15` 正式签名安装包。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown
