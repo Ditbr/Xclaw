@@ -128,6 +128,11 @@ class Settings(BaseSettings):
     l2_candidate_window_days: int = Field(default=30, ge=1)
     arxiv_fulltext_enabled: bool = True
     arxiv_fulltext_max_chars: int = Field(default=16_000, ge=2_000, le=40_000)
+    arxiv_fulltext_timeout_seconds: float = Field(default=12.0, gt=0, le=60.0, allow_inf_nan=False)
+    arxiv_fulltext_failure_threshold: int = Field(default=3, ge=1, le=20)
+    arxiv_fulltext_cooldown_seconds: float = Field(
+        default=600.0, ge=0.0, le=3600.0, allow_inf_nan=False,
+    )
     heartbeat_interval_minutes: int = Field(default=360, ge=1)
 
     # Hybrid retrieval (Stage 4)
@@ -140,6 +145,7 @@ class Settings(BaseSettings):
     # Collector settings
     github_token: str = ""
     http_timeout_seconds: float = Field(default=20.0, gt=0, allow_inf_nan=False)
+    outbound_proxy_url: str = Field(default="", repr=False)
     max_concurrent_collectors: int = 4
     collect_max_age_days: int = Field(default=30, ge=0)
 

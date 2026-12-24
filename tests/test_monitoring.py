@@ -46,6 +46,7 @@ def settings(tmp_path):
         onebot_ws_url="",
         llm_proxy_url="",
         image_gen_proxy_url="",
+        outbound_proxy_url="",
         heartbeat_interval_minutes=60,
         generated_artifact_max_files=4,
         generated_artifact_max_total_mb=4,
@@ -916,11 +917,14 @@ async def test_probe_configured_endpoints(db, settings, diagnostic_inputs):
             credential = uuid4().hex
             settings.llm_proxy_url = f"http://userinfo:{credential}@localhost:{port}/path?query=yes"
             settings.image_gen_proxy_url = f"socks5://localhost:{closed_port}"
+            settings.outbound_proxy_url = f" http://localhost:{port} "
             settings.onebot_ws_url = "not a URL"
             probes = await probe_configured_endpoints(settings, timeout=2)
-    online, offline, invalid = probes
+    online, offline, outbound, invalid = probes
     assert online["ok"] and online["latency_ms"] >= 0 and online["error"] is None
     assert online["target_masked"] == f"http://localhost:{port}"
+    assert outbound["name"] == "outbound_proxy"
+    assert outbound["ok"] and outbound["target_masked"] == online["target_masked"]
     assert all(
         value not in json.dumps(probes) for value in (credential, "userinfo", "path", "query")
     )

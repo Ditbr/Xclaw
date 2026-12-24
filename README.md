@@ -2,19 +2,19 @@
 
 [![CI](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/Ditbr/Xclaw/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-1360%20passed-2ea44f)
+![Tests](https://img.shields.io/badge/tests-1699%20passed-2ea44f)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 Xclaw 是一个**本地优先（Local-First）**的 Python AI Agent 系统：将定时采集的技术情报自动沉淀为可检索知识库，提供多通道机器人助手（飞书、QQ 官方机器人 v2、个人 QQ / OneBot v11 与交互式 CLI），并内置零外部依赖的生产级可观测看板、白名单自愈闭环与可复现的三轨评测体系。
 
 ## 核心能力
 
-- **主动情报漏斗与成本可控精读**：心跳引擎按 **L0 语义去重 → L1 兴趣画像评分 → L2 流式结构化精读** 持续处理 RSS/Atom（5 MiB 有界流式读取与防解压炸弹）、arXiv 与 GitHub Releases，支持断点自动续跑（`FIX-039`）、瞬时退避重试（`FIX-040`）、L1/L2 可配并发、高分 arXiv 论文按需正文增强（`arxiv.org/html` → `ar5iv` → 有界 PDF）以及带输入预算控制的跨笔记趋势周报（`weekly`）。
+- **主动情报漏斗与成本可控精读**：心跳引擎按 **L0 语义去重 → L1 兴趣画像评分 → L2 流式结构化精读** 持续处理 RSS/Atom（5 MiB 有界流式读取与防解压炸弹）、arXiv 与 GitHub Releases，支持断点自动续跑（`FIX-039`）、瞬时退避重试（`FIX-040`）、L1/L2 可配并发、高分 arXiv 论文按需正文增强（`arxiv.org/html` → `ar5iv` → 有界 PDF，内置按主机独立熔断/冷却、独立请求超时、`404` 与瞬时错误分级日志及显式外网代理透传，`FIX-058`）以及带输入预算控制的跨笔记趋势周报（`weekly`）。
 - **本地知识库与 Agentic 多跳 RAG**：Obsidian 兼容 Markdown Vault 与 SQLite WAL（FTS5 BM25 + `sqlite-vec` 向量索引）共享文档 ID，采用 RRF 融合 + 时间衰减 + 反馈加权检索，驱动有界多跳 RAG 与自动引用校验修复。
-- **单进程多通道异步运行时与并发加固**：无外部 Agent 框架，手写 `asyncio` `AgentLoop` 统一支撑飞书 WebSocket、QQ 官方 WebSocket v2、OneBot v11（`casual` / `full` 模式）与 CLI 对话；支持 `xclaw serve-all` 单进程三通道共享事件循环、共享 `EmbeddingProvider` 与 `ModelRouter` 连接池、全局对话并发信号量（`XCLAW_CHAT_CONCURRENCY`）、可配 I/O 线程池（`XCLAW_BOT_THREAD_POOL_WORKERS`）、全通道入站任务上限背压（`128`）、流式工具聚合、长结果折叠分页、跨会话用户记忆（`user_memories`）、MCP stdio 动态工具发现与管理员白名单权限隔离（含入库操作门禁）。
-- **多模态入库、内容生成与实时研究**：支持公网 URL / arXiv / GitHub 逐跳 DNS 固定防 SSRF 抓取入库、PDF（含视觉 OCR 兜底）、Office（`.docx`/`.pptx`/`.xlsx` 纯 Python 防压缩炸弹解析）与文本文件去重入库；内置流式视觉问答、AI 生图/改图（`generate_image` / `edit_image`）、原生多格式文件导出（`.pdf`/`.docx`/`.xlsx`/`.pptx`/`.md`/`.csv`/`.json`）、OneBot 实时群成员查询（`get_group_members`，60s 缓存与当前群隔离）及多源联网检索（Tavily 多 Key 轮询 → Bocha → 零 Key arXiv/GitHub/HN 兜底）。
-- **零依赖离线看板、移动端原生体验与异地加密灾备**：100% 离线单文件浅色控制台（[index.html](src/xclaw/observability/index.html)，零外链、零 `innerHTML`、SHA-256 严格脚本 CSP），集成无锁原子 JSON 运行态快照、`/proc` + cgroup 硬件环形图与支持全量采样点滑动查看的平滑趋势图、**28 项自动健康检查**（0–100 评分、实时对话 / 后台流水线 / 周报批处理延迟三维度拆分、详情下钻抽屉）、**白名单自愈与三机器人实时控制/白名单/限额面板**、**Scheduled Jobs 日程归属筛选与二级详情管理**、全量 GZip + 首页 `ETag`/`304` + 纯内存 SWR 切页加速、移动端 52px 单行顶栏与底部 5 Tab 导航、PushPlus 故障/告警/恢复通知，以及在线 WAL 热备 + **AES-256-CBC（PBKDF2-SHA256）孤儿分支异地加密同步**。
-- **Android 原生客户端（内嵌 Go `tsnet` 免系统 VPN + 远程 NapCat 登录 + 加载动效 + 自更新）**：独立轻量 Android 壳（[mobile/android/](mobile/android/README.md)）进程内嵌最新 **Tailscale `v1.106.6`（`Go 1.27.5`）** 用户态 WireGuard 节点，无需手机单独开启 Tailscale App 且不占用 Android 系统 VPN 槽位（可与其他代理 App 共存）；配备原生 Canvas 双轨道呼吸启动与会话加载动效、本地回环一次性票据 Cookie 隔离、Android Keystore 加密托管 Dashboard Token、生物识别锁、实体/手势返回键逐级联动；内置独立回环代理的 **远程 NapCat WebUI 移动端适配入口**（同源会话引导、一键填 Token、一键保存带白边高清二维码到相册、日志页窄屏换行适配）；并由 GitHub Actions 使用固定正式密钥自动签名构建 16 KiB 页对齐 ARM64 Release APK，发布滚动 `android-latest` Release 清单，支持 **App 内 HTTPS + SHA-256 校验覆盖自更新**。
+- **单进程多通道异步运行时与插件化扩展**：无外部 Agent 框架，手写 `asyncio` `AgentLoop` 统一支撑飞书 WebSocket（默认轻量级传输层 `XCLAW_FEISHU_TRANSPORT=lite`，零 `lark_oapi` 导入，显著压降内存，`FIX-051`）、QQ 官方 WebSocket v2、OneBot v11（`casual` / `full` 模式与 6 项扩展点的通用外部插件架构 `XCLAW_ONEBOT_PLUGIN_PATHS`，`FIX-052`）与 CLI 对话；支持 `xclaw serve-all` 单进程三通道共享事件循环、共享 `EmbeddingProvider` 与 `ModelRouter` 连接池、全局对话并发信号量（`XCLAW_CHAT_CONCURRENCY`）、可配 I/O 线程池（`XCLAW_BOT_THREAD_POOL_WORKERS`）、全通道入站任务上限背压（`128`）、QQ 群/私聊 `/help` 全局与单用户三态开关、自然语言命令工具（群改名/清上下文/帮助/群成员）、管理员私聊管理群规则与群任务、跨会话用户记忆（`user_memories`）、MCP stdio 动态工具发现与管理员白名单权限隔离。
+- **多模态入库、内容生成与实时研究**：支持公网 URL / arXiv / GitHub 逐跳防 SSRF 抓取入库（直连模式逐跳 DNS 固定，配置 `XCLAW_OUTBOUND_PROXY_URL` 时支持可信外网代理并仍逐跳拦截内网/回环/私网字面量与本地主机名）、PDF（含视觉 OCR 兜底）、Office（`.docx`/`.pptx`/`.xlsx` 纯 Python 防压缩炸弹解析）与文本文件去重入库；内置流式视觉问答、AI 生图/改图（`generate_image` / `edit_image`）、原生多格式文件导出（`.pdf`/`.docx`/`.xlsx`/`.pptx`/`.md`/`.csv`/`.json`）、OneBot 实时群成员查询（`get_group_members`，60s 缓存与当前群隔离）及多源联网检索（Tavily 多 Key 轮询 → Bocha → 零 Key arXiv/GitHub/HN 兜底）。
+- **零依赖离线看板（Signal OS + 经典双路由）与异地加密灾备**：100% 离线单文件控制台，默认提供全新 **Signal OS 浅色/深色双主题界面**（[index.html](src/xclaw/observability/index.html)，配备「极简螯影」品牌标志与按需展开极简表单）并在 `/classic` 完整保留经典原版（[index_classic.html](src/xclaw/observability/index_classic.html)，独立按路由 SHA-256 CSP、零外链、零 `innerHTML`）；集成无锁原子 JSON 运行态快照、`/proc` + cgroup 硬件环形图与全量采样滑动趋势图、**28 项自动健康检查**（含 `outbound_proxy` 端点探活、三维度延迟拆分与详情下钻）、**三机器人实时控制与按群/按个人二级细粒度权限工作台**（屏蔽/四项三态能力/独立配额/跨群规则）、**三段式 Web 版 NapCatQQ 管理**（Token/2FA、快速/自动登录、二维码下载、按需 SSE/历史日志）、**免 VPN Android APK 更新中继**、Scheduled Jobs 归属与编辑、全量 GZip + ETag/304 + SWR 加速、PushPlus 告警/恢复闭环，以及在线 WAL 热备 + **AES-256-CBC（PBKDF2-SHA256）孤儿分支异地加密同步**。
+- **Android 原生客户端（`v0.1.15` · Signal OS 双主题 + 内嵌 Go `tsnet` + 原生 NapCatQQ + 免 VPN 自更新）**：独立轻量 Android 壳（[mobile/android/](mobile/android/README.md)）进程内嵌 **Tailscale `v1.106.6`（`Go 1.27.5`）** 用户态 WireGuard 节点（含 `GOGC=50` + 48 MiB 软上限与切后台内存回收），无需开启系统 VPN 且可与其他代理 App 共存；采用 **「极简螯影」自适应启动图标**（支持 Android 13+ Material You 单色主题层）与 Signal OS 浅/深色双主题（与看板主题实时联动，支持 `/` 与 `/classic` 自由切换）；配备 5 卡片极简设置页、多服务器配置档、生物识别超时重锁与 `FLAG_SECURE` 防截屏保护、WorkManager 私网后台系统告警推送、**Material 3 原生三段式 NapCatQQ（「状态 | 配置 | 日志」+ 一键跳转看板权限配置）**；并由 GitHub Actions 以永久固定密钥签名双轨发布至独立正式版 `v0.1.x` 与滚动通道 `android-latest`，支持 **App 内免 VPN 三级自动更新（私网看板中继 → 镜像 → GitHub）与结构化中文更新日志展示**。
 
 ## 可观测看板预览
 
@@ -96,11 +96,11 @@ flowchart LR
 
 ## 生产运行实测快照
 
-于 **2026 年 12 月 15 日** 采自单台连续稳定运行数周的阿里云 ECS 实例（`2 vCPU / 1.8 GiB RAM / 2.0 GiB Swap`，零公网暴露 Xclaw 端口，通过 Tailscale 私网 HTTPS 访问）：
+于 **2026 年 12 月下旬** 采自单台连续稳定运行数周的阿里云 ECS 实例（`2 vCPU / 1.8 GiB RAM / 2.0 GiB Swap`，零公网暴露 Xclaw 端口，通过 Tailscale 私网 HTTPS 访问）：
 
-- **轻量三容器拓扑**：通过 `xclaw serve-all --with-heartbeat` 将原 5 容器收敛为 **3 容器**（`dashboard`、单进程三通道 `bot-all`、轻量纯 Node `NapCat`），实测节省 `~120 MiB` 内存；宿主机可用内存 **`~645 MiB`**，CPU 1 分钟负载 **`0.22`**，28 项自动诊断持续巡检。
-- **知识库规模与索引完整度**：累计沉淀 **149 篇精读笔记**、**31 份每日简报与趋势周报**、**2,677 / 2,677 可检索分块全部向量化（100.0% 覆盖率）**，14 个信源 **0 条失败原始条目**。
-- **可靠性、成本与灾备**：累计处理 **1,450 条 LLM Trace**（**3.56M Tokens**，累计核算成本 **\$0.90 USD**）；配套每日 SQLite WAL 热备（保留 7 份）、`AES-256-CBC` 异地 Git 孤儿分支加密同步与 15 分钟 Obsidian Vault Git 自动同步。详见 [部署与运维指南](docs/deploy.md) 与 [deploy/](deploy/README.md)。
+- **轻量三容器拓扑与内存优化实测**：通过 `xclaw serve-all --with-heartbeat` + 默认轻量飞书传输层（`XCLAW_FEISHU_TRANSPORT=lite`）+ `MALLOC_ARENA_MAX=2` 收敛为 **3 容器**（`dashboard ~79 MiB`、单进程三通道 `bot-all ~134 MiB`、轻量纯 Node `NapCat ~281 MiB`），较优化前后端内存降幅超 50%；宿主机可用内存 **`~835 MiB`**，28 项自动诊断健康度 **`100 / 100`**。
+- **知识库规模与索引完整度**：累计沉淀 **285 篇归档文档**（**236 篇精读笔记** + **49 份每日简报与趋势周报**）、**4,300 个可检索分块**（`100%` 向量覆盖）、14 个信源 **0 条失败原始条目**。
+- **可靠性、成本与灾备**：累计处理 **2,296 条 LLM Trace**（**5.53M Tokens**，累计核算成本 **\$1.21 USD**）；配套每日 SQLite WAL 热备（保留 7 份）、`AES-256-CBC` 异地 Git 孤儿分支加密同步与 15 分钟 Obsidian Vault Git 自动同步。详见 [部署与运维指南](docs/deploy.md) 与 [deploy/](deploy/README.md)。
 
 ## 快速开始
 
@@ -193,7 +193,7 @@ uv run --no-sync xclaw eval rag --mode live --db data/xclaw.db --questions quest
 | 文档 | 内容说明 |
 | --- | --- |
 | [架构与演进计划](docs/plan.md) | 架构设计、ADR 决策、阶段里程碑与验收证据 |
-| [故障与修复记录](docs/fix.md) | 45 份生产与评测事故复盘（`FIX-001`–`FIX-045`） |
+| [故障与修复记录](docs/fix.md) | 58 份生产与评测事故复盘（`FIX-001`–`FIX-058`） |
 | [源码导读与学习指南](docs/learn.md) | 核心源码导览、工程亮点与高频排障案例 |
 | [评测基准报告](docs/benchmark.md) | 三轨评测方法、消融实验、指标定义与坏例分析 |
 | [部署与运维手册](docs/deploy.md) | Docker Compose、单机 ECS、Tailscale 远程访问、鉴权、加密异地灾备与日常巡检 |
@@ -203,8 +203,8 @@ uv run --no-sync xclaw eval rag --mode live --db data/xclaw.db --questions quest
 ## 开发与校验
 
 每次推送至 `main` 时，GitHub Actions 自动执行：
-- **CI（`.github/workflows/ci.yml`）**：Ruff 静态检查、前端离线安全门禁（`check-dashboard-frontend.py`）、全量离线单测（**1,360 passed**）与确定性三轨离线评测；
-- **Android APK（`.github/workflows/android-apk.yml`）**：当 `mobile/android/**` 变更或手动触发时，自动执行 Go 竞态单测、`gomobile bind` 编译 `xclawts.aar`、Gradle Kotlin 单测并上传 `xclaw-android-arm64.apk`。
+- **CI（`.github/workflows/ci.yml`）**：Ruff 静态检查、新版 `/` 与经典 `/classic` 双路由前端离线安全门禁（`check-dashboard-frontend.py`）、全量离线单测（**1,699 passed**）与确定性三轨离线评测；
+- **Android APK（`.github/workflows/android-apk.yml`）**：当 `mobile/android/**` 变更或手动触发时，自动执行 Go 竞态单测、`gomobile bind` 编译 `xclawts.aar`、Gradle Kotlin 单测（**90 passed**）、提取中文更新日志并双轨发布正式签名包至独立版本 `v0.1.x` 与滚动通道 `android-latest`。
 
 ```bash
 uv run ruff check src tests

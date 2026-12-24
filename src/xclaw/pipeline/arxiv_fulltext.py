@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from io import BytesIO
+from time import monotonic
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -21,6 +24,13 @@ _ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org", "ar5iv.labs.ar
 _ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-zA-Z][\w.-]*/\d{7})(?:v\d+)?", re.ASCII)
 _HTML_MAX_BYTES = 3 * 1024 * 1024
 _PDF_MAX_BYTES = 8 * 1024 * 1024
+_SOURCES = {
+    "arxiv_html": ("arxiv.org", "/html/{paper_id}", _HTML_MAX_BYTES),
+    "ar5iv_html": ("ar5iv.labs.arxiv.org", "/html/{paper_id}", _HTML_MAX_BYTES),
+    "arxiv_pdf": ("arxiv.org", "/pdf/{paper_id}.pdf", _PDF_MAX_BYTES),
+}
+_HTTP_ERROR = re.compile(r"Server returned HTTP ([1-5][0-9]{2})")
+_SIZE_ERROR = re.compile(r"Response exceeds the [0-9]+ MiB size limit")
 
 _END_SECTION = re.compile(
     r"^(?:\d+\.?\s*)?(?:references|bibliography|acknowledg(?:e)?ments?)\b", re.I
@@ -72,6 +82,78 @@ _HIDDEN_CLASSES = {
     "ltx_toc",
     "ltx_role_refnum",
 }
+
+
+@dataclass
+class _HostCircuit:
+    consecutive_failures: int = 0
+    open_until: float = float("-inf")
+
+
+@dataclass
+class _SourceStats:
+    attempted: int = 0
+    succeeded: int = 0
+    skipped_circuit_open: int = 0
+
+
+@dataclass
+class _FulltextState:
+    hosts: dict[str, _HostCircuit] = field(default_factory=dict)
+    sources: dict[str, _SourceStats] = field(
+        default_factory=lambda: {source: _SourceStats() for source in _SOURCES}
+    )
+    fallback_abstract: int = 0
+
+
+_state = _FulltextState()
+
+
+def reset_arxiv_fulltext_state() -> None:
+    """Clear process-local circuits and counters."""
+    global _state
+    _state = _FulltextState()
+
+
+def get_arxiv_fulltext_stats() -> dict[str, Any]:
+    """Return source attempt counts, abstract fallbacks, and currently open hosts."""
+    state = _state
+    now = monotonic()
+    return {
+        "attempted": sum(source.attempted for source in state.sources.values()),
+        "succeeded": sum(source.succeeded for source in state.sources.values()),
+        "skipped_circuit_open": sum(
+            source.skipped_circuit_open for source in state.sources.values()
+        ),
+        "fallback_abstract": state.fallback_abstract,
+        "by_source": {source: asdict(stats) for source, stats in state.sources.items()},
+        "open_hosts": sorted(
+            host for host, circuit in state.hosts.items() if circuit.open_until > now
+        ),
+    }
+
+
+def _failure_reason(error: Exception) -> tuple[str, bool]:
+    status = None
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+    elif isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        return "timeout", True
+    elif isinstance(error, httpx.HTTPError):
+        return "network_error", True
+    elif isinstance(error, IngestError):
+        message = str(error)
+        if match := _HTTP_ERROR.fullmatch(message):
+            status = int(match[1])
+        elif message == "URL fetch timed out":
+            return "timeout", True
+        elif message in {"Could not fetch the URL", "Could not resolve the URL hostname"}:
+            return "network_error", True
+        elif message == "arXiv response exceeds the size limit" or _SIZE_ERROR.fullmatch(message):
+            return "size_limit", False
+    if status is not None and 100 <= status <= 599:
+        return f"http_{status}", status == 429 or status >= 500
+    return "parse_error", False
 
 
 def extract_arxiv_id(item: RawItem) -> str | None:
@@ -225,7 +307,7 @@ def extract_arxiv_pdf_sections(
                     if size >= max_chars:
                         return _cap_text("\n".join(sections), max_chars)
     except Exception as error:
-        logger.warning("Could not parse arXiv PDF (%s)", type(error).__name__)
+        logger.warning("Could not parse arXiv PDF (%s: parse_error)", type(error).__name__)
         return ""
     return "\n".join(sections)
 
@@ -245,17 +327,23 @@ async def fetch_arxiv_fulltext(
     # Ingest uses synthesis to publish notes, so defer the import until a fetch is needed.
     from xclaw.pipeline.ingest import fetch_public_https_bytes
 
-    timeout = min(settings.http_timeout_seconds, 20.0)
+    timeout = min(settings.http_timeout_seconds, settings.arxiv_fulltext_timeout_seconds)
     max_chars = settings.arxiv_fulltext_max_chars
-    for url, source, max_bytes in (
-        (f"https://arxiv.org/html/{paper_id}", "arxiv_html", _HTML_MAX_BYTES),
-        (f"https://ar5iv.labs.arxiv.org/html/{paper_id}", "ar5iv_html", _HTML_MAX_BYTES),
-        (f"https://arxiv.org/pdf/{paper_id}.pdf", "arxiv_pdf", _PDF_MAX_BYTES),
-    ):
+    proxy_url = settings.outbound_proxy_url.strip()
+    proxy_options = {"proxy_url": proxy_url} if proxy_url else {}
+    state = _state
+    for source, (host, path, max_bytes) in _SOURCES.items():
+        circuit = state.hosts.setdefault(host, _HostCircuit())
+        source_stats = state.sources[source]
+        if circuit.open_until > monotonic():
+            source_stats.skipped_circuit_open += 1
+            continue
+        url = f"https://{host}{path.format(paper_id=paper_id)}"
+        source_stats.attempted += 1
         try:
             if client is None:
                 body = await fetch_public_https_bytes(
-                    url, timeout_seconds=timeout, max_bytes=max_bytes
+                    url, timeout_seconds=timeout, max_bytes=max_bytes, **proxy_options,
                 )
             else:
                 async with asyncio.timeout(timeout):
@@ -272,8 +360,33 @@ async def fetch_arxiv_fulltext(
                 text = extract_arxiv_html_sections(
                     body.decode("utf-8", "replace"), max_chars=max_chars
                 )
-            if len(text) >= 800:
-                return text, source
         except Exception as error:
-            logger.warning("Could not enrich paper via %s (%s)", source, type(error).__name__)
+            reason, transient = _failure_reason(error)
+            now = monotonic()
+            if circuit.open_until <= now:
+                if transient:
+                    circuit.consecutive_failures += 1
+                    cooldown = settings.arxiv_fulltext_cooldown_seconds
+                    if cooldown and (
+                        circuit.consecutive_failures >= settings.arxiv_fulltext_failure_threshold
+                    ):
+                        circuit.open_until = now + cooldown
+                        logger.warning("arXiv fulltext circuit opened for %s", host)
+                else:
+                    circuit.consecutive_failures = 0
+                missing_or_rejected = reason.startswith("http_") and not transient
+                level = logging.INFO if missing_or_rejected else logging.WARNING
+                logger.log(
+                    level, "Could not enrich paper via %s (%s: %s)",
+                    source, type(error).__name__, reason,
+                )
+            continue
+        if len(text) >= 800:
+            circuit.consecutive_failures = 0
+            circuit.open_until = float("-inf")
+            source_stats.succeeded += 1
+            return text, source
+        if circuit.open_until <= monotonic():
+            circuit.consecutive_failures = 0
+    state.fallback_abstract += 1
     return None

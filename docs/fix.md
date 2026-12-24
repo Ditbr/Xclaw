@@ -996,6 +996,25 @@
 
 ---
 
+### FIX-058: arXiv 正文增强熔断韧性升级与 SSRF 安全外网代理全链路透传
+* **状态**：`VERIFIED` | **优先级**：`P1` | **发现日期**：2026-12-24
+* **影响位置**：`src/xclaw/config.py`、`src/xclaw/pipeline/arxiv_fulltext.py`、`src/xclaw/pipeline/ingest.py`、`src/xclaw/collectors/rss.py`、`src/xclaw/collectors/registry.py`、`src/xclaw/observability/updates.py`、`src/xclaw/observability/diagnostics.py`、`.env.example`、`README.md`、`docs/deploy.md`
+* **现象与复现**：
+  * 阿里云 ECS 直连 `arxiv.org` / `ar5iv.labs.arxiv.org` 发生网络超时时，`fetch_arxiv_fulltext` 对每篇高分论文串行重试 `3 × 20s = 60s` 且无熔断，拖慢后台 L2 流水线；日志仅输出 `Could not enrich paper via ... (IngestError)`，无法区分正常的 `404`（论文暂无 HTML 版）与真实超时。
+  * 在部署侧配置外网代理（`HTTP_PROXY` / `HTTPS_PROXY`）后，出于 SSRF 防护设置 `trust_env=False` 的公网 URL 入库、自定义 RSS、arXiv 正文增强与 Android 更新中继仍绕过外网代理导致海外链接超时。
+* **根因分析**：
+  * `arxiv_fulltext.py` 缺乏按主机的瞬时失败计数与熔断冷却机制，且未将异常归一化为脱敏原因标签。
+  * `ingest.py` 与 `updates.py` 仅支持直连 `pin_dns=True` 或专属更新代理，缺少统一的显式外网代理开关与代理模式下的主机名/私网字面量逐跳 SSRF 校验。
+* **修复方案**：
+  1. **新增配置项**（`config.py`、`.env.example`）：增加 `XCLAW_OUTBOUND_PROXY_URL`（`repr=False`）、`XCLAW_ARXIV_FULLTEXT_TIMEOUT_SECONDS`（默认 `12.0s`）、`XCLAW_ARXIV_FULLTEXT_FAILURE_THRESHOLD`（默认 `3`）与 `XCLAW_ARXIV_FULLTEXT_COOLDOWN_SECONDS`（默认 `600.0s`）。
+  2. **arXiv 正文增强按主机熔断与分级日志**（`arxiv_fulltext.py`）：独立跟踪 `arxiv.org` 与 `ar5iv.labs.arxiv.org` 的连续瞬时故障（`timeout` / `network_error` / `http_429` / `http_5xx`），达到阈值进入冷却期直接跳过；将 `http_404` / `http_410` 等非瞬时状态降级为 `INFO` 且不触发熔断；所有日志仅输出固定脱敏原因标签而不泄露远端原始错误文本；新增 `get_arxiv_fulltext_stats()` 与 `reset_arxiv_fulltext_state()`。
+  3. **SSRF 安全的外网代理透传**（`ingest.py`、`rss.py`、`registry.py`、`updates.py`、`diagnostics.py`）：显式配置 `XCLAW_OUTBOUND_PROXY_URL` 时仍保持 `trust_env=False` 与 `follow_redirects=False`，逐跳拦截私网/回环/链路本地 IP 字面量（含八进制/十六进制/整数简写）、单标签容器名及 `.localhost`/`.local`/`.internal`/`.arpa` 后缀；`AndroidUpdateRelay` 将 `outbound_proxy_url` 作为兜底代理；看板 `diagnostics.py` 新增 `outbound_proxy` 端点探活。
+  4. **文档同步**（`README.md`、`docs/deploy.md`）：全面更新项目文档至 `v0.1.15` / `FIX-058` / Signal OS / `1,699 passed` 最新基线，并补充 `httpx` `NO_PROXY` 不支持 CIDR 的实测避坑说明。
+* **修复结果**：
+  * `uv run ruff check src tests .github/scripts/android-release-notes.py`、`check-dashboard-frontend.py`（新版与经典版）、`git diff --check` 与全量 `uv run pytest -q`（**`1,699 passed`**）全绿通过。
+
+---
+
 ## 4. 新增问题记录模板（复制使用）
 
 ```markdown

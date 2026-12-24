@@ -10,6 +10,7 @@ import re
 import socket
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -83,6 +84,8 @@ _MAX_REDIRECTS = 3
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _GITHUB_API = "https://api.github.com"
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.IGNORECASE | re.ASCII)
+_NUMERIC_HOST = re.compile(r"(?:[0-9]+|0x[0-9a-f]+)(?:\.(?:[0-9]+|0x[0-9a-f]+))*")
+_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
 _ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-zA-Z][\w.-]*/\d{7})(?:v\d+)?", re.ASCII)
 _HIDDEN_TAGS = {"script", "style", "noscript", "svg"}
 _BLOCK_TAGS = {
@@ -200,6 +203,37 @@ def validate_public_url(url: str, *, resolver: Resolver | None = None) -> str:
     return str(parsed)
 
 
+def _validate_proxy_target(url: str) -> httpx.URL:
+    target = _parse_url(url)
+    host = target.raw_host.decode("ascii").removesuffix(".").lower()
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        # Proxies may interpret shorthand, octal, and hexadecimal IPv4 as IP literals.
+        if _NUMERIC_HOST.fullmatch(host):
+            raise IngestError("URL must resolve only to public IP addresses") from None
+        if "." not in host or host.endswith(_INTERNAL_SUFFIXES):
+            raise IngestError("URL must use a public hostname") from None
+    else:
+        if not _is_public(literal):
+            raise IngestError("URL must resolve only to public IP addresses")
+    return target
+
+
+def _public_fetch_client(proxy_url: str) -> httpx.AsyncClient:
+    if proxy_url:
+        try:
+            proxy = httpx.URL(proxy_url)
+            if proxy.scheme not in {"http", "https", "socks5", "socks5h"} or not proxy.host:
+                raise ValueError
+        except (ValueError, httpx.InvalidURL):
+            raise IngestError("Invalid outbound proxy URL") from None
+    return httpx.AsyncClient(
+        **({"proxy": proxy_url} if proxy_url else {}),
+        follow_redirects=False, trust_env=False, limits=httpx.Limits(max_keepalive_connections=0),
+    )
+
+
 async def _fetch(
     url: str,
     *,
@@ -207,6 +241,7 @@ async def _fetch(
     timeout_seconds: float,
     resolver: Resolver | None,
     pin_dns: bool,
+    proxied: bool = False,
     headers: dict[str, str] | None = None,
     max_bytes: int = _MAX_BODY,
     https_only: bool = False,
@@ -218,11 +253,14 @@ async def _fetch(
             for hop in range(_MAX_REDIRECTS + 1):
                 if https_only and _parse_url(url).scheme != "https":
                     raise IngestError("URL must use HTTPS")
-                target, address = await asyncio.to_thread(_resolve_public_url, url, resolver)
+                if proxied:
+                    target, address = _validate_proxy_target(url), None
+                else:
+                    target, address = await asyncio.to_thread(_resolve_public_url, url, resolver)
                 request_url = target
                 hop_headers = request_headers.copy()
                 extensions = {}
-                if pin_dns:
+                if pin_dns and address is not None:
                     # Connect to the checked address while retaining HTTP Host and TLS verification.
                     request_url = target.copy_with(host=address)
                     hop_headers["Host"] = target.netloc.decode("ascii")
@@ -333,33 +371,33 @@ def _string(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-async def fetch_public_rss(url: str, *, timeout_seconds: float) -> bytes:
-    """Fetch a runtime RSS feed, validating and pinning each redirect target."""
-    async with httpx.AsyncClient(
-        trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)
-    ) as client:
+async def fetch_public_rss(url: str, *, timeout_seconds: float, proxy_url: str = "") -> bytes:
+    """Fetch a runtime RSS feed, validating each redirect target."""
+    proxy_url = proxy_url.strip()
+    async with _public_fetch_client(proxy_url) as client:
         _, response = await _fetch(
-            url, client=client, timeout_seconds=timeout_seconds, resolver=None, pin_dns=True
+            url, client=client, timeout_seconds=timeout_seconds, resolver=None,
+            pin_dns=not proxy_url, proxied=bool(proxy_url),
         )
         return response.content
 
 
 async def fetch_public_https_bytes(
     url: str, *, timeout_seconds: float, max_bytes: int, client: httpx.AsyncClient | None = None,
+    proxy_url: str = "",
 ) -> bytes:
-    """Fetch a bounded HTTPS resource, pinning DNS and validating each redirect."""
-    if client is None:
-        async with httpx.AsyncClient(
-            trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)
-        ) as direct_client:
-            return await fetch_public_https_bytes(
-                url, timeout_seconds=timeout_seconds, max_bytes=max_bytes, client=direct_client
-            )
-    _, response = await _fetch(
-        url, client=client, timeout_seconds=timeout_seconds, resolver=None, pin_dns=True,
-        max_bytes=max_bytes, https_only=True, headers={"Connection": "close"},
+    """Fetch a bounded HTTPS resource, validating each redirect."""
+    proxy_url = proxy_url.strip()
+    session = (
+        _public_fetch_client(proxy_url) if client is None or proxy_url else nullcontext(client)
     )
-    return response.content
+    async with session as fetch_client:
+        _, response = await _fetch(
+            url, client=fetch_client, timeout_seconds=timeout_seconds, resolver=None,
+            pin_dns=not proxy_url, proxied=bool(proxy_url), max_bytes=max_bytes, https_only=True,
+            headers={"Connection": "close"},
+        )
+        return response.content
 
 
 async def fetch_url_content(
@@ -373,10 +411,11 @@ async def fetch_url_content(
     parsed = _parse_url(url.strip())
     if client is not None:
         return await _extract(parsed, settings, client, resolver, pin_dns=False)
-    async with httpx.AsyncClient(
-        follow_redirects=False, trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)
-    ) as safe_client:
-        return await _extract(parsed, settings, safe_client, resolver, pin_dns=True)
+    proxy_url = settings.outbound_proxy_url.strip()
+    async with _public_fetch_client(proxy_url) as safe_client:
+        return await _extract(
+            parsed, settings, safe_client, resolver, pin_dns=not proxy_url, proxied=bool(proxy_url)
+        )
 
 
 async def _extract(
@@ -386,6 +425,7 @@ async def _extract(
     resolver: Resolver | None,
     *,
     pin_dns: bool,
+    proxied: bool = False,
 ) -> FetchedPage:
     async def fetch(target: str, **headers: str) -> tuple[str, httpx.Response]:
         return await _fetch(
@@ -394,10 +434,14 @@ async def _extract(
             timeout_seconds=settings.http_timeout_seconds,
             resolver=resolver,
             pin_dns=pin_dns,
+            proxied=proxied,
             headers=headers,
         )
 
     async def validate_source() -> None:
+        if proxied:
+            _validate_proxy_target(str(url))
+            return
         try:
             async with asyncio.timeout(settings.http_timeout_seconds):
                 await asyncio.to_thread(validate_public_url, str(url), resolver=resolver)

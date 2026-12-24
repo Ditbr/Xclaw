@@ -37,7 +37,9 @@ def create_default_registry(settings: Settings) -> CollectorRegistry:
     registry = CollectorRegistry()
     registry.register(SourceType.ARXIV, ArxivCollector())
     registry.register(SourceType.GITHUB_RELEASES, GitHubReleasesCollector(settings.github_token))
-    registry.register(SourceType.RSS, RSSCollector(timeout_seconds=settings.http_timeout_seconds))
+    registry.register(SourceType.RSS, RSSCollector(
+        timeout_seconds=settings.http_timeout_seconds, proxy_url=settings.outbound_proxy_url,
+    ))
     return registry
 
 

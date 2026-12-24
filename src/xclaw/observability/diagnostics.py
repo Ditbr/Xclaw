@@ -57,6 +57,7 @@ async def probe_configured_endpoints(
     urls = (
         ("llm_proxy", settings.llm_proxy_url),
         ("image_gen_proxy", settings.image_gen_proxy_url),
+        ("outbound_proxy", settings.outbound_proxy_url),
         ("onebot_ws", settings.onebot_ws_url),
     )
     return await asyncio.gather(*(probe(name, url.strip()) for name, url in urls if url.strip()))

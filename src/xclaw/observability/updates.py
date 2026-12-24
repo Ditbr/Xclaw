@@ -132,7 +132,9 @@ class AndroidUpdateRelay:
         self._manifest_url = settings.android_update_manifest_url
         self._mirrors = tuple(settings.android_update_mirrors)
         self._ttl = settings.android_update_cache_ttl_seconds
-        self._proxy = settings.android_update_proxy_url.strip()
+        self._proxy = (
+            settings.android_update_proxy_url.strip() or settings.outbound_proxy_url.strip()
+        )
         self._http_proxy = bool(
             self._proxy and httpx.URL(self._proxy).scheme in {"http", "https"}
         )

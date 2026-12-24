@@ -96,6 +96,31 @@ def test_update_settings(monkeypatch):
             Settings(_env_file=None, android_update_cache_ttl_seconds=invalid)
 
 
+@pytest.mark.parametrize(("relay_proxy", "outbound_proxy", "expected"), [
+    (" ", " http://outbound.example.test ", "http://outbound.example.test"),
+    (" https://relay.example.test ", "http://outbound.example.test", "https://relay.example.test"),
+    ("", " ", None),
+])
+async def test_update_relay_uses_outbound_proxy_fallback(
+    tmp_path, monkeypatch, relay_proxy, outbound_proxy, expected,
+):
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200)))
+
+    def create_client(*, proxy, trust_env, follow_redirects, **kwargs):
+        assert proxy == expected
+        assert trust_env is follow_redirects is False
+        return client
+
+    monkeypatch.setattr(updates.httpx, "AsyncClient", create_client)
+    relay = updates.AndroidUpdateRelay(Settings(
+        _env_file=None, data_dir=tmp_path, android_update_proxy_url=relay_proxy,
+        outbound_proxy_url=outbound_proxy,
+    ))
+    async with client:
+        assert relay._get_client() is client
+        assert relay._http_proxy is bool(expected)
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("version_code", 0),
     ("version_code", True),

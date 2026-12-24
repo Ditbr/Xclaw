@@ -79,7 +79,16 @@ def client_for(handler, **kwargs):
         "https://bad_host.test/",
     ],
 )
-def test_rejects_unsafe_urls(url):
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_rejects_unsafe_urls(url, proxied, settings, monkeypatch):
+    if proxied:
+        respond = AsyncMock(side_effect=AssertionError("unexpected fetch"))
+        monkeypatch.setattr(ingest, "_public_fetch_client", lambda _: client_for(respond))
+        settings.outbound_proxy_url = "http://proxy.example.test"
+        with pytest.raises(IngestError):
+            await fetch_url_content(url, settings=settings, resolver=public_dns)
+        respond.assert_not_awaited()
+        return
     with pytest.raises(IngestError):
         validate_public_url(url, resolver=public_dns)
 
@@ -151,8 +160,92 @@ async def test_owned_client_pins_public_address_and_preserves_tls_hostname(setti
     assert page.url == "https://example.test:8443/page"
 
 
+@pytest.mark.parametrize("host", [
+    "localhost", "napcat", "dashboard", "example.local", "example.internal",
+    "example.localhost", "example.arpa", "example.home.arpa", "example.INTERNAL.",
+    "127.1", "0177.1", "0x7f.0.0.1",
+])
+async def test_proxy_rejects_internal_hosts_on_cross_origin_redirect(settings, monkeypatch, host):
+    requested = []
+
+    def respond(request):
+        requested.append(str(request.url))
+        return httpx.Response(302, headers={"Location": f"https://{host}/"})
+
+    def reject_dns(*args, **kwargs):
+        pytest.fail("proxy mode resolved a target locally")
+
+    monkeypatch.setattr(ingest, "_public_fetch_client", lambda _: client_for(respond))
+    settings.outbound_proxy_url = "http://proxy.example.test"
+    with pytest.raises(IngestError, match=r"public (hostname|IP addresses)"):
+        await fetch_url_content("https://example.test", settings=settings, resolver=reject_dns)
+    assert requested == ["https://example.test"]
+
+
+@pytest.mark.parametrize("proxy_url", ["proxy.example.test", "ftp://proxy.example.test", "http://"])
+async def test_invalid_proxy_url(settings, proxy_url):
+    settings.outbound_proxy_url = proxy_url
+    with pytest.raises(IngestError, match="^Invalid outbound proxy URL$"):
+        await fetch_url_content("https://example.test", settings=settings)
+
+
+async def test_web_ingest_sends_request_to_local_http_proxy(settings):
+    requested = []
+
+    async def proxy(reader, writer):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            requested.append(headers.splitlines()[0])
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nProxied"
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(proxy, "localhost", 0, family=socket.AF_INET)
+    async with server:
+        settings.outbound_proxy_url = f"http://localhost:{server.sockets[0].getsockname()[1]}"
+        page = await fetch_url_content("http://example.test/article", settings=settings)
+    assert page.content == "Proxied"
+    assert requested == [b"GET http://example.test/article HTTP/1.1"]
+
+
+async def test_proxied_https_preserves_host_and_rejects_https_downgrade(monkeypatch):
+    client = httpx.AsyncClient
+    requested = []
+
+    def respond(request):
+        requested.append(str(request.url))
+        assert request.headers["Host"] == "example.test"
+        assert "sni_hostname" not in request.extensions
+        if request.url.path == "/downgrade":
+            return httpx.Response(302, headers={"Location": "http://other.example.test/"})
+        return httpx.Response(200, content=b"bytes")
+
+    def proxy_client(*, proxy, **kwargs):
+        assert proxy == "http://proxy.example.test"
+        assert kwargs["trust_env"] is kwargs["follow_redirects"] is False
+        return client(transport=httpx.MockTransport(respond), **kwargs)
+
+    def reject_dns(*args, **kwargs):
+        pytest.fail("proxy mode resolved a target locally")
+
+    monkeypatch.setattr(ingest.httpx, "AsyncClient", proxy_client)
+    monkeypatch.setattr(ingest.socket, "getaddrinfo", reject_dns)
+    options = dict(timeout_seconds=1, max_bytes=100, proxy_url="http://proxy.example.test")
+    assert await ingest.fetch_public_https_bytes("https://example.test/ok", **options) == b"bytes"
+    with pytest.raises(IngestError, match="URL must use HTTPS"):
+        await ingest.fetch_public_https_bytes("https://example.test/downgrade", **options)
+    assert requested == ["https://example.test/ok", "https://example.test/downgrade"]
+
+
 @pytest.mark.parametrize("private_redirect", [False, True])
-async def test_custom_rss_collection_checks_each_target(settings, monkeypatch, private_redirect):
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_custom_rss_collection_checks_each_target(
+    settings, monkeypatch, private_redirect, proxied,
+):
     db = Database(settings.db_path)
     db.init_schema()
     path = settings.data_dir / "sources.yaml"
@@ -162,6 +255,7 @@ async def test_custom_rss_collection_checks_each_target(settings, monkeypatch, p
     ))
     requests = []
     original_client = httpx.AsyncClient
+    settings.outbound_proxy_url = "http://proxy.example.test" if proxied else ""
 
     def respond(request):
         requests.append(request)
@@ -170,17 +264,23 @@ async def test_custom_rss_collection_checks_each_target(settings, monkeypatch, p
         feed = ATOM.replace("</entry>", '<link href="https://example.test/paper"/></entry>')
         return httpx.Response(200, text=feed)
 
-    def mock_client(**kwargs):
+    def mock_client(*, proxy=None, **kwargs):
+        if "trust_env" in kwargs:
+            assert (proxy or "") == settings.outbound_proxy_url
         return original_client(transport=httpx.MockTransport(respond), **kwargs)
 
-    monkeypatch.setattr(ingest.socket, "getaddrinfo", public_dns)
+    def resolve(host, port, *, type):
+        assert not proxied
+        return public_dns(host, port, type=type)
+
+    monkeypatch.setattr(ingest.socket, "getaddrinfo", resolve)
     monkeypatch.setattr(ingest.httpx, "AsyncClient", mock_client)
     [stats] = await run_collection(
         load_effective_sources(path, db), db, MarkdownVault(settings.vault_dir),
         create_default_registry(settings), write_vault=False,
     )
     [request] = requests
-    assert request.url.host == "93.184.216.34"
+    assert request.url.host == ("example.test" if proxied else "93.184.216.34")
     assert request.headers["host"] == "example.test"
     if private_redirect:
         assert "public IP" in stats.error

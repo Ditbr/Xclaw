@@ -25,8 +25,9 @@ def _child_text(elem: ET.Element, *names: str) -> str:
 class RSSCollector(BaseCollector):
     """Fetch and parse RSS 2.0 and Atom 1.0 feeds."""
 
-    def __init__(self, *, timeout_seconds: float = 20.0) -> None:
+    def __init__(self, *, timeout_seconds: float = 20.0, proxy_url: str = "") -> None:
         self._timeout_seconds = timeout_seconds
+        self._proxy_url = proxy_url
 
     async def fetch(
         self, source: SourceConfig, client: httpx.AsyncClient
@@ -39,7 +40,9 @@ class RSSCollector(BaseCollector):
         if source.public_url_only:
             from xclaw.pipeline.ingest import fetch_public_rss
 
-            body = await fetch_public_rss(feed_url, timeout_seconds=self._timeout_seconds)
+            body = await fetch_public_rss(
+                feed_url, timeout_seconds=self._timeout_seconds, proxy_url=self._proxy_url,
+            )
             return self._parse_feed(source.id, body, max_items=max_items)
 
         body = await fetch_bounded_bytes(

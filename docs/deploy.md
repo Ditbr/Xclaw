@@ -39,6 +39,9 @@ docker compose run --rm dashboard xclaw digest
 | `XCLAW_L2_CONCURRENCY` | `2` | 每次运行并行合成的 L2 聚类数上限（1–8）。 |
 | `XCLAW_ARXIV_FULLTEXT_ENABLED` | `true` | 为入选 arXiv 论文拉取正文分节，依次尝试 arXiv HTML、ar5iv HTML 以及（安装 `pypdf` 时）最多前 10 页 PDF；均不足时回退摘要。 |
 | `XCLAW_ARXIV_FULLTEXT_MAX_CHARS` | `16000` | 单篇论文抽取正文字符上限（2,000–40,000）。 |
+| `XCLAW_ARXIV_FULLTEXT_TIMEOUT_SECONDS` | `12.0` | 单次正文源拉取超时上限（秒，受 `XCLAW_HTTP_TIMEOUT_SECONDS` 封顶）。 |
+| `XCLAW_ARXIV_FULLTEXT_FAILURE_THRESHOLD` | `3` | 单主机（`arxiv.org` / `ar5iv.labs.arxiv.org` 各自独立）连续瞬时失败触发熔断的阈值；HTTP `404` 不计入熔断。 |
+| `XCLAW_ARXIV_FULLTEXT_COOLDOWN_SECONDS` | `600.0` | 熔断冷却时长（秒），冷却期内直接跳过该主机避免串行阻塞；设为 `0` 关闭熔断。 |
 
 ### 飞书机器人
 
@@ -46,6 +49,8 @@ docker compose run --rm dashboard xclaw digest
 
 | 可选 `.env` 变量 | 说明 |
 | --- | --- |
+| `XCLAW_FEISHU_TRANSPORT` | 飞书长连接传输层，默认 `lite`（轻量纯 Python 传输，零 `lark_oapi` 导入，显著降低内存占用）；如需回退官方 SDK 可设为 `sdk`。 |
+| `XCLAW_ONEBOT_PLUGIN_PATHS` | 可选的外部 OneBot 插件路径（逗号分隔 `.py` 文件或目录，如 `config/plugins`），支持存储初始化、别名回退、提示词/帮助注入、工具注册与消息拦截 6 项扩展点。 |
 | `XCLAW_TAVILY_API_KEY`、`XCLAW_BOCHA_API_KEY` | 开启通用联网搜索。依次优先调用 Tavily（支持逗号分隔多 Key 轮询容灾）、Bocha，最终回退至零 Key 的 arXiv、GitHub 与 Hacker News 搜索。 |
 | `XCLAW_FEISHU_REPLY_PREFIX` | 机器人回复文本与卡片的默认前缀；可在群内用 `/prefix <文本>` 动态覆盖，用 `/prefix clear` 恢复默认。 |
 | `XCLAW_FEISHU_ADMIN_OPEN_IDS` | 逗号分隔的飞书管理员 `open_id` 列表（例如 `ou_example1,ou_example2`）。非空时，仅列表内成员可执行绑定、采集、周报、画像/前缀修改、信源增删与入库操作；留空则对所有机器人用户开放。 |
@@ -161,14 +166,19 @@ location ^~ /api/ {
 
 若在 ECS 构建镜像时 PyPI 下载缓慢，可在 `.env` 中设置 `PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/` 后执行 `docker compose up -d --build`（会同时用于安装 `uv` 与 `uv sync` 依赖）；单次构建也可通过 `docker compose build --build-arg PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ dashboard` 传入。如改用其他镜像源，需确保其在 `simple/` 旁保留标准的 `packages/` 路径结构。
 
-若部分海外 HTTPS 信息源需要代理，请在 `.env` 中配置容器可达的代理地址，并将国内服务商列入 `NO_PROXY` 直连：
+若部分海外 HTTPS 信息源、公网链接入库或 arXiv 正文增强需要代理，请在 `.env` 中配置容器可达的代理地址，并将国内服务商及宿主机网桥 IP 列入 `NO_PROXY` 直连：
 
 ```dotenv
 HTTPS_PROXY=http://proxy.internal.example:3128
-NO_PROXY=localhost,127.0.0.1,feishu.cn,.feishu.cn,larksuite.com,.larksuite.com,api.deepseek.com,dashscope.aliyuncs.com,api.siliconflow.cn
+HTTP_PROXY=http://proxy.internal.example:3128
+NO_PROXY=localhost,127.0.0.1,::1,172.17.0.1,napcat,dashboard,host.docker.internal,feishu.cn,.feishu.cn,larksuite.com,.larksuite.com,api.deepseek.com,dashscope.aliyuncs.com,api.siliconflow.cn,.qq.com,.pushplus.plus,.gh-proxy.org,gitee.com
+# 可选：为强制隔离环境代理的模块（URL 入库、自定义 RSS、arXiv 正文增强及 Android 更新中继兜底）显式指定可信外网代理
+XCLAW_OUTBOUND_PROXY_URL=http://proxy.internal.example:3128
 ```
 
-请将实际使用的 L1/L2/Embedding 接口域名（以及飞书 SDK 分配的 WebSocket 主机名，如有需要）纳入 `NO_PROXY`；如有 HTTP 源需走代理，可同时设置 `HTTP_PROXY`。修改后重建对应容器并查看采集与机器人日志。上述环境变量作用于容器运行期，Docker 镜像拉取/构建代理需单独配置，详见 [HTTPX 代理环境变量文档](https://www.python-httpx.org/environment_variables/)。
+> **注意**：
+> 1. `HTTP_PROXY` / `HTTPS_PROXY` 适用于默认 `httpx` 客户端（常规采集器与联网搜索）；`httpx` 不解析 `NO_PROXY` 中的 CIDR 网段（如 `172.17.0.0/16`），内部地址请直接列出主机名或精确 IP（如 `172.17.0.1`、`napcat`、`host.docker.internal`）。
+> 2. 出于 SSRF 防护，公网 URL 入库、自定义 RSS、arXiv 正文增强与 Android 更新中继默认 `trust_env=False`（忽略环境代理）；如需走可信外网代理，请显式配置 `XCLAW_OUTBOUND_PROXY_URL`（仍会逐跳校验重定向与拦截私网/回环/本地主机名，并由看板 `outbound_proxy` 自动探活）。修改后重建对应容器并查看采集与机器人日志。上述环境变量作用于容器运行期，Docker 镜像拉取/构建代理需单独配置，详见 [HTTPX 代理环境变量文档](https://www.python-httpx.org/environment_variables/)。
 
 ## 备份与恢复 SQLite 与 Vault
 
