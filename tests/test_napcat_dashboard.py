@@ -733,11 +733,13 @@ def test_dashboard_read_and_write_authorization(workspace, upstream):
         "restart": None,
         "ob11/toggle": {"bucket": "websocketServers", "index": 1, "enabled": True},
         "config": {"file_log": True, "console_log_level": "error"},
+        "requests/1/handle": {"approve": True},
     }
     with dashboard(workspace, dashboard_enable_actions=False) as client:
         for path in (
             "overview",
             "contacts?kind=friends",
+            "requests?sync_doubt=true",
             "logs/list",
             "logs/content?id=safe",
             "logs/stream",
@@ -761,6 +763,141 @@ def test_dashboard_read_and_write_authorization(workspace, upstream):
         assert overview["authenticated"] and not overview["write_available"]
         assert overview["write_disabled_reason"]
         assert client.get("/api/actions").json()["recent_audit"] == []
+
+
+async def test_dashboard_onebot_requests_use_short_connections_and_audit(workspace):
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+
+    settings, db = workspace
+    settings.onebot_access_token = "fixture-onebot-bearer"
+    requests = []
+    short_connections = []
+    long_connected = asyncio.Event()
+    group_action_started = asyncio.Event()
+    finish_group_action = asyncio.Event()
+
+    async def upstream(socket):
+        if socket.request.path == "/long":
+            long_connected.set()
+            await socket.wait_closed()
+            return
+        short_connections.append(socket)
+        assert socket.request.headers["Authorization"] == "Bearer fixture-onebot-bearer"
+        request = json.loads(await socket.recv())
+        action, params = request["action"], request["params"]
+        requests.append((action, params))
+        data = None
+        if action == "get_doubt_friends_add_request":
+            data = [{"flag": "fixture-doubt", "uin": 10001, "nick": "Fixture", "msg": "留言"}]
+        elif action == "set_group_add_request":
+            group_action_started.set()
+            await finish_group_action.wait()
+        await socket.send(json.dumps({"post_type": "meta_event"}))
+        await socket.send(json.dumps({"echo": "other", "status": "ok", "retcode": 0}))
+        await socket.send(json.dumps({
+            "echo": request["echo"], "status": "ok", "retcode": 0, "data": data,
+        }))
+        await socket.wait_closed()
+
+    path = f"{API}/requests"
+    with db.connect() as conn:
+        conn.execute("DROP TABLE onebot_requests")
+    async with serve(upstream, "127.0.0.1", 0) as server:
+        settings.onebot_ws_url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        app = create_dashboard_app(settings, db, start_alert_monitor=False)
+        async with (
+            connect(settings.onebot_ws_url + "/long") as long_socket,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test",
+                headers={"Authorization": f"Bearer {settings.dashboard_token}"},
+            ) as client,
+        ):
+            await long_connected.wait()
+            assert (await client.get(path)).json() == {"requests": []}
+            synced = (await client.get(path, params={"sync_doubt": True})).json()
+            assert synced["doubt_synced"] is True
+            [doubt] = synced["requests"]
+            assert doubt["comment"] == "留言" and doubt["nickname"] == "Fixture"
+            assert set(doubt) == {
+                "id", "request_type", "sub_type", "user_id", "nickname", "group_id", "comment",
+                "flag", "status", "remark", "handled_by", "created_at", "handled_at",
+            }
+            rejected = await client.post(f"{path}/{doubt['id']}/handle", json={
+                "approve": False, "reason": "fixture-local-reason",
+            })
+            assert rejected.status_code == 200
+            handled = rejected.json()["request"]
+            assert handled["status"] == "rejected" and handled["handled_by"] == "dashboard"
+            assert handled["handled_at"] and handled["remark"] == "fixture-local-reason"
+            assert requests == [("get_doubt_friends_add_request", {"count": 50})]
+            assert (await client.get(path, params={"status": "rejected"})).json() == {
+                "requests": [handled],
+            }
+
+            [invite, friend] = db.insert_onebot_requests([
+                {"request_type": "group", "sub_type": "invite", "group_id": "12345",
+                 "user_id": "10002", "nickname": "", "comment": "", "flag": "fixture-group"},
+                {"request_type": "friend", "sub_type": "", "group_id": "",
+                 "user_id": "10003", "nickname": "", "comment": "", "flag": "fixture-friend"},
+            ])
+            invite_path = f"{path}/{invite['id']}/handle"
+            async with asyncio.timeout(5):
+                task = asyncio.create_task(client.post(invite_path, json={
+                    "approve": False, "reason": "fixture-group-reason",
+                }))
+                try:
+                    await group_action_started.wait()
+                    concurrent = await client.post(invite_path, json={"approve": True})
+                    assert concurrent.status_code == 409
+                finally:
+                    finish_group_action.set()
+                    result = await task
+                assert result.json()["request"]["status"] == "rejected"
+            assert requests[-1] == ("set_group_add_request", {
+                "flag": "fixture-group", "sub_type": "invite", "approve": False,
+                "reason": "fixture-group-reason",
+            })
+            missing = await client.post(f"{path}/99999/handle", json={"approve": True})
+            assert missing.status_code == 404
+            friend_path = f"{path}/{friend['id']}/handle"
+            assert (await client.post(friend_path, json={"approve": "true"})).status_code == 422
+            response = await client.post(friend_path, json={"approve": True, "remark": "Test"})
+            assert response.json()["request"]["status"] == "approved"
+            assert requests[-1] == ("set_friend_add_request", {
+                "flag": "fixture-friend", "approve": True, "remark": "Test",
+            })
+            assert len(short_connections) == 3
+            assert all(socket.close_code == 1000 for socket in short_connections)
+            assert long_socket.close_code is None
+
+    audit = (settings.data_dir / "runtime" / "dashboard_actions.jsonl").read_text()
+    entries = [json.loads(line) for line in audit.splitlines()]
+    assert [(entry["status"], entry["details"]) for entry in entries] == [
+        ("completed", {"request_id": doubt["id"], "approve": False}),
+        ("failed", {"request_id": invite["id"], "approve": True}),
+        ("completed", {"request_id": invite["id"], "approve": False}),
+        ("failed", {"request_id": 99999, "approve": True}),
+        ("completed", {"request_id": friend["id"], "approve": True}),
+    ]
+    assert "fixture-local-reason" not in audit and "fixture-onebot-bearer" not in audit
+
+
+def test_dashboard_onebot_sync_error_keeps_saved_requests(workspace):
+    _, db = workspace
+    [request] = db.insert_onebot_requests([{
+        "request_type": "friend", "sub_type": "", "group_id": "", "user_id": "10001",
+        "nickname": "", "comment": "fixture", "flag": "fixture-friend",
+    }])
+    with dashboard(workspace) as client:
+        response = client.get(f"{API}/requests", params={"sync_doubt": True})
+        assert response.status_code == 200
+        assert response.json()["doubt_synced"] is False
+        assert "XCLAW_ONEBOT_WS_URL" in response.json()["doubt_error"]
+        assert response.json()["requests"] == [request]
+        failed = client.post(f"{API}/requests/{request['id']}/handle", json={"approve": True})
+        assert failed.status_code == 502
+        assert db.get_onebot_request(request["id"]) == request
 
 
 async def test_concurrent_401s_share_renewal_with_reused_credential(workspace, monkeypatch):

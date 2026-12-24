@@ -144,6 +144,7 @@ def test_help_policy_precedence(chat_id, channel, group_id, toggle, allow_help):
     user = "67890"
     default = BotControlsPolicy.model_validate({})
     assert default.qq_group_help_enabled and default.qq_private_help_enabled
+    assert not default.controls_apply_to_admins and default.onebot_friend_auto_approve_keyword == ""
     assert default.is_help_allowed(chat_id, user)
     rule = (
         GroupUserRule(channel=channel, group_id=group_id, user_id=user, allow_help=allow_help)
@@ -163,3 +164,7 @@ def test_help_policy_precedence(chat_id, channel, group_id, toggle, allow_help):
             expected if allow_help is None else allow_help
         )
         assert policy.is_help_allowed(chat_id, user, is_admin=True)
+        enforced = policy.model_copy(update={"controls_apply_to_admins": True})
+        assert enforced.is_help_allowed(chat_id, user, is_admin=True) is (
+            expected if allow_help is None else allow_help
+        )

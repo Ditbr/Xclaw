@@ -1191,8 +1191,9 @@ async def test_private_user_permissions_live_and_admin_exempt(workspace, setting
     assert db.list_watch_jobs("onebot:private:67891")[0]["created_by"] == "67891"
 
 
+@pytest.mark.parametrize("apply_to_admins", [False, True])
 async def test_private_user_quota_overrides_and_media_reservations(
-    workspace, settings, monkeypatch,
+    workspace, settings, monkeypatch, apply_to_admins,
 ):
     db, _ = workspace
     messenger = MediaMessenger()
@@ -1210,7 +1211,8 @@ async def test_private_user_quota_overrides_and_media_reservations(
         return SimpleNamespace(text="done")
 
     monkeypatch.setattr(core.AgentLoop, "run", run)
-    save_bot_controls(db, BotControlsPolicy(
+    policy = BotControlsPolicy(
+        controls_apply_to_admins=apply_to_admins,
         media_admin_only=True, chat_rate_limit_per_hour=1, media_daily_limit=1,
         private_user_rules=[
             PrivateUserRule(
@@ -1218,7 +1220,8 @@ async def test_private_user_quota_overrides_and_media_reservations(
                 media_daily_limit=limit,
             ) for user, rate, limit in (("67890", 4, 2), ("67891", 1, 1), ("67892", 0, 0))
         ],
-    ))
+    )
+    save_bot_controls(db, policy)
 
     async def draw(message_id, sender="67890"):
         assert await service.handle_text_message(
@@ -1237,6 +1240,16 @@ async def test_private_user_quota_overrides_and_media_reservations(
     assert not (await draw("fourth"))["ok"]
     assert await draw("over-rate") is None
     assert "4 次/小时" in messenger.texts[-1][1]
-    for sender in ("67891", "67892"):
-        assert (await draw(f"{sender}-first", sender))["ok"]
-        assert (await draw(f"{sender}-second", sender))["ok"]
+    assert (await draw("admin-first", "67891"))["ok"]
+    admin_second = await draw("admin-second", "67891")
+    if apply_to_admins:
+        assert admin_second is None
+        assert "1 次/小时" in messenger.texts[-1][1]
+        rule = policy.private_user_rules[1]
+        policy.private_user_rules[1] = rule.model_copy(update={"chat_rate_limit_per_hour": 0})
+        save_bot_controls(db, policy)
+        assert not (await draw("admin-over-media", "67891"))["ok"]
+    else:
+        assert admin_second["ok"]
+    assert (await draw("unlimited-first", "67892"))["ok"]
+    assert (await draw("unlimited-second", "67892"))["ok"]

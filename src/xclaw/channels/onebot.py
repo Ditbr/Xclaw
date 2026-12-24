@@ -16,13 +16,10 @@ from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Se
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
-from inspect import signature
 from sqlite3 import Error as SQLiteError
 from threading import Lock, current_thread, main_thread
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -40,6 +37,18 @@ from xclaw.channels.core import (
 from xclaw.channels.feishu import _CHAT_MATH_PROMPT, FeishuBotService
 from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
 from xclaw.channels.onebot_plugins import OneBotPlugin, OneBotPluginContext, load_onebot_plugins
+from xclaw.channels.onebot_requests import (
+    OneBotRequestError,
+    handle_onebot_request,
+    sync_doubt_friend_requests,
+)
+from xclaw.channels.onebot_transport import (
+    OneBotActionError,
+    _action_result,
+    _direct_connect,
+    _websocket_url,
+    _wire_logger,
+)
 from xclaw.channels.qq import (
     _CONTEXT_LIMIT,
     _DOCUMENT_SUFFIXES,
@@ -120,16 +129,22 @@ _ONEBOT_CASUAL_HELP = (
     "可以日常聊天、生图、发图改图或用 /edit <要求>，也可以生成文件。\n"
     "/clear 清空记录。群聊支持「叫我 <昵称>」和「群成员名单」。"
 )
+_GROUP_RULE_COMMANDS = {"/grouprule", "/grule"}
+_GROUP_JOB_COMMANDS = {"/groupjob", "/gjob"}
+_REQUEST_COMMANDS = {"/friend", "/req"}
+_ADMIN_COMMANDS = _GROUP_RULE_COMMANDS | _GROUP_JOB_COMMANDS | _REQUEST_COMMANDS
+_REQUEST_HELP = (
+    "/friend list 查看待处理申请\n"
+    "/friend doubt 同步并查看可疑好友申请\n"
+    "/friend approve <编号> [备注]\n"
+    "/friend reject <编号> [原因]"
+)
+_REQUEST_LABELS = {"friend": "好友申请", "doubt_friend": "可疑好友申请", "group": "加群申请"}
 
 logger = logging.getLogger(__name__)
-_wire_logger = logging.Logger(f"{__name__}.wire", level=logging.CRITICAL + 1)
 
 TargetType = Literal["private", "group"]
 T = TypeVar("T")
-
-
-class OneBotActionError(RuntimeError):
-    """A OneBot transport or action failure with a credential-free diagnostic."""
 
 
 class GroupMembersArgs(BaseModel):
@@ -261,22 +276,6 @@ def _format_rule(rule: dict[str, Any]) -> str:
     return f"{identity} {rule['label']} {' '.join(values)}".strip()
 
 
-def _websocket_url(value: str) -> str:
-    url = value.strip()
-    try:
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme in {"ws", "wss"} and parsed.hostname and parsed.port != 0
-            and parsed.username is None and parsed.password is None
-            and "#" not in url and "\\" not in url
-            and not any(char.isspace() or ord(char) < 32 for char in url)
-        ):
-            return url
-    except ValueError:
-        pass
-    raise ValueError("XCLAW_ONEBOT_WS_URL must be a valid ws:// or wss:// WebSocket URL.")
-
-
 def _string(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
@@ -387,11 +386,7 @@ class OneBotActionClient:
                 response.exception()
             else:
                 response.cancel()
-        retcode = result.get("retcode")
-        if result.get("status") != "ok" or retcode not in (0, "0"):
-            code = f" (retcode {retcode})" if type(retcode) is int else ""
-            raise OneBotActionError(f"OneBot {action} failed{code}")
-        return result.get("data")
+        return _action_result(action, result)
 
     def run_sync(
         self, coroutine_factory: Callable[[], Coroutine[Any, Any, T]], *, timeout: float,
@@ -656,6 +651,15 @@ class OneBotAPIMessenger:
         if segments:
             id_key = "group_id" if target_type == "group" else "user_id"
             self._actions.call(f"send_{target_type}_msg", {id_key: target_id, "message": segments})
+
+    async def request(self, action: str, params: dict[str, Any]) -> Any:
+        return await self._actions.request(action, params)
+
+    async def send_private_text(self, user_id: int, text: str) -> None:
+        for chunk in split_qq_message(text):
+            await self.request("send_private_msg", {
+                "user_id": user_id, "message": [_text_segment(chunk)],
+            })
 
     def _send_text(
         self, target_type: TargetType, target_id: int, text: str, *,
@@ -1383,6 +1387,8 @@ class OneBotService:
         )
 
     async def handle_event(self, event: dict[str, Any]) -> bool:
+        if event.get("post_type") == "request":
+            return await self._handle_request_event(event)
         if event.get("post_type") != "message":
             return False
         policy = load_bot_controls(self._db)
@@ -1390,6 +1396,103 @@ class OneBotService:
         behavior = self._casual_behavior if casual else self._service._default_behavior
         with self._service.use_message_controls(policy, behavior):
             return await self._handle_message_event(event, policy, casual=casual)
+
+    @staticmethod
+    def _request_summary(request: dict[str, Any], *, comment_limit: int | None = None) -> str:
+        label = _REQUEST_LABELS[request["request_type"]]
+        if request["sub_type"] == "invite":
+            label = "入群邀请"
+        group = f" · 群 {request['group_id']}" if request["group_id"] else ""
+        comment = " ".join(request["comment"].split()) or "（无）"
+        if comment_limit is not None and len(comment) > comment_limit:
+            comment = comment[:comment_limit] + "…"
+        user = request["user_id"] or "未知"
+        return f"#{request['id']} {label} · QQ {user}{group}\n留言：{comment}"
+
+    async def _notify_request_admins(self, text: str) -> None:
+        async def notify(user_id: int) -> None:
+            try:
+                await self._messenger.send_private_text(user_id, text)
+            except OneBotActionError:
+                logger.warning("Could not send OneBot request notification to an administrator")
+
+        await asyncio.gather(*(
+            notify(user_id) for admin in self._settings.onebot_admin_user_id_set
+            if (user_id := _id(admin)) is not None
+        ))
+
+    async def _handle_request_event(self, event: dict[str, Any]) -> bool:
+        kind = event.get("request_type")
+        flag = event.get("flag")
+        user_id = _id(event.get("user_id"))
+        if kind not in ("friend", "group") or not isinstance(flag, str) or not flag or not user_id:
+            return False
+        sub_type = _string(event.get("sub_type"))
+        group_id = _id(event.get("group_id")) if kind == "group" else None
+        if kind == "group" and (group_id is None or sub_type not in {"invite", "add"}):
+            return False
+        comment = event.get("comment")
+        comment = comment if isinstance(comment, str) else ""
+        inserted = await asyncio.to_thread(self._db.insert_onebot_requests, [{
+            "request_type": kind, "sub_type": sub_type, "user_id": str(user_id),
+            "nickname": _string(event.get("nickname")), "group_id": str(group_id or ""),
+            "comment": comment, "flag": flag,
+        }])
+        if not inserted:
+            return False
+        request = inserted[0]
+        request_id = request["id"]
+        summary = self._request_summary(request)
+        notice = (
+            f"{summary}\n同意：/friend approve {request_id}\n拒绝：/friend reject {request_id}"
+        )
+        if kind == "friend":
+            policy = await asyncio.to_thread(load_bot_controls, self._db)
+            keyword = policy.onebot_friend_auto_approve_keyword
+            if keyword.strip() and keyword in comment:
+                try:
+                    await handle_onebot_request(
+                        self._db, self._messenger.request, request_id,
+                        approve=True, handled_by="auto",
+                    )
+                except (OneBotActionError, OneBotRequestError) as error:
+                    notice += f"\n自动审批失败：{error}"
+                except SQLiteError:
+                    logger.warning("Could not store OneBot automatic approval outcome")
+                    notice += "\n自动审批状态保存失败，请刷新申请列表。"
+                else:
+                    notice = f"已按验证暗号自动同意\n{summary}"
+        await self._notify_request_admins(notice)
+        return True
+
+    async def _request_command(self, argument: str, sender_id: str) -> str:
+        parts = argument.split(maxsplit=2)
+        command = parts[0].lower() if parts else "help"
+        if len(parts) == 1 and command in {"list", "doubt"}:
+            if command == "doubt":
+                await sync_doubt_friend_requests(self._db, self._messenger.request)
+            pending = await asyncio.to_thread(self._db.list_onebot_requests, status="pending")
+            if command == "doubt":
+                pending = [item for item in pending if item["request_type"] == "doubt_friend"]
+            if not pending:
+                return "暂无待处理的可疑好友申请。" if command == "doubt" else "暂无待处理申请。"
+            summaries = [self._request_summary(item, comment_limit=100) for item in pending[:50]]
+            notice = f"\n共 {len(pending)} 条，显示最近 50 条。" if len(pending) > 50 else ""
+            return "\n\n".join(summaries) + notice
+        if (
+            command not in {"approve", "reject"} or len(parts) < 2
+            or (request_id := _id(parts[1])) is None
+        ):
+            return _REQUEST_HELP
+        approve = command == "approve"
+        note = parts[2] if len(parts) == 3 else ""
+        updated = await handle_onebot_request(
+            self._db, self._messenger.request, request_id, approve=approve, handled_by=sender_id,
+            remark=note if approve else "", reason="" if approve else note,
+        )
+        if not approve and updated["request_type"] == "doubt_friend":
+            return f"已在本地标记可疑好友申请 #{request_id} 为拒绝。"
+        return f"已{'同意' if approve else '拒绝'}申请 #{request_id}。"
 
     async def _handle_plugin_message(
         self, *, chat_id: str, message_id: str, sender_open_id: str, sender_name: str,
@@ -1462,11 +1565,6 @@ class OneBotService:
             except SQLiteError:
                 logger.warning("Could not update OneBot group roster", exc_info=True)
         elif target_type == "private":
-            allowed = policy.onebot_allowed_users
-            if allowed is None:
-                allowed = self._settings.onebot_allowed_user_set
-            if allowed and sender_id not in allowed:
-                return False
             target_id, chat_id, group = user_id, f"{ONEBOT_PRIVATE_PREFIX}{user_id}", ""
         else:
             return False
@@ -1494,9 +1592,17 @@ class OneBotService:
             return False
 
         command_parts = text.split(maxsplit=1)
-        admin_command = bool(command_parts and command_parts[0].lower() in {
-            "/grouprule", "/grule", "/groupjob", "/gjob",
-        })
+        command = command_parts[0].lower() if command_parts else ""
+        admin_command = command in _ADMIN_COMMANDS
+        admin_operation = admin_command and target_type == "private" and self._is_onebot_admin(
+            sender_id,
+        )
+        if target_type == "private" and not admin_operation:
+            allowed = policy.onebot_allowed_users
+            if allowed is None:
+                allowed = self._settings.onebot_allowed_user_set
+            if allowed and sender_id not in allowed:
+                return False
         if group and not admin_command and (self_id is None or not any(
             kind == "at" and _id(data.get("qq")) == self_id for kind, data in parts
         )):
@@ -1509,33 +1615,45 @@ class OneBotService:
         )
         metadata = {"chat_id": chat_id, "message_id": message_id, "sender_open_id": sender_id}
         if admin_command:
-            command = command_parts[0].lower()
             argument = command_parts[1] if len(command_parts) > 1 else ""
             if self._service._mark_seen(message_id):
                 return False
             if self._service._reporter is not None:
                 self._service._reporter.record_message_received()
-            intercepted = await self._service.intercept_message(command=command, **metadata)
-            if intercepted is not None:
-                return intercepted
-            is_rule = command in {"/grouprule", "/grule"}
+            if not admin_operation:
+                intercepted = await self._service.intercept_message(command=command, **metadata)
+                if intercepted is not None:
+                    return intercepted
+            is_rule = command in _GROUP_RULE_COMMANDS
+            is_request = command in _REQUEST_COMMANDS
             if group:
-                reply = f"请私聊机器人执行群{'规则' if is_rule else '任务'}管理命令。"
-            elif not self._is_onebot_admin(sender_id):
+                subject = "申请" if is_request else ("群规则" if is_rule else "群任务")
+                reply = f"请私聊机器人执行{subject}管理命令。"
+            elif not admin_operation:
                 reply = "该操作仅限 QQ 小号管理员私聊执行。"
             else:
                 try:
-                    reply = (
-                        await self._group_rule_command(argument) if is_rule
-                        else await self._group_job_command(argument, sender_id)
-                    )
+                    if is_request:
+                        reply = await self._request_command(argument, sender_id)
+                    elif is_rule:
+                        reply = await self._group_rule_command(argument)
+                    else:
+                        reply = await self._group_job_command(argument, sender_id)
+                except (OneBotActionError, OneBotRequestError) as error:
+                    reply = f"申请操作失败：{error}"
                 except ToolError as error:
                     reply = str(error)
+                except SQLiteError:
+                    logger.warning("Could not access storage for OneBot admin command %s", command)
+                    reply = "暂时无法访问数据库，请稍后重试。"
                 except ValidationError as error:
                     details = "；".join(issue["msg"] for issue in error.errors(include_input=False))
                     reply = f"参数无效：{details}"
                 except ValueError:
-                    reply = f"参数无效。\n{_GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP}"
+                    help_text = _REQUEST_HELP if is_request else (
+                        _GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP
+                    )
+                    reply = f"参数无效。\n{help_text}"
             await self._service._send_text(message_id, reply)
             return True
         if not casual and "onebot" not in policy.paused_channels:
@@ -1611,7 +1729,7 @@ class OneBotWebSocketClient:
         except Exception as error:
             if self._reporter is not None:
                 self._reporter.record_error(error)
-            logger.exception("OneBot message processing failed")
+            logger.exception("OneBot event processing failed")
 
     async def _connect_once(self, connect: Callable[..., Any]) -> None:
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else None
@@ -1635,9 +1753,9 @@ class OneBotWebSocketClient:
                         continue
                     if "echo" in frame:
                         self._actions.accept_response(frame)
-                    elif frame.get("post_type") == "message":
+                    elif frame.get("post_type") in ("message", "request"):
                         if len(self._event_tasks) >= _MAX_EVENT_TASKS:
-                            logger.warning("Dropping OneBot message because event workers are busy")
+                            logger.warning("Dropping OneBot event because event workers are busy")
                             continue
                         task = asyncio.create_task(self._handle_event(frame))
                         self._event_tasks.add(task)
@@ -1694,19 +1812,6 @@ class OneBotWebSocketClient:
                     await self._service.drain()
             except TimeoutError:
                 logger.warning("OneBot shutdown timed out while draining messages")
-
-
-def _direct_connect() -> Callable[..., Any]:
-    from websockets.asyncio.client import connect
-
-    class DirectConnect(connect):
-        def process_redirect(self, error: Exception) -> Exception:
-            # Forward the Bearer token only to the configured endpoint.
-            return error
-
-    if "proxy" in signature(connect).parameters:
-        return partial(DirectConnect, proxy=None)
-    return DirectConnect
 
 
 async def _serve_onebot(

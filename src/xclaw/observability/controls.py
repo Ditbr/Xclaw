@@ -102,6 +102,8 @@ class BotControlsPolicy(BaseModel):
     qq_allowed_chats: list[str] | None = None
     qq_group_help_enabled: bool = True
     qq_private_help_enabled: bool = True
+    controls_apply_to_admins: bool = False
+    onebot_friend_auto_approve_keyword: str = Field(default="", repr=False)
     media_admin_only: bool = False
     chat_rate_limit_per_hour: int = Field(default=0, ge=0, le=500)
     media_daily_limit: int = Field(default=0, ge=0, le=100)
@@ -164,7 +166,7 @@ class BotControlsPolicy(BaseModel):
         )
 
     def is_help_allowed(self, chat_id: str, sender_open_id: str, *, is_admin: bool = False) -> bool:
-        if is_admin:
+        if is_admin and not self.controls_apply_to_admins:
             return True
         rule = self.find_user_rule(chat_id, sender_open_id)
         if rule is not None and rule.allow_help is not None:

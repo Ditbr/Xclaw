@@ -8,10 +8,12 @@ import re
 from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
 from html.parser import HTMLParser
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, TypeVar
 from uuid import uuid4
@@ -34,6 +36,14 @@ from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from xclaw.channels.onebot_requests import (
+    OneBotRequestConflict,
+    OneBotRequestError,
+    OneBotRequestNotFound,
+    handle_onebot_request,
+    sync_doubt_friend_requests,
+)
+from xclaw.channels.onebot_transport import OneBotActionError, request_onebot_action
 from xclaw.config import Settings
 from xclaw.models import DocumentTier
 from xclaw.observability import queries
@@ -73,10 +83,11 @@ from xclaw.observability.updates import (
     UpdateRelayConflictError,
     UpdateRelayUpstreamError,
 )
-from xclaw.storage.db import Database
+from xclaw.storage.db import Database, OneBotRequestStatus
 
 Limit = Annotated[int, Query(ge=1, le=500)]
 WatchJobID = Annotated[int, PathParam(ge=1)]
+OneBotRequestID = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
 _APK_MEDIA_TYPE = "application/vnd.android.package-archive"
 _UNCOMPRESSED_API_PATHS = {"/api/app-update/apk", "/api/napcat/logs/stream"}
 _UIN_PATTERN = r"[1-9][0-9]{4,19}"
@@ -217,6 +228,14 @@ class _NapCatConfig(BaseModel):
     console_log_level: Literal["debug", "info", "error"]
 
 
+class _NapCatRequestDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approve: bool = Field(strict=True)
+    remark: str = ""
+    reason: str = ""
+
+
 class _NapCatLogResponse(StreamingResponse):
     def __init__(self, frames: AsyncIterator[str], upstream: AsyncExitStack) -> None:
         self._upstream = upstream
@@ -269,6 +288,7 @@ def create_dashboard_app(
     update_relay = AndroidUpdateRelay(settings)
     napcat = NapCatClient(settings)
     napcat_audit = ActionAuditLog(settings.data_dir)
+    onebot_action = partial(request_onebot_action, settings)
 
     async def evaluate_for_alerts():
         probes = (
@@ -416,7 +436,9 @@ def create_dashboard_app(
 
     napcat_writes = APIRouter(prefix="/napcat", dependencies=[Depends(authorize_write)])
 
-    async def audit_napcat(action: str, label: str, operation: Awaitable[_T]) -> _T:
+    async def audit_napcat(
+        action: str, label: str, operation: Awaitable[_T], *, details: dict | None = None,
+    ) -> _T:
         status: Literal["completed", "failed"] = "failed"
         try:
             result = await operation
@@ -426,7 +448,7 @@ def create_dashboard_app(
         finally:
             await run_in_threadpool(
                 napcat_audit.append, f"napcat_{action}", uuid4().hex,
-                ActionOutcome(status, label, {}), label=label,
+                ActionOutcome(status, label, details or {}), label=label,
             )
 
     @api.get("/napcat/overview")
@@ -452,6 +474,41 @@ def create_dashboard_app(
     @api.get("/napcat/contacts")
     async def napcat_contacts(kind: Literal["friends", "groups"]):
         return {"kind": kind, "items": await napcat.contacts(kind)}
+
+    @api.get("/napcat/requests")
+    async def napcat_requests(status: OneBotRequestStatus = "pending", sync_doubt: bool = False):
+        sync_result = {}
+        if sync_doubt:
+            try:
+                await sync_doubt_friend_requests(Database(db.db_path), onebot_action)
+                sync_result = {"doubt_synced": True}
+            except (OneBotRequestError, OneBotActionError) as error:
+                sync_result = {"doubt_synced": False, "doubt_error": str(error)}
+            except SQLiteError:
+                sync_result = {"doubt_synced": False, "doubt_error": "无法保存可疑好友申请。"}
+        requests = await run_in_threadpool(db.list_onebot_requests, status=status)
+        return {"requests": requests, **sync_result}
+
+    @napcat_writes.post("/requests/{request_id}/handle")
+    async def napcat_handle_request(request_id: OneBotRequestID, body: _NapCatRequestDecision):
+        try:
+            request = await audit_napcat(
+                "handle_request", "处理 OneBot 申请",
+                handle_onebot_request(
+                    Database(db.db_path), onebot_action, request_id, approve=body.approve,
+                    handled_by="dashboard", remark=body.remark, reason=body.reason,
+                ),
+                details={"request_id": request_id, "approve": body.approve},
+            )
+        except OneBotRequestNotFound as error:
+            raise HTTPException(404, str(error)) from error
+        except OneBotRequestConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except OneBotActionError as error:
+            raise HTTPException(502, str(error)) from error
+        except SQLiteError as error:
+            raise HTTPException(503, "暂时无法访问申请数据库。") from error
+        return {"request": request}
 
     @napcat_writes.post("/qr/refresh")
     async def napcat_qr_refresh():

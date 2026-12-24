@@ -297,6 +297,22 @@ def test_overview_and_offline_shell(workspace):
     assert client.post("/api/overview").status_code == 405
 
 
+def test_signal_dashboard_admin_policy_and_onebot_requests(workspace):
+    page = TestClient(create_dashboard_app(*workspace)).get("/")
+    assert page.status_code == 200
+    for marker in (
+        'id="globalQuotaFields"',
+        "controls_apply_to_admins",
+        "onebot_friend_auto_approve_keyword",
+        "管理员也受策略限制",
+        'id="napRequests"',
+        "/api/napcat/requests?status=pending&sync_doubt=",
+        "/handle",
+        "可疑好友申请已同步",
+    ):
+        assert marker in page.text
+
+
 @pytest.mark.parametrize("ok", [True, False])
 def test_backup_diagnostics_includes_offsite_sync(workspace, ok):
     settings, _ = workspace

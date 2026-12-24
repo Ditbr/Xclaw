@@ -1113,10 +1113,15 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
     actions = onebot.OneBotActionClient(asyncio.get_running_loop(), timeout=2)
     service = Mock(handle_event=AsyncMock(), drain=AsyncMock())
     events_handled = asyncio.Event()
+    request_received = asyncio.Event()
     connections = []
     handler_errors = []
 
     async def handle_event(event):
+        if event.get("post_type") == "request":
+            assert event == {"post_type": "request", "flag": "test-request"}
+            request_received.set()
+            return
         assert event == message(42, "hello")
         result = await asyncio.to_thread(actions.call, "event_reply", {"value": 3})
         assert result == 3
@@ -1131,6 +1136,7 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
                 await websocket.send("malformed frame")
                 await websocket.send(json.dumps({"echo": [], "status": "ok"}))
                 await websocket.send(json.dumps({"post_type": "meta_event"}))
+                await websocket.send(json.dumps({"post_type": "request", "flag": "test-request"}))
                 await websocket.send(json.dumps(message(42, "hello")))
                 requests = [json.loads(await websocket.recv()) for _ in range(3)]
                 echoes = {UUID(hex=request["echo"]) for request in requests}
@@ -1162,6 +1168,7 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
             ))
             assert results == [1, 2]
             await events_handled.wait()
+            await request_received.wait()
             with pytest.raises(onebot.OneBotActionError, match="disconnected"):
                 await asyncio.to_thread(actions.call, "disconnect", {})
             while len(connections) < 2:
@@ -1172,9 +1179,113 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
             gateway_task.cancel()
             with suppress(asyncio.CancelledError):
                 await gateway_task
-    service.handle_event.assert_awaited_once()
+    assert service.handle_event.await_count == 2
     service.drain.assert_awaited_once()
     assert not handler_errors
+
+
+async def test_onebot_request_events_deduplicate_auto_approve_and_notify_admins(workspace, wire):
+    db, settings, _ = workspace
+    settings.onebot_admin_user_ids = "10001,10002"
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger, router=ScriptedRouter([]))
+    friend = {
+        "post_type": "request", "request_type": "friend", "user_id": 10003,
+        "flag": "friend-pending", "comment": "验证 fixture-key",
+    }
+    handled = await asyncio.gather(service.handle_event(friend), service.handle_event(friend))
+    assert sorted(handled) == [False, True]
+    [pending] = db.list_onebot_requests(status="pending")
+    assert pending["flag"] == "friend-pending" and pending["comment"] == friend["comment"]
+    assert {params["user_id"] for action, params in socket.requests} == {10001, 10002}
+    for reply in replies(socket):
+        assert f"#{pending['id']}" in reply and "10003" in reply and friend["comment"] in reply
+        assert f"/friend approve {pending['id']}" in reply
+        assert f"/friend reject {pending['id']}" in reply
+
+    save_bot_controls(db, BotControlsPolicy(onebot_friend_auto_approve_keyword="fixture-key"))
+    socket.requests.clear()
+    assert await service.handle_event({**friend, "flag": "auto"})
+    [approved] = db.list_onebot_requests(status="approved")
+    assert approved["handled_by"] == "auto" and approved["handled_at"]
+    assert socket.requests[0] == (
+        "set_friend_add_request", {"flag": "auto", "approve": True, "remark": ""},
+    )
+    assert len(replies(socket)) == 2 and all("自动同意" in reply for reply in replies(socket))
+
+    socket.failed_actions.add("set_friend_add_request")
+    assert await service.handle_event({**friend, "flag": "failed-auto"})
+    assert db.list_onebot_requests(status="pending")[0]["flag"] == "failed-auto"
+    assert all("自动审批失败" in reply for reply in replies(socket)[-2:])
+    group = {
+        **friend, "request_type": "group", "sub_type": "invite", "group_id": 12345,
+        "flag": "invite",
+    }
+    assert await service.handle_event(group)
+    assert not await service.handle_event(group)
+    assert db.list_onebot_requests(status="pending")[0]["sub_type"] == "invite"
+    assert all("群 12345" in reply for reply in replies(socket)[-2:])
+
+
+async def test_onebot_request_commands_and_restricting_admins(workspace, wire):
+    db, settings, _ = workspace
+    settings.onebot_admin_user_ids = "10001"
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger, router=ScriptedRouter([]))
+    counter = 0
+
+    async def command(text, *, user=10001, group=None):
+        nonlocal counter
+        counter += 1
+        assert await service.handle_event(message(counter, text, user=user, group=group))
+        return replies(socket)[-1]
+
+    policy = BotControlsPolicy(qq_private_help_enabled=False, media_admin_only=True)
+    save_bot_controls(db, policy)
+    assert "/clear" in await command("/help")
+    policy.controls_apply_to_admins = True
+    save_bot_controls(db, policy)
+    assert "关闭 /help" in await command("/help")
+    assert "仅限管理员" in await command("/edit fixture")
+    assert "仅限" in await command("/friend list", user=10002)
+    assert "请私聊" in await command("/friend list", group=12345)
+
+    policy.paused_channels = ["onebot"]
+    policy.onebot_allowed_users = ["10002"]
+    policy.private_user_rules = [PrivateUserRule(user_id="10001", muted=True)]
+    save_bot_controls(db, policy)
+    assert "/grouprule" in await command("/grouprule")
+    assert "/groupjob" in await command("/groupjob")
+    assert "暂无" in await command("/req list")
+
+    socket.respond = lambda action, _: [
+        {"flag": "doubt-a", "uin": 10003, "nick": "Fixture A", "reason": "留言甲"},
+        {"uid": "doubt-b", "user_id": "10004", "nickname": "Fixture B", "msg": "留言乙"},
+    ] if action == "get_doubt_friends_add_request" else {}
+    summary = await command("/friend doubt")
+    assert "留言甲" in summary and "留言乙" in summary
+    assert ("get_doubt_friends_add_request", {"count": 50}) in socket.requests
+    second, first = db.list_onebot_requests(status="pending")
+    assert (first["user_id"], first["nickname"]) == ("10003", "Fixture A")
+    assert (second["user_id"], second["flag"]) == ("10004", "doubt-b")
+    assert "本地标记" in await command(f"/req reject {first['id']} fixture reason")
+    rejected = db.get_onebot_request(first["id"])
+    assert rejected["status"] == "rejected" and rejected["remark"] == "fixture reason"
+    assert not any(action == "set_doubt_friends_add_request" for action, _ in socket.requests)
+
+    socket.failed_actions.add("set_doubt_friends_add_request")
+    assert "操作失败" in await command(f"/friend approve {second['id']}")
+    assert db.get_onebot_request(second["id"])["status"] == "pending"
+    socket.failed_actions.clear()
+    assert "已同意" in await command(f"/friend approve {second['id']} a note")
+    assert socket.requests[-2] == (
+        "set_doubt_friends_add_request", {"flag": "doubt-b", "approve": True},
+    )
+    handled = db.get_onebot_request(second["id"])
+    assert handled["handled_by"] == "10001" and handled["remark"] == "a note"
+    assert "已处理" in await command(f"/friend approve {second['id']}")
+    assert "暂无" in await command("/friend doubt")
+    assert "未找到" in await command("/friend reject 99999")
 
 
 async def test_action_timeout_clears_inflight_request():

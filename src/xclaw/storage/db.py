@@ -12,7 +12,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from math import fsum, hypot, isfinite
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from xclaw.models import (
     MANUAL_SOURCE_ID,
@@ -76,6 +76,40 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TEXT NOT NULL
 );
 """
+_ONEBOT_REQUESTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS onebot_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_type TEXT NOT NULL CHECK(request_type IN ('friend', 'doubt_friend', 'group')),
+    sub_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    nickname TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    comment TEXT NOT NULL,
+    flag TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+    remark TEXT NOT NULL DEFAULT '',
+    handled_by TEXT,
+    created_at TEXT NOT NULL,
+    handled_at TEXT,
+    claim_token TEXT,
+    claim_until TEXT
+);
+"""
+_ONEBOT_REQUEST_FIELDS = (
+    "id, request_type, sub_type, user_id, nickname, group_id, comment, flag, "
+    "status, remark, handled_by, created_at, handled_at"
+)
+OneBotRequestStatus = Literal["pending", "approved", "rejected"]
+
+
+class NewOneBotRequest(TypedDict):
+    request_type: Literal["friend", "doubt_friend", "group"]
+    sub_type: str
+    user_id: str
+    nickname: str
+    group_id: str
+    comment: str
+    flag: str
 
 
 def _load_sqlite_vec(conn: sqlite3.Connection) -> bool:
@@ -277,7 +311,7 @@ CREATE TABLE IF NOT EXISTS user_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope_key, id DESC);
 
-""" + _APP_SETTINGS_SCHEMA + """
+""" + _APP_SETTINGS_SCHEMA + _ONEBOT_REQUESTS_SCHEMA + """
 
 CREATE TABLE IF NOT EXISTS traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1948,6 +1982,95 @@ class Database:
                     _iso(datetime.fromisoformat(next_run_at)),
                     enabled, job_id, expected_next_run_at, expected_next_run_at,
                 ),
+            )
+
+    def insert_onebot_requests(
+        self, requests: Sequence[NewOneBotRequest],
+    ) -> list[dict[str, Any]]:
+        """Return only newly inserted requests, preserving previously handled requests."""
+        created_at = _iso(datetime.now(UTC))
+        inserted = []
+        with self.connect() as conn:
+            # A dashboard can sync requests against a database created by an older bot.
+            conn.execute(_ONEBOT_REQUESTS_SCHEMA)
+            for request in requests:
+                row = conn.execute(
+                    f"""
+                    INSERT INTO onebot_requests (
+                        request_type, sub_type, user_id, nickname, group_id, comment, flag,
+                        created_at
+                    ) VALUES (
+                        :request_type, :sub_type, :user_id, :nickname, :group_id, :comment, :flag,
+                        :created_at
+                    ) ON CONFLICT(flag) DO NOTHING RETURNING {_ONEBOT_REQUEST_FIELDS}
+                    """,
+                    {**request, "created_at": created_at},
+                ).fetchone()
+                if row is not None:
+                    inserted.append(dict(row))
+        return inserted
+
+    def list_onebot_requests(
+        self, *, status: OneBotRequestStatus | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = f"SELECT {_ONEBOT_REQUEST_FIELDS} FROM onebot_requests"
+        if status is not None:
+            sql += " WHERE status = ?"
+        with self.connect() as conn:
+            try:
+                rows = conn.execute(sql + " ORDER BY id DESC", () if status is None else (status,))
+            except sqlite3.OperationalError as error:
+                if str(error) != "no such table: onebot_requests":
+                    raise
+                return []
+            return [dict(row) for row in rows]
+
+    def get_onebot_request(self, request_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            try:
+                row = conn.execute(
+                    f"SELECT {_ONEBOT_REQUEST_FIELDS} FROM onebot_requests WHERE id = ?",
+                    (str(request_id),),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if str(error) != "no such table: onebot_requests":
+                    raise
+                return None
+            return dict(row) if row is not None else None
+
+    def claim_onebot_request(self, request_id: int, token: str) -> bool:
+        """Serialize bot and dashboard decisions without holding a DB lock during a WS call."""
+        now = datetime.now(UTC)
+        with self.connect() as conn:
+            return conn.execute(
+                """UPDATE onebot_requests SET claim_token = ?, claim_until = ?
+                   WHERE id = ? AND status = 'pending' AND (claim_until IS NULL OR claim_until < ?)
+                """,
+                (token, _iso(now + timedelta(minutes=2)), request_id, _iso(now)),
+            ).rowcount == 1
+
+    def update_onebot_request_status(
+        self, request_id: int, *, claim_token: str, status: Literal["approved", "rejected"],
+        remark: str, handled_by: str,
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                f"""UPDATE onebot_requests
+                    SET status = ?, remark = ?, handled_by = ?, handled_at = ?,
+                        claim_token = NULL, claim_until = NULL
+                    WHERE id = ? AND status = 'pending' AND claim_token = ?
+                    RETURNING {_ONEBOT_REQUEST_FIELDS}
+                """,
+                (status, remark, handled_by, _iso(datetime.now(UTC)), request_id, claim_token),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def release_onebot_request(self, request_id: int, token: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE onebot_requests SET claim_token = NULL, claim_until = NULL
+                   WHERE id = ? AND claim_token = ?""",
+                (request_id, token),
             )
 
     def get_app_setting(self, key: str) -> str | None:

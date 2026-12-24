@@ -1089,19 +1089,22 @@ class AssistantService:
             allowed = self._settings.admin_open_id_set
         return not allowed or open_id.strip() in allowed
 
-    def _is_controls_admin(self, open_id: str) -> bool:
-        """Grant dashboard policy exemptions only to explicitly configured administrators."""
+    def _is_configured_admin(self, open_id: str) -> bool:
+        """Identify administrators explicitly configured for this channel."""
         allowed = self._admin_open_ids
         if allowed is None:
             allowed = self._settings.admin_open_id_set
         return open_id.strip() in allowed
+
+    def _is_controls_exempt(self, open_id: str, policy: BotControlsPolicy) -> bool:
+        return not policy.controls_apply_to_admins and self._is_configured_admin(open_id)
 
     def is_help_allowed(
         self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy | None = None,
     ) -> bool:
         policy = policy if policy is not None else self._current_policy()
         return policy.is_help_allowed(
-            chat_id, sender_open_id, is_admin=self._is_controls_admin(sender_open_id),
+            chat_id, sender_open_id, is_admin=self._is_configured_admin(sender_open_id),
         )
 
     @staticmethod
@@ -1154,7 +1157,7 @@ class AssistantService:
     def _is_media_allowed(
         self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
     ) -> bool:
-        if self._is_controls_admin(sender_open_id):
+        if self._is_controls_exempt(sender_open_id, policy):
             return True
         rule = policy.find_user_rule(chat_id, sender_open_id)
         if rule is not None and rule.allow_media is not None:
@@ -1182,9 +1185,9 @@ class AssistantService:
     ) -> bool | None:
         policy = policy if policy is not None else self._current_policy()
         channel = classify_channel(chat_id)
-        admin = self._is_controls_admin(sender_open_id)
+        admin = self._is_configured_admin(sender_open_id)
         rule = policy.find_user_rule(chat_id, sender_open_id)
-        if rule is not None and rule.muted and not admin:
+        if rule is not None and rule.muted and not self._is_controls_exempt(sender_open_id, policy):
             return False
         if channel in policy.paused_channels:
             if not admin:
@@ -1194,7 +1197,13 @@ class AssistantService:
             else:
                 await self._send_text(message_id, _PAUSED_MESSAGE)
                 if command == "/help":
-                    await self._reply_help(message_id)
+                    if self.is_help_allowed(chat_id, sender_open_id, policy):
+                        await self._reply_help(message_id)
+                    else:
+                        await self._send_text(
+                            message_id,
+                            self._help_disabled_message(chat_id, sender_open_id, policy),
+                        )
             return True
         allowed = {"feishu": policy.feishu_allowed_chats, "qq": policy.qq_allowed_chats}
         if (chats := allowed.get(channel)) and chat_id not in chats and not admin:
@@ -1217,7 +1226,7 @@ class AssistantService:
     async def _chat_rate_allowed(
         self, chat_id: str, message_id: str, sender_open_id: str, policy: BotControlsPolicy,
     ) -> bool:
-        if self._is_controls_admin(sender_open_id):
+        if self._is_controls_exempt(sender_open_id, policy):
             return True
         rule = policy.find_user_rule(chat_id, sender_open_id)
         override = rule.chat_rate_limit_per_hour if rule is not None else None
@@ -1237,7 +1246,7 @@ class AssistantService:
     def _daily_media_attempt(
         self, chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
     ) -> AbstractContextManager[None]:
-        if self._is_controls_admin(sender_open_id):
+        if self._is_controls_exempt(sender_open_id, policy):
             return nullcontext()
         rule = policy.find_user_rule(chat_id, sender_open_id)
         override = rule.media_daily_limit if rule is not None else None
@@ -1611,7 +1620,7 @@ class AssistantService:
         if intercepted is not None:
             return intercepted
         rule = (
-            None if self._is_controls_admin(sender_open_id)
+            None if self._is_controls_exempt(sender_open_id, policy)
             else policy.find_user_rule(chat_id, sender_open_id)
         )
         if cmd in _JOB_COMMANDS and rule is not None and rule.allow_watchlist is False:
@@ -2320,7 +2329,7 @@ class AssistantService:
         policy = self._current_policy()
         behavior = self._behavior
         rule = (
-            None if self._is_controls_admin(sender_open_id)
+            None if self._is_controls_exempt(sender_open_id, policy)
             else policy.find_user_rule(chat_id, sender_open_id)
         )
         web_allowed = behavior.enable_web_tools and (

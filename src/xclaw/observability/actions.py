@@ -487,6 +487,7 @@ def persist_bot_controls(
             "changed_fields": changed,
             "paused_channel_count": len(after["paused_channels"]),
             "onebot_mode_overridden": after["onebot_mode_override"] is not None,
+            "controls_apply_to_admins": after["controls_apply_to_admins"],
             "media_admin_only": after["media_admin_only"],
             "qq_group_help_enabled": after["qq_group_help_enabled"],
             "qq_private_help_enabled": after["qq_private_help_enabled"],

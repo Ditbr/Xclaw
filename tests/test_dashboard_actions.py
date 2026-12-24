@@ -149,6 +149,7 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
     settings.onebot_allowed_groups = "98765432101"
     settings.onebot_allowed_users = "87654321987"
     group, user = "1234554321", "2234554321"
+    keyword = "fixture-auto-approve-keyword"
     with dashboard(settings, db) as client:
         response = client.get("/api/bot-controls").json()
         assert response["available"] and response["disabled_reason"] is None
@@ -168,6 +169,7 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
             "paused_channels": ["onebot", "feishu", "onebot"],
             "media_admin_only": True, "media_daily_limit": 4,
             "qq_group_help_enabled": False, "qq_private_help_enabled": False,
+            "controls_apply_to_admins": True, "onebot_friend_auto_approve_keyword": keyword,
         })
         assert put.status_code == 200 and put.json()["ok"]
         assert put.json()["effective"]["onebot_allowed_groups"] == [group]
@@ -176,6 +178,8 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
         assert load_bot_controls(db).media_daily_limit == 4
         assert not put.json()["effective"]["qq_group_help_enabled"]
         assert not put.json()["effective"]["qq_private_help_enabled"]
+        assert put.json()["effective"]["controls_apply_to_admins"] is True
+        assert put.json()["controls"]["onebot_friend_auto_approve_keyword"] == keyword
 
         onebot = "/api/bot-controls/channels/onebot"
         result = client.post(onebot, json={"paused": False, "mode": "full"})
@@ -183,6 +187,7 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
         assert result.json()["effective"]["paused_channels"] == ["feishu"]
         assert result.json()["channels"][-1]["mode"] == "full"
         assert client.get("/api/bot-controls").json()["controls"] == result.json()["controls"]
+        assert load_bot_controls(db).onebot_friend_auto_approve_keyword == keyword
         bot_data = client.get("/api/bots").json()
         snapshot = client.get("/api/snapshot").json()
         for projection in (bot_data, snapshot["bots"]):
@@ -214,7 +219,10 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
         )
         assert audit[0]["details"]["qq_group_help_enabled"] is True
         assert audit[0]["details"]["qq_private_help_enabled"] is True
+        assert audit[0]["details"]["controls_apply_to_admins"] is False
+        assert any(row["details"]["controls_apply_to_admins"] for row in audit)
     contents = audit_path(settings).read_text()
+    assert keyword not in contents
     identifiers = (
         group, user, *defaults["onebot_allowed_groups"], *defaults["onebot_allowed_users"],
     )
