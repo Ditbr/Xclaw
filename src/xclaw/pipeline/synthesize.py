@@ -178,7 +178,7 @@ async def _synthesize_cluster(
             run_id=run_id,
             now=now,
         )
-        enriched = await fetch_arxiv_fulltext(item, settings)
+        enriched = await fetch_arxiv_fulltext(item, settings, db=db)
         sources = db.get_cluster_sources(cluster_id)
         representative = {
             "title": item.title,

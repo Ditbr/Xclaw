@@ -46,6 +46,7 @@ from xclaw.channels.onebot_requests import (
 from xclaw.channels.onebot_transport import OneBotActionError, request_onebot_action
 from xclaw.config import Settings
 from xclaw.models import DocumentTier
+from xclaw.network_policy import NetworkPolicyRequest, network_policy_payload
 from xclaw.observability import queries
 from xclaw.observability.actions import (
     ActionAuditLog,
@@ -59,6 +60,7 @@ from xclaw.observability.actions import (
     action_capability,
     list_actions,
     persist_bot_controls,
+    persist_network_policy,
     persist_watch_job_update,
 )
 from xclaw.observability.alerts import build_diagnostic_alert_tracker, run_diagnostic_alert_loop
@@ -285,14 +287,14 @@ def create_dashboard_app(
     db = Database(db.db_path, read_only=True)
     hardware_monitor = HardwareMonitor()
     runner = DashboardActionRunner(settings)
-    update_relay = AndroidUpdateRelay(settings)
+    update_relay = AndroidUpdateRelay(settings, db)
     napcat = NapCatClient(settings)
     napcat_audit = ActionAuditLog(settings.data_dir)
     onebot_action = partial(request_onebot_action, settings)
 
     async def evaluate_for_alerts():
         probes = (
-            await probe_configured_endpoints(settings)
+            await probe_configured_endpoints(settings, db=db)
             if settings.dashboard_alert_probe_endpoints else None
         )
         return await run_in_threadpool(collect_snapshot, False, probes)
@@ -698,6 +700,27 @@ def create_dashboard_app(
     def bots():
         return queries.bot_analytics(db, settings)
 
+    @api.get("/network-policy")
+    def network_policy():
+        available, reason = action_capability(settings)
+        return {
+            "available": available, "disabled_reason": reason,
+            **network_policy_payload(settings, db),
+        }
+
+    @api.put("/network-policy", dependencies=[Depends(authorize_write)])
+    def replace_network_policy(body: NetworkPolicyRequest):
+        try:
+            summary = persist_network_policy(settings, body.pool)
+        except ActionPreconditionError as error:
+            raise HTTPException(409, str(error)) from error
+        return {"ok": True, "summary": summary, **network_policy()}
+
+    @api.delete("/network-policy", dependencies=[Depends(authorize_write)])
+    def reset_network_policy():
+        summary = persist_network_policy(settings, None)
+        return {"ok": True, "summary": summary, **network_policy()}
+
     @api.get("/bot-controls")
     def bot_controls():
         available, reason = action_capability(settings)
@@ -856,18 +879,18 @@ def create_dashboard_app(
 
     @api.get("/diagnostics")
     async def diagnostics(probe: bool = False):
-        probes = await probe_configured_endpoints(settings) if probe else None
+        probes = await probe_configured_endpoints(settings, db=db) if probe else None
         return await run_in_threadpool(collect_snapshot, False, probes)
 
     @api.get("/diagnostics/{check_id}")
     async def diagnostic_detail(check_id: str, probe: bool = False):
         should_probe = probe or check_id.startswith("endpoint_")
-        probes = await probe_configured_endpoints(settings) if should_probe else None
+        probes = await probe_configured_endpoints(settings, db=db) if should_probe else None
         return await run_in_threadpool(collect_snapshot, False, probes, check_id)
 
     @api.get("/snapshot")
     async def snapshot(probe: bool = False):
-        probes = await probe_configured_endpoints(settings) if probe else None
+        probes = await probe_configured_endpoints(settings, db=db) if probe else None
         return await run_in_threadpool(collect_snapshot, True, probes)
 
     app.include_router(api)

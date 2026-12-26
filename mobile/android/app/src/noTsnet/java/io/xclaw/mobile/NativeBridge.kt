@@ -10,6 +10,9 @@ internal class NativeBridge {
     fun bootstrapUrl(): String = missing()
     fun testConnection(): String = missing()
     fun fetchDashboardDiagnostics(probe: Boolean): String = missing()
+    fun fetchDashboardNetworkPolicy(): String = missing()
+    fun updateDashboardNetworkPolicy(pool: String): String = missing()
+    fun resetDashboardNetworkPolicy(): String = missing()
     fun fetchDashboardUpdateManifest(refresh: Boolean): String = missing()
     fun downloadDashboardUpdateApk(
         expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,

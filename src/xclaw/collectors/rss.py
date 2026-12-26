@@ -8,6 +8,7 @@ import httpx
 
 from xclaw.collectors.base import BaseCollector, clean_text, fetch_bounded_bytes, parse_datetime
 from xclaw.models import RawItem, SourceConfig, SourceType
+from xclaw.network_policy import OutboundRoute
 
 
 def _local_name(tag: str) -> str:
@@ -30,7 +31,8 @@ class RSSCollector(BaseCollector):
         self._proxy_url = proxy_url
 
     async def fetch(
-        self, source: SourceConfig, client: httpx.AsyncClient
+        self, source: SourceConfig, client: httpx.AsyncClient,
+        route: OutboundRoute | None = None,
     ) -> list[RawItem]:
         feed_url = str(source.params.get("url", "")).strip()
         if not feed_url:
@@ -42,6 +44,7 @@ class RSSCollector(BaseCollector):
 
             body = await fetch_public_rss(
                 feed_url, timeout_seconds=self._timeout_seconds, proxy_url=self._proxy_url,
+                route=route,
             )
             return self._parse_feed(source.id, body, max_items=max_items)
 

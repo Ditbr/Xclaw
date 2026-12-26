@@ -101,6 +101,13 @@
         <div class="page-head"><div><div class="eyebrow">Access & channel controls</div><h1 id="botsTitle">机器人与权限，<em>恰到好处。</em></h1><p class="page-desc">开关只影响该通道；白名单、配额与成员权限按需展开，避免控制面喧宾夺主。</p></div><div class="head-actions"><button class="btn danger" data-action="reset-controls">恢复默认</button><button class="btn primary" data-action="save-controls">保存全部变更</button></div></div>
         <div class="bot-control-grid" id="botControls"></div>
         <details class="fold quota-panel"><summary class="fold-summary">全局访问、配额与媒体策略</summary><div class="fold-body" id="globalQuotaFields"></div></details>
+        <article class="card card-pad" id="networkPolicyCard" style="margin-top:16px">
+          <div class="card-head"><div><h2>外网访问</h2><div class="card-kicker">Shared Xclaw outbound route</div></div><span class="badge" id="networkPolicyBadge">读取中</span></div>
+          <div class="notice" id="networkPolicyNotice">正在读取服务端代理池策略。</div>
+          <div class="field"><label for="networkPolicyPool">Xclaw 出网代理池</label><select class="input" id="networkPolicyPool" disabled><option value="">继承启动配置</option></select></div>
+          <div class="toolbar"><button class="btn primary" data-action="network-policy-save" disabled>保存外网访问策略</button><button class="btn" data-action="network-policy-reset" disabled>恢复启动配置</button></div>
+          <div class="editor-note">仅影响 Xclaw 新请求，不改变其他服务路由；在途流式响应、下载和整轮采集保持原路由。</div>
+        </article>
         <article class="card workstation">
           <div class="card-head"><div class="card-title"><svg class="icon"><use href="#i-shield"/></svg><div><h2>成员与个人权限工作台</h2><div class="card-kicker">Search candidates stay hidden until requested</div></div></div><div class="segment" id="permissionChannel"></div></div>
           <div class="notice">默认豁免管理员；在全局策略中开启「管理员也受策略限制」后，成员权限、配额与速率限制同样适用于管理员，便于自测与统一管控。</div>
@@ -161,7 +168,7 @@
     'use strict';
     const $ = (selector, root = document) => root.querySelector(selector);
     const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
-    const state = { view: 'overview', authRequired: false, snapshot: null, bots: [], controls: null, hardware: {}, analytics: {}, diagnostics: {}, overview: {}, permissionChannel: 'all', groupFilter: null, searchOpen: { group: false, private: false }, diagFilter: 'all', operations: null, workspaceTab: 'runs', workspace: { runs: [], traces: [], documents: [], jobs: [] }, napcat: null, napTab: 'status', napRequests: [], napRequestsLoaded: false, napRequestsLoading: false, napRequestsError: null, napLogMode: 'realtime', napLogLines: [], napLogLoaded: false, napLogFiles: [], logController: null, appUpdate: null, appUpdateLoaded: false, detailCallback: null, range: '24h', contactKind: 'friends', contacts: [] };
+    const state = { view: 'overview', authRequired: false, snapshot: null, bots: [], controls: null, networkPolicy: null, networkPolicyLoading: false, networkPolicyError: '', hardware: {}, analytics: {}, diagnostics: {}, overview: {}, permissionChannel: 'all', groupFilter: null, searchOpen: { group: false, private: false }, diagFilter: 'all', operations: null, workspaceTab: 'runs', workspace: { runs: [], traces: [], documents: [], jobs: [] }, napcat: null, napTab: 'status', napRequests: [], napRequestsLoaded: false, napRequestsLoading: false, napRequestsError: null, napLogMode: 'realtime', napLogLines: [], napLogLoaded: false, napLogFiles: [], logController: null, appUpdate: null, appUpdateLoaded: false, detailCallback: null, range: '24h', contactKind: 'friends', contacts: [] };
     const viewNames = { overview: '监控中心', bots: '机器人与权限', diagnostics: '问题检测', hardware: '硬件与存储', analytics: '模型与成本', workspace: '工作区', napcat: 'NapCat QQ' };
 
     function el(tag, className, text) {
@@ -282,6 +289,7 @@
       closeMenu();
       window.scrollTo({ top: 0, behavior: 'smooth' });
       if (view === 'workspace') loadWorkspace();
+      if (view === 'bots') loadNetworkPolicy();
       if (view === 'diagnostics') loadActions();
       if (view === 'napcat') { loadNapcat(); loadNapRequests(); loadAppUpdate(); }
       if (view !== 'napcat' && state.logController) { state.logController.abort(); state.logController = null; }
@@ -378,7 +386,7 @@
     }
     async function loadSnapshot(silent = false) {
       const button = $('#refreshBtn'); button.disabled = true; if (!silent) text('apiLabel', '同步中');
-      try { const data = await api('/api/snapshot'); state.authRequired = false; applySnapshot(data); text('apiLabel', '实时数据'); text('railStatus', '所有信号已连接'); $('#apiDot').className = 'status-dot'; $('#railDot').className = 'status-dot'; $('#connectionNotice').hidden = true; if (!silent) toast('遥测已更新 · ' + time(data.generated_at)); }
+      try { const data = await api('/api/snapshot'); state.authRequired = false; applySnapshot(data); if (state.view === 'bots') loadNetworkPolicy(); text('apiLabel', '实时数据'); text('railStatus', '所有信号已连接'); $('#apiDot').className = 'status-dot'; $('#railDot').className = 'status-dot'; $('#connectionNotice').hidden = true; if (!silent) toast('遥测已更新 · ' + time(data.generated_at)); }
       catch (error) { if (!state.snapshot) text('railMeta', '等待有效 API 数据'); if (!silent || error.status === 401) toast(error.status === 401 ? '接口需要 Bearer 鉴权，请输入 Dashboard token。' : '暂时无法连接 API：' + error.message); }
       finally { button.disabled = false; }
     }
@@ -477,6 +485,59 @@
     function fieldNode(label, input) { const wrap = el('div', 'field'); wrap.append(el('label', '', label), input); return wrap; }
     function inputNode(value, placeholder, type = 'text') { const input = el('input', 'input'); input.type = type; input.value = value === null || value === undefined ? '' : String(value); if (placeholder) input.placeholder = placeholder; return input; }
     function markControlDirty() { const button = $('[data-action="save-controls"]'); button.classList.add('accent'); button.textContent = '保存未提交变更'; }
+    function renderNetworkPolicy() {
+      const data = state.networkPolicy; const select = $('#networkPolicyPool'); clear(select);
+      const inherited = el('option', '', '继承启动配置（未设置运行时策略）'); inherited.value = ''; select.appendChild(inherited);
+      const labels = { direct: '不使用代理（直连）', ldy: 'ldy 代理池', claw: 'claw 代理池' };
+      (data && Array.isArray(data.options) ? data.options : []).forEach(item => {
+        const option = el('option', '', (labels[item.id] || item.id) + (item.available ? '' : '（未配置）'));
+        option.value = item.id; option.disabled = !item.available; select.appendChild(option);
+      });
+      select.value = data && data.pool ? data.pool : '';
+      const available = Boolean(data && data.available);
+      select.disabled = !available || state.networkPolicyLoading;
+      $('[data-action="network-policy-save"]').disabled = !available || state.networkPolicyLoading;
+      $('[data-action="network-policy-reset"]').disabled = !available || state.networkPolicyLoading || Boolean(data && data.using_legacy_defaults);
+      const badgeNode = $('#networkPolicyBadge');
+      if (state.networkPolicyLoading && !data) { badgeNode.className = 'badge'; badgeNode.textContent = '读取中'; }
+      else if (state.networkPolicyError) { badgeNode.className = 'badge bad'; badgeNode.textContent = '读取失败'; }
+      else if (!data) { badgeNode.className = 'badge'; badgeNode.textContent = '未读取'; }
+      else if (data.using_legacy_defaults) { badgeNode.className = 'badge'; badgeNode.textContent = '继承启动配置'; }
+      else { badgeNode.className = 'badge good'; badgeNode.textContent = data.pool === 'direct' ? '显式直连' : data.pool + ' 代理池'; }
+      let notice = '正在读取服务端代理池策略。';
+      if (state.networkPolicyError) notice = '读取失败：' + state.networkPolicyError;
+      else if (data && !data.available) notice = data.disabled_reason || '当前部署未开放运行时网络策略。';
+      else if (data && data.using_legacy_defaults) notice = '当前继承启动配置；选择直连或代理池后将覆盖旧代理与环境代理设置。';
+      else if (data) notice = '当前策略由看板与 Android 共用，保存后立即应用于 Xclaw 新请求。';
+      text('networkPolicyNotice', notice);
+    }
+    function applyNetworkPolicy(response) {
+      state.networkPolicy = response; state.networkPolicyError = ''; renderNetworkPolicy();
+      if (state.operations) loadActions(true);
+    }
+    async function loadNetworkPolicy() {
+      if (state.networkPolicyLoading) return;
+      state.networkPolicyLoading = true; renderNetworkPolicy();
+      try { applyNetworkPolicy(await api('/api/network-policy')); }
+      catch (error) { state.networkPolicyError = error.message; }
+      finally { state.networkPolicyLoading = false; renderNetworkPolicy(); }
+    }
+    $('[data-action="network-policy-save"]').addEventListener('click', async () => {
+      const pool = $('#networkPolicyPool').value;
+      if (!pool) return toast('请选择直连或代理池；如需继承启动配置，请点击「恢复启动配置」。');
+      state.networkPolicyLoading = true; renderNetworkPolicy();
+      try { applyNetworkPolicy(await api('/api/network-policy', { method: 'PUT', body: JSON.stringify({ pool }) })); toast('外网访问策略已保存'); }
+      catch (error) { state.networkPolicyError = error.message; toast('保存失败：' + error.message); }
+      finally { state.networkPolicyLoading = false; renderNetworkPolicy(); }
+    });
+    $('[data-action="network-policy-reset"]').addEventListener('click', () => {
+      openDetail('恢复启动配置', body => body.appendChild(el('p', 'page-desc', '删除运行时代理池选择，恢复各模块启动时的代理与环境配置。此操作仅影响 Xclaw 新请求。')), '确认恢复', async () => {
+        state.networkPolicyLoading = true; renderNetworkPolicy();
+        try { applyNetworkPolicy(await api('/api/network-policy', { method: 'DELETE' })); $('#detailDialog').close(); toast('已恢复启动配置'); }
+        catch (error) { state.networkPolicyError = error.message; toast('恢复失败：' + error.message); }
+        finally { state.networkPolicyLoading = false; renderNetworkPolicy(); }
+      });
+    });
     function applyControlsResponse(response) {
       state.controls = response;
       if (state.snapshot) state.snapshot.bot_controls = response;

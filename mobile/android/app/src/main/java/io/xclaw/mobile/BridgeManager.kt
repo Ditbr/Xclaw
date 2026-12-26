@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
@@ -40,6 +41,40 @@ internal interface BridgeEvents {
 internal interface DashboardDiagnosticsClient {
     fun isRunning(): Boolean
     fun fetchDashboardDiagnostics(probe: Boolean): String
+}
+
+internal data class NetworkPolicyOption(val id: String, val available: Boolean)
+
+internal data class NetworkPolicy(
+    val pool: String?,
+    val usingLegacyDefaults: Boolean,
+    val options: List<NetworkPolicyOption>,
+    val available: Boolean,
+    val disabledReason: String,
+) {
+    companion object {
+        private val pools = setOf("direct", "ldy", "claw")
+
+        fun parse(raw: String): NetworkPolicy {
+            val json = JSONObject(raw)
+            val pool = if (json.isNull("pool")) null else json.getString("pool").also {
+                require(it in pools) { "未知外网代理池" }
+            }
+            val options = json.getJSONArray("options")
+            return NetworkPolicy(
+                pool = pool,
+                usingLegacyDefaults = json.getBoolean("using_legacy_defaults"),
+                options = List(options.length()) { index ->
+                    val option = options.getJSONObject(index)
+                    val id = option.getString("id")
+                    require(id in pools) { "未知外网代理池" }
+                    NetworkPolicyOption(id, option.getBoolean("available"))
+                },
+                available = json.getBoolean("available"),
+                disabledReason = json.optString("disabled_reason"),
+            )
+        }
+    }
 }
 
 internal class BridgeManager(context: Context) : DashboardUpdateRelay, DashboardDiagnosticsClient, NapCatTransport {
@@ -180,6 +215,15 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, Dashboard
     }
 
     override fun fetchDashboardDiagnostics(probe: Boolean): String = updateBridge().fetchDashboardDiagnostics(probe)
+
+    fun fetchNetworkPolicy(): NetworkPolicy =
+        NetworkPolicy.parse(updateBridge().fetchDashboardNetworkPolicy())
+
+    fun updateNetworkPolicy(pool: String): NetworkPolicy =
+        NetworkPolicy.parse(updateBridge().updateDashboardNetworkPolicy(pool))
+
+    fun resetNetworkPolicy(): NetworkPolicy =
+        NetworkPolicy.parse(updateBridge().resetDashboardNetworkPolicy())
 
     suspend fun fetchDiagnosticsFor(config: MobileConfig, probe: Boolean): String = withContext(Dispatchers.IO) {
         ioLock.withLock {

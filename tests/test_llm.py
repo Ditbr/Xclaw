@@ -631,6 +631,46 @@ async def test_model_router_configures_and_closes_proxy_clients(
         assert sdk_client.close.await_count == 2
 
 
+async def test_model_router_reuses_clients_per_proxy_pool(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    from xclaw.llm import router as router_module
+    from xclaw.llm.router import ModelRouter
+    from xclaw.network_policy import NETWORK_POLICY_KEY
+
+    db = Database(tmp_path / "test.db")
+    db.init_schema()
+    settings = Settings(
+        _env_file=None, l1_api_key="test", llm_proxy_url="http://legacy.example.test:8080",
+        proxy_pool_ldy_url="http://ldy.example.test:18082",
+    )
+    original_client = router_module.httpx.AsyncClient
+    options = []
+
+    class RecordClient(original_client):
+        def __init__(self, **kwargs):
+            options.append(kwargs)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(router_module.httpx, "AsyncClient", RecordClient)
+    async with ModelRouter(settings, db) as router:
+        config = router._models["fast"]
+        legacy = await router._client("fast", config)
+        db.set_app_setting(NETWORK_POLICY_KEY, "direct")
+        direct = await router._client("fast", config)
+        db.set_app_setting(NETWORK_POLICY_KEY, "ldy")
+        ldy = await router._client("fast", config)
+        db.set_app_setting(NETWORK_POLICY_KEY, "direct")
+        assert await router._client("fast", config) is direct
+
+    assert len({id(legacy), id(direct), id(ldy)}) == 3
+    assert options[0]["proxy"] == "http://legacy.example.test:8080"
+    assert options[1] == {
+        "proxy": None, "trust_env": False, "timeout": settings.llm_timeout_seconds,
+    }
+    assert options[2]["proxy"] == "http://ldy.example.test:18082"
+    assert options[2]["trust_env"] is False
+
+
 async def test_model_router_hides_invalid_proxy_credentials(tmp_path: Path) -> None:
     pytest.importorskip("openai")
     from xclaw.llm.router import ModelRouter

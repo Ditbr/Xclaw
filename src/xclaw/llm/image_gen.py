@@ -15,6 +15,7 @@ import httpx
 from PIL import Image, ImageOps
 
 from xclaw.config import Settings, has_api_key
+from xclaw.network_policy import resolve_outbound_route_async
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.ingest import fetch_public_https_bytes
 
@@ -164,6 +165,9 @@ async def _request_image(
     proxy = settings.image_gen_proxy_url.strip()
     if not proxy and base == l1_base:
         proxy = settings.llm_proxy_url.strip()
+    route = await resolve_outbound_route_async(settings, db)
+    if route.selected:
+        proxy = route.proxy_url
     if not has_api_key(key):
         raise ValueError("Configure XCLAW_IMAGE_GEN_API_KEY or XCLAW_L1_API_KEY")
 
@@ -236,12 +240,13 @@ async def _request_image(
 
             if not encoded:
                 try:
-                    # Download directly, without the generation provider's proxy or API key.
+                    # Keep the provider API key off public image downloads.
                     raw = await fetch_public_https_bytes(
                         url,
                         timeout_seconds=timeout,
                         max_bytes=MAX_IMAGE_EDIT_BYTES,
                         client=injected_client,
+                        **({"route": route} if route.selected else {}),
                     )
                 except (IngestError, httpx.InvalidURL, ValueError):
                     raise ValueError(

@@ -174,7 +174,33 @@ HTTP_PROXY=http://proxy.internal.example:3128
 NO_PROXY=localhost,127.0.0.1,::1,172.17.0.1,napcat,dashboard,host.docker.internal,feishu.cn,.feishu.cn,larksuite.com,.larksuite.com,api.deepseek.com,dashscope.aliyuncs.com,api.siliconflow.cn,.qq.com,.pushplus.plus,.gh-proxy.org,gitee.com
 # 可选：为强制隔离环境代理的模块（URL 入库、自定义 RSS、arXiv 正文增强及 Android 更新中继兜底）显式指定可信外网代理
 XCLAW_OUTBOUND_PROXY_URL=http://proxy.internal.example:3128
+# 可选：看板与 Android 运行时代理池使用的 Xclaw 专用本地入口
+XCLAW_PROXY_POOL_LDY_URL=http://host.docker.internal:18082
+XCLAW_PROXY_POOL_CLAW_URL=http://host.docker.internal:18083
 ```
+
+启用 `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` 并配置非空 Dashboard Token 后，可在看板「机器人与权限 → 外网访问」或 Android「设置 → 外网访问」选择 **不使用代理（直连）**、**ldy** 或 **claw**。两端读写同一个服务端 SQLite 策略；App 不会将选择保存到服务器配置档。未配置端点的代理池会显示为不可用，API 与审计只记录池名称，不返回代理 URL、订阅地址或认证信息。
+
+未设置运行时策略时保持原有 `XCLAW_*PROXY_URL` 与环境代理行为。显式直连会同时绕过旧专用代理和环境代理；显式代理池会覆盖它们。选择仅影响 Xclaw 的联网搜索、URL 入库、RSS/普通采集、arXiv 正文、模型、Embedding、视觉、生图与 Android 更新中继，不修改宿主机或其他服务路由。每个新操作读取一次路由快照，在途流式响应、下载和整轮采集不会中途切换；「恢复启动配置」可删除运行时选择并回到兼容模式。
+
+若使用 sing-box 提供两个池，建议新增仅监听 Docker 网桥的 Xclaw 专用 mixed inbound，并按 inbound 固定到对应 outbound。下面是需合并进现有配置的片段，outbound 名称仅为占位符，实际网桥地址应按部署环境调整，且不得向公网开放无认证代理：
+
+```json
+{
+  "inbounds": [
+    {"type": "mixed", "tag": "xclaw-ldy", "listen": "172.17.0.1", "listen_port": 18082},
+    {"type": "mixed", "tag": "xclaw-claw", "listen": "172.17.0.1", "listen_port": 18083}
+  ],
+  "route": {
+    "rules": [
+      {"inbound": "xclaw-ldy", "outbound": "ldy-outbound"},
+      {"inbound": "xclaw-claw", "outbound": "claw-outbound"}
+    ]
+  }
+}
+```
+
+保留现有 inbound、outbound 和其他路由规则，尤其不要通过修改 sing-box 全局 `route.final` 实现 Xclaw 代理池切换。修改后先执行 `sing-box check` 再重载对应服务，并在看板分别选择三个选项验证新请求。
 
 > **注意**：
 > 1. `HTTP_PROXY` / `HTTPS_PROXY` 适用于默认 `httpx` 客户端（常规采集器与联网搜索）；`httpx` 不解析 `NO_PROXY` 中的 CIDR 网段（如 `172.17.0.0/16`），内部地址请直接列出主机名或精确 IP（如 `172.17.0.1`、`napcat`、`host.docker.internal`）。

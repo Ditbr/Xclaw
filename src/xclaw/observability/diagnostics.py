@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from xclaw.config import Settings
+from xclaw.network_policy import resolve_outbound_route
 from xclaw.observability import queries
 from xclaw.observability.actions import actions_for_check
 from xclaw.observability.hardware import workspace_file_details
@@ -26,7 +27,7 @@ _LLM_ERROR_SUGGESTION = "检查上游 API 密钥、额度或代理连通性，�
 
 
 async def probe_configured_endpoints(
-    settings: Settings, *, timeout: float = 1.5,
+    settings: Settings, *, timeout: float = 1.5, db: Database | None = None,
 ) -> list[dict[str, Any]]:
     async def probe(name: str, url: str) -> dict[str, Any]:
         result = dict(name=name, target_masked=None, ok=False, latency_ms=None, error=None)
@@ -54,11 +55,16 @@ async def probe_configured_endpoints(
                 result["error"] = type(error).__name__
         return result
 
+    route = resolve_outbound_route(settings, db)
     urls = (
-        ("llm_proxy", settings.llm_proxy_url),
-        ("image_gen_proxy", settings.image_gen_proxy_url),
-        ("outbound_proxy", settings.outbound_proxy_url),
-        ("onebot_ws", settings.onebot_ws_url),
+        (("outbound_pool", route.proxy_url), ("onebot_ws", settings.onebot_ws_url))
+        if route.selected
+        else (
+            ("llm_proxy", settings.llm_proxy_url),
+            ("image_gen_proxy", settings.image_gen_proxy_url),
+            ("outbound_proxy", settings.outbound_proxy_url),
+            ("onebot_ws", settings.onebot_ws_url),
+        )
     )
     return await asyncio.gather(*(probe(name, url.strip()) for name, url in urls if url.strip()))
 

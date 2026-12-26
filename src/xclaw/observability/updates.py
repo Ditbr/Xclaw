@@ -19,6 +19,8 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from xclaw.config import Settings
+from xclaw.network_policy import OutboundRoute, resolve_outbound_route_async
+from xclaw.storage.db import Database
 
 MAX_APK_BYTES = 120 * 1024 * 1024
 SHA256_PATTERN = r"[0-9a-fA-F]{64}"
@@ -127,8 +129,10 @@ def _read_manifest(path: Path) -> dict[str, Any]:
 
 
 class AndroidUpdateRelay:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, db: Database | None = None) -> None:
         self.directory = settings.data_dir / "app_updates"
+        self._settings = settings
+        self._db = db
         self._manifest_url = settings.android_update_manifest_url
         self._mirrors = tuple(settings.android_update_mirrors)
         self._ttl = settings.android_update_cache_ttl_seconds
@@ -139,6 +143,7 @@ class AndroidUpdateRelay:
             self._proxy and httpx.URL(self._proxy).scheme in {"http", "https"}
         )
         self._client: httpx.AsyncClient | None = None
+        self._clients: dict[str, tuple[httpx.AsyncClient, bool]] = {}
         self._manifest_lock = asyncio.Lock()
         self._apk_lock = asyncio.Lock()
         self._cached_manifest: tuple[float, dict[str, Any]] | None = None
@@ -152,10 +157,28 @@ class AndroidUpdateRelay:
             )
         return self._client
 
+    def _get_routed_client(self, route: OutboundRoute) -> tuple[httpx.AsyncClient, bool]:
+        if not route.selected:
+            return self._get_client(), self._http_proxy
+        cached = self._clients.get(route.cache_key)
+        if cached is not None:
+            return cached
+        client = httpx.AsyncClient(
+            **route.client_kwargs(), follow_redirects=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
+            timeout=httpx.Timeout(20, connect=5),
+        )
+        cached = (client, route.is_http_proxy)
+        self._clients[route.cache_key] = cached
+        return cached
+
     async def aclose(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        clients, self._clients = self._clients, {}
+        legacy, self._client = self._client, None
+        if legacy is not None:
+            await legacy.aclose()
+        for client, _ in clients.values():
+            await client.aclose()
 
     def _sources(self, target: str) -> Iterator[str]:
         try:
@@ -175,12 +198,14 @@ class AndroidUpdateRelay:
     async def _open(self, source: str) -> AsyncIterator[httpx.Response]:
         from xclaw.pipeline.ingest import _resolve_public_url
 
+        route = await resolve_outbound_route_async(self._settings, self._db)
+        client, http_proxy = self._get_routed_client(route)
         for hop in range(_MAX_REDIRECTS + 1):
             url = _https_url(source)
             target, address = await asyncio.to_thread(_resolve_public_url, str(url), None)
             hostname = target.raw_host.decode("ascii").removesuffix(".")
             extensions: dict[str, Any] = {"sni_hostname": hostname}
-            if self._http_proxy:
+            if http_proxy:
                 # CONNECT uses the checked IP. TLS inside the tunnel uses the release hostname.
                 async def set_tunnel_hostname(
                     event: str, kwargs: dict[str, Any], hostname: str = hostname,
@@ -189,7 +214,7 @@ class AndroidUpdateRelay:
                         kwargs["server_hostname"] = hostname
 
                 extensions = {"trace": set_tunnel_hostname}
-            async with self._get_client().stream(
+            async with client.stream(
                 "GET", target.copy_with(host=address), extensions=extensions,
                 headers={"Host": target.netloc.decode("ascii"), "Accept-Encoding": "identity"},
             ) as response:

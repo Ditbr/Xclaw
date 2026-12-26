@@ -76,6 +76,54 @@ func TestFetchDashboardUpdateManifest(t *testing.T) {
 	}
 }
 
+func TestDashboardNetworkPolicy(t *testing.T) {
+	const response = `{"pool":null,"using_legacy_defaults":true,"options":[{"id":"direct","available":true}],"available":true,"disabled_reason":null}`
+	var methods []string
+	b := newUpdateTestBridge(t, "fixture-token", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/dashboard/api/network-policy" {
+			t.Error("unexpected network policy path", r.URL)
+		}
+		methods = append(methods, r.Method)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodDelete:
+			if len(body) != 0 || r.Header.Get("Content-Type") != "" {
+				t.Error("unexpected body or content type", r.Method, string(body), r.Header)
+			}
+		case http.MethodPut:
+			if string(body) != `{"pool":"claw"}` || r.Header.Get("Content-Type") != "application/json" {
+				t.Error("incorrect update request", string(body), r.Header)
+			}
+		default:
+			t.Error("unexpected method", r.Method)
+		}
+		_, _ = io.WriteString(w, response)
+	})
+	calls := []struct {
+		name string
+		call func() (string, error)
+	}{
+		{"get", b.FetchDashboardNetworkPolicy},
+		{"put", func() (string, error) { return b.UpdateDashboardNetworkPolicy("claw") }},
+		{"delete", b.ResetDashboardNetworkPolicy},
+	}
+	for _, tc := range calls {
+		got, err := tc.call()
+		if err != nil || got != response {
+			t.Fatalf("%s returned %q, %v", tc.name, got, err)
+		}
+	}
+	if !reflect.DeepEqual(methods, []string{http.MethodGet, http.MethodPut, http.MethodDelete}) {
+		t.Fatalf("unexpected methods: %v", methods)
+	}
+	if _, err := b.UpdateDashboardNetworkPolicy("invalid"); err == nil || !strings.Contains(err.Error(), "未知") {
+		t.Fatalf("invalid pool accepted: %v", err)
+	}
+}
+
 type progressRecorder []int
 
 func (p *progressRecorder) OnProgress(percent int) {

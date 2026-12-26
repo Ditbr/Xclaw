@@ -871,12 +871,41 @@ async def test_zero_key_search_uses_utc_cutoff(settings, monkeypatch, time_range
     assert "时间筛选仅适用于 GitHub 和 Hacker News" in result.note
 
 
+@pytest.mark.parametrize("pool", ["direct", "ldy"])
+async def test_web_search_uses_selected_proxy_pool(settings, monkeypatch, pool):
+    from xclaw.network_policy import NETWORK_POLICY_KEY
+
+    db = Database(settings.db_path)
+    db.init_schema()
+    db.set_app_setting(NETWORK_POLICY_KEY, pool)
+    settings.proxy_pool_ldy_url = "http://ldy.example.test:18082"
+    monkeypatch.setenv("HTTP_PROXY", "http://invalid-environment-proxy.example.test")
+    captured = {}
+    original_client = web.httpx.AsyncClient
+
+    def client(**kwargs):
+        captured.update(kwargs)
+        return original_client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200)), **kwargs,
+        )
+
+    async def search(*args):
+        return web.WebSearchResponse("zero-key", [])
+
+    monkeypatch.setattr(web.httpx, "AsyncClient", client)
+    monkeypatch.setattr(web, "_search", search)
+    result = await web.web_search("agents", settings=settings, db=db)
+    assert result.provider == "zero-key"
+    assert captured["proxy"] == (settings.proxy_pool_ldy_url if pool == "ldy" else None)
+    assert captured["trust_env"] is False
+
+
 async def test_web_search_tool_bounds_results_and_truncates_snippets(settings, monkeypatch):
     snippet = "★1234 · 更新:2026-12-02 · " + "仓库描述" * 100
     hit = web.WebSearchHit("Repo", "https://github.com/agent/repo", snippet, "GitHub")
     searches = []
 
-    async def search(query, *, settings, max_results, time_range):
+    async def search(query, *, settings, max_results, time_range, db=None):
         searches.append((max_results, time_range))
         return web.WebSearchResponse("zero-key", [hit])
 

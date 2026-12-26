@@ -768,7 +768,10 @@ async def test_dashboard_lifespan_starts_and_cancels_diagnostic_monitor(
     assert alert_titles(notifier) == ["⚠️ Xclaw 面板警告：工作区磁盘"]
     assert evaluator.call_args.args[0]._read_only
     if probe_enabled:
-        probes.assert_awaited_once_with(settings)
+        probes.assert_awaited_once()
+        assert probes.await_args.args == (settings,)
+        assert probes.await_args.kwargs["db"].db_path == db.db_path
+        assert probes.await_args.kwargs["db"]._read_only
         assert evaluator.call_args.kwargs["probes"] is probes.return_value
     else:
         probes.assert_not_awaited()

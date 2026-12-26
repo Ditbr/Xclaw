@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from math import isfinite
 from typing import TYPE_CHECKING, Protocol
 
+import httpx
+
 from xclaw.config import has_api_key
+from xclaw.network_policy import resolve_outbound_route_async
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -77,7 +80,9 @@ class OpenAIEmbeddingProvider:
         return vectors
 
 
-def embedding_client(settings: Settings) -> AsyncOpenAI | None:
+def embedding_client(
+    settings: Settings, http_client: httpx.AsyncClient | None = None,
+) -> AsyncOpenAI | None:
     """Construct an SDK client with its built-in retries when embedding is configured."""
     key = settings.embed_api_key.strip()
     if not has_api_key(key):
@@ -90,6 +95,7 @@ def embedding_client(settings: Settings) -> AsyncOpenAI | None:
         base_url=settings.embed_base_url,
         timeout=settings.http_timeout_seconds,
         max_retries=2,
+        **({"http_client": http_client} if http_client is not None else {}),
     )
 
 
@@ -98,9 +104,16 @@ async def configured_embeddings(
     settings: Settings, db: Database | None
 ) -> AsyncIterator[EmbeddingProvider | None]:
     """Open a traced embedding provider for the duration of an operation."""
-    client = embedding_client(settings)
-    if client is None:
-        yield None
-    else:
-        async with client:
+    route = await resolve_outbound_route_async(settings, db)
+    async with AsyncExitStack() as stack:
+        http_client = None
+        if route.selected:
+            http_client = await stack.enter_async_context(httpx.AsyncClient(
+                **route.client_kwargs(), timeout=settings.http_timeout_seconds,
+            ))
+        client = embedding_client(settings, http_client)
+        if client is None:
+            yield None
+        else:
+            await stack.enter_async_context(client)
             yield OpenAIEmbeddingProvider(client, db, settings.embed_model)

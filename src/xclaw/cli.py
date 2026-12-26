@@ -293,6 +293,7 @@ def collect(
                 max_age_days=(
                     settings.collect_max_age_days if max_age_days is None else max_age_days
                 ),
+                settings=settings,
             )
         )
 

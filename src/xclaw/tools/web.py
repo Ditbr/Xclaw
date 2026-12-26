@@ -20,6 +20,7 @@ from xclaw.collectors.arxiv import ARXIV_API_URL, ArxivCollector
 from xclaw.collectors.base import USER_AGENT, clean_text
 from xclaw.collectors.github import GITHUB_API_BASE
 from xclaw.config import Settings, has_api_key
+from xclaw.network_policy import resolve_outbound_route_async
 from xclaw.pipeline.ingest import IngestError, fetch_url_content, ingest_url
 from xclaw.tools.knowledge import ToolArguments
 from xclaw.tools.registry import ToolError, ToolRegistry
@@ -109,6 +110,7 @@ async def web_search(
     max_results: int = 5,
     time_range: TimeRange | None = None,
     client: httpx.AsyncClient | None = None,
+    db: Database | None = None,
 ) -> WebSearchResponse:
     """Try configured general search providers, then independent public tech APIs."""
     query = query.strip()
@@ -120,7 +122,10 @@ async def web_search(
         raise ValueError("time_range must be day, week, month, or year")
     if client is not None:
         return await _search(query, settings, max_results, time_range, client)
-    async with httpx.AsyncClient(follow_redirects=False) as owned_client:
+    route = await resolve_outbound_route_async(settings, db)
+    async with httpx.AsyncClient(
+        follow_redirects=False, **route.client_kwargs(),
+    ) as owned_client:
         return await _search(query, settings, max_results, time_range, owned_client)
 
 
@@ -290,6 +295,7 @@ async def fetch_github_repo_updates(
     settings: Settings,
     limit: int = 5,
     client: httpx.AsyncClient | None = None,
+    db: Database | None = None,
 ) -> dict:
     """Fetch GitHub repository metadata and recent releases without persisting them."""
     repo = repo.strip()
@@ -335,7 +341,10 @@ async def fetch_github_repo_updates(
         return metadata, releases
 
     if client is None:
-        async with httpx.AsyncClient(follow_redirects=False) as owned_client:
+        route = await resolve_outbound_route_async(settings, db)
+        async with httpx.AsyncClient(
+            follow_redirects=False, **route.client_kwargs(),
+        ) as owned_client:
             metadata, releases = await fetch_both(owned_client)
     else:
         metadata, releases = await fetch_both(client)
@@ -395,6 +404,7 @@ def register_web_tools(
                 settings=settings,
                 max_results=args.max_results,
                 time_range=args.time_range,
+                db=db,
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
@@ -409,7 +419,7 @@ def register_web_tools(
 
     async def read_url(args: UrlArguments) -> dict:
         try:
-            page = await fetch_url_content(args.url, settings=settings)
+            page = await fetch_url_content(args.url, settings=settings, db=db)
         except IngestError as error:
             raise ToolError(str(error)) from error
         return {
@@ -422,7 +432,9 @@ def register_web_tools(
         }
 
     async def github_repo_updates(args: GitHubRepoUpdatesArguments) -> dict:
-        return await fetch_github_repo_updates(args.repo, settings=settings, limit=args.limit)
+        return await fetch_github_repo_updates(
+            args.repo, settings=settings, limit=args.limit, db=db,
+        )
 
     async def archive(args: UrlArguments) -> dict:
         try:

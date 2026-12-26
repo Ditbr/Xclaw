@@ -274,7 +274,7 @@ class WatchScheduler:
                 query, mode="hybrid", limit=5, distinct_documents=True,
                 provider=self._embed_provider,
             ),
-            web_search(query, settings=self._settings, max_results=5),
+            web_search(query, settings=self._settings, max_results=5, db=self._db),
             return_exceptions=True,
         )
         for source, result in (("local", local_result), ("web", web_result)):

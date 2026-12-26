@@ -27,6 +27,9 @@ internal class NativeBridge {
     fun bootstrapUrl(): String = bridge.getBootstrapURL()
     fun testConnection(): String = bridge.testTargetConnection()
     fun fetchDashboardDiagnostics(probe: Boolean): String = bridge.fetchDashboardDiagnostics(probe)
+    fun fetchDashboardNetworkPolicy(): String = bridge.fetchDashboardNetworkPolicy()
+    fun updateDashboardNetworkPolicy(pool: String): String = bridge.updateDashboardNetworkPolicy(pool)
+    fun resetDashboardNetworkPolicy(): String = bridge.resetDashboardNetworkPolicy()
     fun fetchDashboardUpdateManifest(refresh: Boolean): String = bridge.fetchDashboardUpdateManifest(refresh)
     fun downloadDashboardUpdateApk(
         expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,

@@ -26,6 +26,7 @@ from openai.types.chat.completion_create_params import ResponseFormat
 from pydantic import BaseModel, ValidationError
 
 from xclaw.config import Settings, has_api_key
+from xclaw.network_policy import resolve_outbound_route_async
 from xclaw.storage.db import Database
 
 ModelTier = Literal["fast", "strong"]
@@ -118,6 +119,7 @@ class ModelRouter:
 
     def __init__(self, settings: Settings, db: Database) -> None:
         self._db = db
+        self._settings = settings
         self._timeout = settings.llm_timeout_seconds
         self._max_retries = settings.llm_max_retries
         self._structured_max_retries = settings.llm_structured_max_retries
@@ -141,7 +143,7 @@ class ModelRouter:
                 cached_input_rate=settings.l2_cached_input_usd_per_million,
             ),
         }
-        self._clients: dict[ModelTier, AsyncOpenAI] = {}
+        self._clients: dict[tuple[ModelTier, str], AsyncOpenAI] = {}
         self._client_lock = asyncio.Lock()
         self._stack: AsyncExitStack | None = None
 
@@ -167,19 +169,29 @@ class ModelRouter:
             stack = self._stack
             if stack is None:
                 raise RuntimeError("Use ModelRouter inside an async with block")
-            if tier in self._clients:
-                return self._clients[tier]
+            route = await resolve_outbound_route_async(self._settings, self._db)
+            cache_key = (tier, route.cache_key)
+            if cache_key in self._clients:
+                return self._clients[cache_key]
             if not has_api_key(config.api_key):
                 setting = "XCLAW_L1_API_KEY" if tier == "fast" else "XCLAW_L2_API_KEY"
                 raise ValueError(f"Configure {setting} to use the {tier} model")
             http_options = {}
-            if self._proxy_url:
+            proxy_url = route.proxy_url if route.selected else self._proxy_url
+            if route.selected or proxy_url:
                 try:
                     http_client = httpx.AsyncClient(
-                        proxy=self._proxy_url, timeout=self._timeout, trust_env=False
+                        **route.client_kwargs(
+                            legacy_proxy_url=proxy_url, legacy_trust_env=False,
+                        ),
+                        timeout=self._timeout,
                     )
                 except (ValueError, httpx.InvalidURL, ImportError):
-                    raise ValueError("Invalid or unsupported XCLAW_LLM_PROXY_URL") from None
+                    message = (
+                        "Invalid or unsupported outbound proxy URL" if route.selected
+                        else "Invalid or unsupported XCLAW_LLM_PROXY_URL"
+                    )
+                    raise ValueError(message) from None
                 http_options["http_client"] = await stack.enter_async_context(http_client)
             client = AsyncOpenAI(
                 api_key=config.api_key.strip(),
@@ -188,9 +200,9 @@ class ModelRouter:
                 max_retries=self._max_retries,
                 **http_options,
             )
-            if not self._proxy_url:
+            if not route.selected and not proxy_url:
                 stack.push_async_callback(client.close)
-            self._clients[tier] = client
+            self._clients[cache_key] = client
             return client
 
     @asynccontextmanager

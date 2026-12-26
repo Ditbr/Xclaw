@@ -213,6 +213,34 @@
                     style="@style/Widget.Xclaw.NapCatCardBody">
                     <TextView
                         style="@style/Widget.Xclaw.NapCatTitle"
+                        android:text="外网访问"
+                        android:accessibilityHeading="true"
+                        android:layout_marginBottom="8dp" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/network_policy_selector"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:enabled="false"
+                        android:text="外网访问：读取中" />
+                    <TextView
+                        android:id="@+id/network_policy_status"
+                        style="@style/Widget.Xclaw.NapCatDetail"
+                        android:text="正在读取服务端代理池策略"
+                        android:layout_marginTop="8dp"
+                        android:accessibilityLiveRegion="polite" />
+                    <TextView
+                        style="@style/Widget.Xclaw.NapCatDetail"
+                        android:text="与看板共用服务端状态，仅影响 Xclaw 新请求；在途任务不切换，也不改变其他服务路由。"
+                        android:layout_marginTop="4dp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.Xclaw.NapCatCard">
+                <LinearLayout
+                    style="@style/Widget.Xclaw.NapCatCardBody">
+                    <TextView
+                        style="@style/Widget.Xclaw.NapCatTitle"
                         android:text="外观与安全"
                         android:accessibilityHeading="true"
                         android:layout_marginBottom="8dp" />

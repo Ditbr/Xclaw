@@ -61,6 +61,11 @@ class SettingsActivity : AppCompatActivity() {
     private var relockTimeout = 60_000L
     private var themeMode = "system"
     private var alertInterval = 30
+    private var networkPolicy: NetworkPolicy? = null
+    private var networkPolicyError = ""
+    private var networkPolicyBusy = false
+    private var networkPolicySaving = false
+    private var networkPolicyGeneration = 0L
     private val relockOptions = listOf(0L, 60_000L, 300_000L, -1L)
     private val relockLabels = listOf("立即", "1 分钟", "5 分钟", "仅冷启动")
     private val themeLabels = listOf("跟随系统", "浅色", "深色")
@@ -94,6 +99,7 @@ class SettingsActivity : AppCompatActivity() {
             override fun handleOnBackPressed() { requestClose() }
         })
         binding.save.setOnClickListener { save() }
+        binding.networkPolicySelector.setOnClickListener { chooseNetworkPolicy() }
         binding.profileSelector.setOnClickListener { chooseProfile() }
         binding.advancedToggle.setOnClickListener {
             disclosure = disclosure.copy(advancedExpanded = !disclosure.advancedExpanded)
@@ -188,13 +194,23 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) { manager.state.collect(::render) }
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                manager.state.collect { state ->
+                    if (state.state != "running") {
+                        networkPolicy = null
+                        networkPolicyError = ""
+                    }
+                    render(state)
+                    if (state.state == "running") loadNetworkPolicy()
+                }
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        redirectIfLocked()
+        if (redirectIfLocked()) return
+        if (::binding.isInitialized && savedConfig != null) loadNetworkPolicy()
     }
 
     override fun onDestroy() {
@@ -466,6 +482,116 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadNetworkPolicy() {
+        val config = savedConfig ?: return
+        if (networkPolicyBusy || !app.unlocked || manager.state.value.state != "running") return
+        val generation = ++networkPolicyGeneration
+        networkPolicyBusy = true
+        networkPolicySaving = false
+        networkPolicyError = ""
+        render(manager.state.value)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { manager.fetchNetworkPolicy() } }
+            if (generation != networkPolicyGeneration || savedConfig?.profileId != config.profileId) {
+                networkPolicyBusy = false
+                loadNetworkPolicy()
+                return@launch
+            }
+            result.onSuccess {
+                networkPolicy = it
+                networkPolicyError = ""
+            }.onFailure {
+                networkPolicy = null
+                networkPolicyError = "读取失败：${it.message ?: "无法连接看板"}"
+            }
+            networkPolicyBusy = false
+            render(manager.state.value)
+        }
+    }
+
+    private fun chooseNetworkPolicy() {
+        val policy = networkPolicy ?: return
+        if (networkPolicyBusy || !policy.available) return
+        val labels = listOf("继承启动配置") + policy.options.map { option ->
+            networkPoolLabel(option.id) + if (option.available) "" else "（未配置）"
+        }
+        val selected = policy.pool?.let { pool ->
+            1 + policy.options.indexOfFirst { it.id == pool }
+        } ?: 0
+        chooseOption("Xclaw 外网访问", labels, selected) { index ->
+            if (index > 0 && !policy.options[index - 1].available) {
+                toast("该代理池尚未在服务端配置")
+                return@chooseOption
+            }
+            val pool = if (index == 0) null else policy.options[index - 1].id
+            if (pool != policy.pool) saveNetworkPolicy(pool)
+        }
+    }
+
+    private fun saveNetworkPolicy(pool: String?) {
+        val config = savedConfig ?: return
+        if (networkPolicyBusy) return
+        val generation = ++networkPolicyGeneration
+        networkPolicyBusy = true
+        networkPolicySaving = true
+        networkPolicyError = ""
+        render(manager.state.value)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO + NonCancellable) {
+                runCatching {
+                    if (pool == null) manager.resetNetworkPolicy() else manager.updateNetworkPolicy(pool)
+                }
+            }
+            if (generation != networkPolicyGeneration || savedConfig?.profileId != config.profileId) {
+                networkPolicyBusy = false
+                networkPolicySaving = false
+                loadNetworkPolicy()
+                return@launch
+            }
+            result.onSuccess {
+                networkPolicy = it
+                networkPolicyError = ""
+                toast(if (pool == null) "已恢复启动配置" else "外网访问策略已保存")
+            }.onFailure {
+                networkPolicyError = "保存失败，已保留原选择：${it.message ?: "无法连接看板"}"
+                toast("外网访问策略保存失败")
+            }
+            networkPolicyBusy = false
+            networkPolicySaving = false
+            render(manager.state.value)
+        }
+    }
+
+    private fun networkPoolLabel(pool: String): String = when (pool) {
+        "direct" -> "不使用代理（直连）"
+        "ldy" -> "ldy 代理池"
+        "claw" -> "claw 代理池"
+        else -> pool
+    }
+
+    private fun renderNetworkPolicy(state: BridgeUiState) {
+        val policy = networkPolicy
+        binding.networkPolicySelector.text = when {
+            networkPolicySaving -> "外网访问：正在保存…"
+            networkPolicyBusy -> "外网访问：读取中…"
+            policy == null -> "外网访问：未读取"
+            policy.usingLegacyDefaults -> "外网访问：继承启动配置"
+            else -> "外网访问：${networkPoolLabel(policy.pool ?: "unknown")}"
+        }
+        binding.networkPolicySelector.isEnabled = policy != null && policy.available &&
+            !networkPolicyBusy && !working && !updating && !checkingDiagnostics && state.state == "running"
+        binding.networkPolicyStatus.text = when {
+            networkPolicySaving -> "正在写入服务端共享策略"
+            networkPolicyBusy -> "正在读取服务端共享策略"
+            networkPolicyError.isNotEmpty() -> networkPolicyError
+            state.state != "running" -> "连接 Tailscale 后读取服务端策略"
+            policy == null -> "尚未读取服务端策略"
+            !policy.available -> policy.disabledReason.ifEmpty { "当前部署未开放运行时网络策略" }
+            policy.usingLegacyDefaults -> "当前继承启动配置；可选择显式直连或已配置代理池"
+            else -> "当前使用${networkPoolLabel(policy.pool ?: "")}；看板与 App 共用此状态"
+        }
+    }
+
     private fun render(state: BridgeUiState) {
         val editable = !working && !updating && !checkingDiagnostics && savedConfig != null
         binding.save.isEnabled = editable
@@ -513,6 +639,7 @@ class SettingsActivity : AppCompatActivity() {
             if (napcatSaved && napcatDiagnostic.isNotEmpty()) append("\nNapCat  ").append(napcatDiagnostic)
         }
         renderUpdate()
+        renderNetworkPolicy(state)
     }
 
     private fun applyPreferences() {
@@ -593,13 +720,21 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun populate(config: MobileConfig) {
+        val profileChanged = savedConfig?.profileId != config.profileId
         savedConfig = null
+        if (profileChanged) {
+            networkPolicy = null
+            networkPolicyError = ""
+            networkPolicySaving = false
+            networkPolicyGeneration++
+        }
         disclosure = SettingsDisclosureState.forSource(config.updateSource)
         populateConnection(config)
         populatePreferences(config)
         binding.activeProfile.text = config.profileName
         savedConfig = config
         render(manager.state.value)
+        if (profileChanged) loadNetworkPolicy()
     }
 
     private fun populateConnection(config: MobileConfig) {

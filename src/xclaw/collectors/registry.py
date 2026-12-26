@@ -14,6 +14,7 @@ from xclaw.collectors.github import GitHubReleasesCollector
 from xclaw.collectors.rss import RSSCollector
 from xclaw.config import Settings
 from xclaw.models import CollectionStats, SourceConfig, SourceType
+from xclaw.network_policy import resolve_outbound_route_async
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
 
@@ -57,11 +58,13 @@ async def run_collection(
     record_run: bool = True,
     max_age_days: int | None = None,
     now: datetime | None = None,
+    settings: Settings | None = None,
 ) -> list[CollectionStats]:
     """Run all enabled collectors concurrently with semaphore throttling and DB persistence."""
     if index_inbox and not write_vault:
         raise ValueError("Indexing inbox requires writing the vault")
     mode = "index" if index_inbox else "vault" if write_vault else "raw"
+    route = await resolve_outbound_route_async(settings, db) if settings is not None else None
     if record_run:
         run_id = f"collect-{uuid.uuid4().hex[:12]}"
         db.record_pipeline_run(run_id, "collect", "running")
@@ -108,6 +111,11 @@ async def run_collection(
                     if stats.repo_errors and not repo_etags:
                         stats.error = "All GitHub repository requests failed"
                         return stats
+                elif isinstance(collector, RSSCollector):
+                    if route is not None and route.selected:
+                        items = await collector.fetch(source, http_client, route=route)
+                    else:
+                        items = await collector.fetch(source, http_client)
                 else:
                     items = await collector.fetch(source, http_client)
                 stats.fetched = len(items)
@@ -149,7 +157,8 @@ async def run_collection(
             await asyncio.gather(*(_collect_one(s, client) for s in enabled_sources))
         )
     else:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as managed_client:
+        options = route.client_kwargs() if route is not None else {}
+        async with httpx.AsyncClient(timeout=timeout_seconds, **options) as managed_client:
             all_stats = list(
                 await asyncio.gather(
                     *(_collect_one(s, managed_client) for s in enabled_sources)

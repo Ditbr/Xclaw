@@ -478,7 +478,7 @@ async def test_watch_search_concurrency_and_briefing_fallback(workspace, monkeyp
 
     async def search_web(query, **kwargs):
         assert query == "LangGraph"
-        assert kwargs == {"settings": settings, "max_results": 5}
+        assert kwargs == {"settings": settings, "max_results": 5, "db": db}
         web_started.set()
         await local_started.wait()
         if failure in {"web", "both"}:

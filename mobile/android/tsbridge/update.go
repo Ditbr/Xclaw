@@ -3,6 +3,7 @@ package xclawts
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 const (
 	maxUpdateManifestBytes = 256 * 1024
 	maxUpdateAPKBytes      = 120 * 1024 * 1024
+	maxNetworkPolicyBytes  = 64 * 1024
 )
 
 // DownloadProgressListener receives APK download progress as a percentage.
@@ -46,6 +48,52 @@ func (b *Bridge) FetchDashboardUpdateManifest(refresh bool) (string, error) {
 		return "", errors.New("更新清单超过 256 KiB")
 	}
 	return string(body), nil
+}
+
+// FetchDashboardNetworkPolicy retrieves the shared Xclaw outbound route.
+func (b *Bridge) FetchDashboardNetworkPolicy() (string, error) {
+	return b.requestDashboardNetworkPolicy(http.MethodGet, nil)
+}
+
+// UpdateDashboardNetworkPolicy selects a validated runtime proxy pool.
+func (b *Bridge) UpdateDashboardNetworkPolicy(pool string) (string, error) {
+	if pool != "direct" && pool != "ldy" && pool != "claw" {
+		return "", errors.New("未知外网代理池")
+	}
+	payload, err := json.Marshal(struct {
+		Pool string `json:"pool"`
+	}{Pool: pool})
+	if err != nil {
+		return "", errors.New("无法编码外网访问策略")
+	}
+	return b.requestDashboardNetworkPolicy(http.MethodPut, strings.NewReader(string(payload)))
+}
+
+// ResetDashboardNetworkPolicy restores the process launch configuration.
+func (b *Bridge) ResetDashboardNetworkPolicy() (string, error) {
+	return b.requestDashboardNetworkPolicy(http.MethodDelete, nil)
+}
+
+func (b *Bridge) requestDashboardNetworkPolicy(method string, body io.Reader) (string, error) {
+	ctx, cancel, res, err := b.requestDashboardAPIWithMethod(
+		method, "api/network-policy", nil, body, 20*time.Second,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer cancel()
+	defer res.Body.Close()
+	if res.ContentLength > maxNetworkPolicyBytes {
+		return "", errors.New("外网访问策略响应过大")
+	}
+	payload, err := io.ReadAll(io.LimitReader(res.Body, maxNetworkPolicyBytes+1))
+	if err != nil || ctx.Err() != nil {
+		return "", errors.New("无法读取外网访问策略")
+	}
+	if len(payload) > maxNetworkPolicyBytes {
+		return "", errors.New("外网访问策略响应过大")
+	}
+	return string(payload), nil
 }
 
 // DownloadDashboardUpdateAPK streams a release to a private file for Android to verify.
@@ -127,6 +175,10 @@ func (b *Bridge) DownloadDashboardUpdateAPK(expectedSha256 string, expectedSize 
 }
 
 func (b *Bridge) requestDashboardAPI(path string, query url.Values, timeout time.Duration) (context.Context, context.CancelFunc, *http.Response, error) {
+	return b.requestDashboardAPIWithMethod(http.MethodGet, path, query, nil, timeout)
+}
+
+func (b *Bridge) requestDashboardAPIWithMethod(method, path string, query url.Values, body io.Reader, timeout time.Duration) (context.Context, context.CancelFunc, *http.Response, error) {
 	session := b.current()
 	if session == nil || b.GetState() != "running" {
 		return nil, nil, nil, errors.New("请先连接 Tailscale")
@@ -143,7 +195,7 @@ func (b *Bridge) requestDashboardAPI(path string, query url.Values, timeout time
 	}
 	target.RawQuery = params.Encode()
 	ctx, cancel := context.WithTimeout(session.ctx, timeout)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), body)
 	if err != nil {
 		cancel()
 		return nil, nil, nil, errors.New("无法创建看板 API 请求")
@@ -152,6 +204,9 @@ func (b *Bridge) requestDashboardAPI(path string, query url.Values, timeout time
 		req.Header.Set("Authorization", "Bearer "+cfg.token)
 	}
 	req.Header.Set("Accept-Encoding", "identity")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	res, err := session.client.Do(req)
 	if err != nil {
 		cancel()

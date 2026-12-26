@@ -1503,6 +1503,13 @@ def test_offline_dashboard_markup(db, settings):
         "napcat",
     ]
     assert not modern.external
+    assert {
+        "networkPolicyCard", "networkPolicyPool", "networkPolicyNotice", "networkPolicyBadge",
+    } <= modern.ids
+    assert 'data-action="network-policy-save"' in page.text
+    assert 'data-action="network-policy-reset"' in page.text
+    assert "/api/network-policy" in page.text
+    assert "不使用代理（直连）" in page.text
     assert 'href="/classic"' in page.text
     for hook in (
         "__xclawSetTheme",
@@ -2224,7 +2231,10 @@ def test_diagnostic_detail_probe_policy(detail_client, monkeypatch, settings):
     detail(detail_client, "ram", "hardware")
     probe.assert_not_awaited()
     detail(detail_client, "ram", "hardware", probe=True)
-    probe.assert_awaited_once_with(settings)
+    probe.assert_awaited_once()
+    assert probe.await_args.args == (settings,)
+    assert probe.await_args.kwargs["db"].db_path == settings.db_path
+    assert probe.await_args.kwargs["db"]._read_only
     for flag in (False, True):
         data = detail(detail_client, "endpoint_llm_proxy", "diagnostics", probe=flag)
         assert data["check"]["severity"] == "critical"

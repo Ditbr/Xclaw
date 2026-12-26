@@ -395,6 +395,7 @@ class Heartbeat:
                 timeout_seconds=self.settings.http_timeout_seconds,
                 max_concurrency=self.settings.max_concurrent_collectors,
                 max_age_days=self.settings.collect_max_age_days,
+                settings=self.settings,
                 record_run=False,
             )
         state = {

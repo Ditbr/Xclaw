@@ -26,6 +26,7 @@ from pydantic import ValidationError
 from xclaw.collectors.registry import CollectorRegistry
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig, SourceType
+from xclaw.network_policy import NETWORK_POLICY_KEY
 from xclaw.observability import actions
 from xclaw.observability.app import create_dashboard_app
 from xclaw.observability.controls import BOT_CONTROLS_KEY, BotControlsPolicy, load_bot_controls
@@ -120,6 +121,7 @@ def test_post_requires_bearer_header_before_revealing_capability(workspace):
 @pytest.mark.parametrize(("method", "path"), [
     ("PUT", "/api/bot-controls"), ("POST", "/api/bot-controls/channels/feishu"),
     ("PUT", GROUP_USERS), ("DELETE", GROUP_USERS + "/onebot/12345/67890"),
+    ("PUT", "/api/network-policy"), ("DELETE", "/api/network-policy"),
 ])
 def test_bot_control_write_capability(workspace, method, path):
     settings, db = workspace
@@ -142,6 +144,58 @@ def test_bot_control_write_capability(workspace, method, path):
     settings.dashboard_token = ""
     assert dashboard(settings, db).request(method, path, json={}).status_code == 403
     assert not audit_path(settings).exists()
+
+
+def test_network_policy_api_persistence_reset_and_redaction(workspace):
+    settings, db = workspace
+    settings.proxy_pool_ldy_url = PROXY_URL
+    with dashboard(settings, db) as client:
+        initial = client.get("/api/network-policy").json()
+        assert initial["pool"] is None
+        assert initial["using_legacy_defaults"] is True
+        assert initial["options"] == [
+            {"id": "direct", "available": True},
+            {"id": "ldy", "available": True},
+            {"id": "claw", "available": False},
+        ]
+        assert PROXY_URL not in json.dumps(initial)
+
+        assert client.put("/api/network-policy", json={"pool": "claw"}).status_code == 409
+        assert client.put(
+            "/api/network-policy", json={"pool": "ldy", "proxy_url": PROXY_URL},
+        ).status_code == 422
+        assert client.put("/api/network-policy", json={"pool": "unknown"}).status_code == 422
+        response = client.put("/api/network-policy", json={"pool": "ldy"})
+        assert response.is_success
+        assert response.json()["pool"] == "ldy"
+        assert db.get_app_setting(NETWORK_POLICY_KEY) == "ldy"
+        assert Database(settings.db_path).get_app_setting(NETWORK_POLICY_KEY) == "ldy"
+
+        assert client.put("/api/network-policy", json={"pool": "direct"}).json()["pool"] == "direct"
+        reset = client.delete("/api/network-policy")
+        assert reset.is_success
+        assert reset.json()["using_legacy_defaults"] is True
+        assert db.get_app_setting(NETWORK_POLICY_KEY) is None
+
+    audit = audit_path(settings).read_text(encoding="utf-8")
+    assert "from_pool" in audit and '"to_pool": "ldy"' in audit
+    assert PROXY_URL not in audit
+
+
+def test_network_policy_audit_failure_rolls_back(workspace, monkeypatch):
+    settings, db = workspace
+    monkeypatch.setattr(
+        actions.ActionAuditLog, "append", Mock(side_effect=OSError("audit unavailable")),
+    )
+    client = TestClient(
+        create_dashboard_app(settings, db, start_alert_monitor=False),
+        headers={"Authorization": f"Bearer {settings.dashboard_token}"},
+        raise_server_exceptions=False,
+    )
+    with client:
+        response = client.put("/api/network-policy", json={"pool": "direct"})
+    assert response.status_code == 500
+    assert db.get_app_setting(NETWORK_POLICY_KEY) is None
 
 
 def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(workspace):

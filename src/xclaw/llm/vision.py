@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from xclaw.config import Settings, has_api_key
+from xclaw.network_policy import resolve_outbound_route_async
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -114,8 +115,14 @@ async def analyze_image(
             ],
         }
     ]
+    route = await resolve_outbound_route_async(settings, db)
     async with AsyncExitStack() as stack:
         if client is None:
+            http_client = None
+            if route.selected:
+                http_client = await stack.enter_async_context(httpx.AsyncClient(
+                    **route.client_kwargs(), timeout=timeout,
+                ))
             client = await stack.enter_async_context(
                 AsyncOpenAI(
                     api_key=key,
@@ -127,6 +134,7 @@ async def analyze_image(
                         write=timeout if cap_phase_timeouts else 20.0,
                         pool=timeout if cap_phase_timeouts else 10.0,
                     ),
+                    **({"http_client": http_client} if http_client is not None else {}),
                 )
             )
 

@@ -79,6 +79,8 @@ sudo systemctl restart tailscaled
 
 将 GOST 安装至 `/usr/local/bin/gost`，并将服务模板复制到 `/etc/systemd/system/xclaw-local-proxy.service`。在 `/etc/xclaw/local-proxy.env` 中设置 `XCLAW_PROXY_UPSTREAM` 指向外部上游 HTTP 或 SOCKS5 代理（如 `socks5://proxy.example.com:1080`），然后执行 `sudo systemctl enable --now xclaw-local-proxy` 启用。在 Xclaw 容器 `.env` 中配置 `HTTPS_PROXY=http://host.docker.internal:18080`，并将国内及内网域名写入 `NO_PROXY`。默认监听 `172.17.0.1`，若 Docker 网桥网段不同请同步调整，参考 [GOST CLI 文档](https://gost.run/en/reference/configuration/cmd/)。
 
+如需在看板和 Android 设置中运行时切换 **直连 / ldy / claw**，另行为 Xclaw 准备两个本地代理入口，并在服务端 `.env` 设置 `XCLAW_PROXY_POOL_LDY_URL` 与 `XCLAW_PROXY_POOL_CLAW_URL`。这些入口可使用 sing-box 独立 inbound 固定到不同 outbound，但不要修改全局 `route.final`，也不要影响宿主机其他服务。启用 Dashboard Actions 后，两端共享同一运行时策略；未选择时完整继承启动配置，恢复默认也无需改 `.env` 或重启。通用配置片段、安全边界与新请求生效语义见 [中国大陆环境出网与镜像源配置](../docs/deploy.md#中国大陆环境出网与镜像源配置)。
+
 ## 宿主机同步脚本与定时任务（Cron）
 
 宿主机需安装 Bash、Git、SSH、Python 3.6+、支持 PBKDF2 的 OpenSSL 与 `flock`。请使用具备 Docker 执行权限以及 Vault/备份目录写权限的调度账号（能够维持容器 UID/GID 归属），并将同步脚本与公共辅助库一并安装：

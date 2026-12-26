@@ -37,6 +37,7 @@ from xclaw.models import (
     compute_url_hash,
     normalize_url,
 )
+from xclaw.network_policy import OutboundRoute, resolve_outbound_route_async
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.office import (
     LEGACY_OFFICE_MESSAGE,
@@ -220,18 +221,33 @@ def _validate_proxy_target(url: str) -> httpx.URL:
     return target
 
 
-def _public_fetch_client(proxy_url: str) -> httpx.AsyncClient:
-    if proxy_url:
+def _public_fetch_client(
+    proxy_url: str, route: OutboundRoute | None = None,
+) -> httpx.AsyncClient:
+    effective_proxy = route.proxy_url if route is not None and route.selected else proxy_url
+    if effective_proxy:
         try:
-            proxy = httpx.URL(proxy_url)
+            proxy = httpx.URL(effective_proxy)
             if proxy.scheme not in {"http", "https", "socks5", "socks5h"} or not proxy.host:
                 raise ValueError
         except (ValueError, httpx.InvalidURL):
             raise IngestError("Invalid outbound proxy URL") from None
-    return httpx.AsyncClient(
-        **({"proxy": proxy_url} if proxy_url else {}),
-        follow_redirects=False, trust_env=False, limits=httpx.Limits(max_keepalive_connections=0),
+    options = (
+        route.client_kwargs(legacy_proxy_url=proxy_url, legacy_trust_env=False)
+        if route is not None
+        else {**({"proxy": proxy_url} if proxy_url else {}), "trust_env": False}
     )
+    return httpx.AsyncClient(
+        **options, follow_redirects=False, limits=httpx.Limits(max_keepalive_connections=0),
+    )
+
+
+def _routed_public_fetch_client(
+    proxy_url: str, route: OutboundRoute | None,
+) -> httpx.AsyncClient:
+    if route is not None and route.selected:
+        return _public_fetch_client(proxy_url, route)
+    return _public_fetch_client(proxy_url)
 
 
 async def _fetch(
@@ -371,31 +387,38 @@ def _string(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-async def fetch_public_rss(url: str, *, timeout_seconds: float, proxy_url: str = "") -> bytes:
+async def fetch_public_rss(
+    url: str, *, timeout_seconds: float, proxy_url: str = "",
+    route: OutboundRoute | None = None,
+) -> bytes:
     """Fetch a runtime RSS feed, validating each redirect target."""
     proxy_url = proxy_url.strip()
-    async with _public_fetch_client(proxy_url) as client:
+    effective_proxy = route.proxy_url if route is not None and route.selected else proxy_url
+    async with _routed_public_fetch_client(proxy_url, route) as client:
         _, response = await _fetch(
             url, client=client, timeout_seconds=timeout_seconds, resolver=None,
-            pin_dns=not proxy_url, proxied=bool(proxy_url),
+            pin_dns=not effective_proxy, proxied=bool(effective_proxy),
         )
         return response.content
 
 
 async def fetch_public_https_bytes(
     url: str, *, timeout_seconds: float, max_bytes: int, client: httpx.AsyncClient | None = None,
-    proxy_url: str = "",
+    proxy_url: str = "", route: OutboundRoute | None = None,
 ) -> bytes:
     """Fetch a bounded HTTPS resource, validating each redirect."""
     proxy_url = proxy_url.strip()
+    effective_proxy = route.proxy_url if route is not None and route.selected else proxy_url
     session = (
-        _public_fetch_client(proxy_url) if client is None or proxy_url else nullcontext(client)
+        _routed_public_fetch_client(proxy_url, route)
+        if client is None or effective_proxy or (route is not None and route.selected)
+        else nullcontext(client)
     )
     async with session as fetch_client:
         _, response = await _fetch(
             url, client=fetch_client, timeout_seconds=timeout_seconds, resolver=None,
-            pin_dns=not proxy_url, proxied=bool(proxy_url), max_bytes=max_bytes, https_only=True,
-            headers={"Connection": "close"},
+            pin_dns=not effective_proxy, proxied=bool(effective_proxy), max_bytes=max_bytes,
+            https_only=True, headers={"Connection": "close"},
         )
         return response.content
 
@@ -406,15 +429,19 @@ async def fetch_url_content(
     settings: Settings,
     client: httpx.AsyncClient | None = None,
     resolver: Resolver | None = None,
+    db: Database | None = None,
 ) -> FetchedPage:
     """Fetch a public page or structured source. Inject a trusted client for tests."""
     parsed = _parse_url(url.strip())
     if client is not None:
         return await _extract(parsed, settings, client, resolver, pin_dns=False)
     proxy_url = settings.outbound_proxy_url.strip()
-    async with _public_fetch_client(proxy_url) as safe_client:
+    route = await resolve_outbound_route_async(settings, db)
+    effective_proxy = route.proxy_url if route.selected else proxy_url
+    async with _routed_public_fetch_client(proxy_url, route) as safe_client:
         return await _extract(
-            parsed, settings, safe_client, resolver, pin_dns=not proxy_url, proxied=bool(proxy_url)
+            parsed, settings, safe_client, resolver,
+            pin_dns=not effective_proxy, proxied=bool(effective_proxy),
         )
 
 
@@ -589,7 +616,7 @@ async def ingest_url(
     normalized_url = normalize_url(requested_url)
     async def make_item(url: str) -> RawItem:
         page = await fetch_url_content(
-            requested_url, settings=settings, client=client, resolver=resolver
+            requested_url, settings=settings, client=client, resolver=resolver, db=db,
         )
         return RawItem(
             source_id=MANUAL_SOURCE_ID,

@@ -24,6 +24,12 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.models import SourceConfig
+from xclaw.network_policy import (
+    NETWORK_POLICY_KEY,
+    ProxyPool,
+    pool_endpoint,
+    resolve_outbound_route_async,
+)
 from xclaw.observability.alerts import BEIJING_TIME, PushPlusNotifier
 from xclaw.observability.controls import BotControlsPolicy, update_bot_controls
 from xclaw.observability.queries import LATENCY_BASELINE_KEY, pipeline_health
@@ -217,7 +223,9 @@ def _probe_address(url: str, default_ports: dict[str, int], error_message: str) 
     raise ActionPreconditionError(error_message)
 
 
-async def _probe_llm_upstream(settings: Settings, timeout: float = 8.0) -> _LLMProbeResult:
+async def _probe_llm_upstream(
+    settings: Settings, timeout: float = 8.0, db: Database | None = None,
+) -> _LLMProbeResult:
     targets: dict[tuple[str, str], list[str]] = {}
     for label, base_url, api_key in (
         ("l1", settings.l1_base_url, settings.l1_api_key),
@@ -233,6 +241,9 @@ async def _probe_llm_upstream(settings: Settings, timeout: float = 8.0) -> _LLMP
 
     probed_targets = ",".join("/".join(labels) for labels in targets.values())
     proxy_url = settings.llm_proxy_url.strip()
+    route = await resolve_outbound_route_async(settings, db)
+    if route.selected:
+        proxy_url = route.proxy_url
     proxy_latency_ms = None
     if proxy_url:
         host, port = _probe_address(proxy_url, _PROXY_PORTS, "代理地址配置无效，无法执行探活。")
@@ -503,6 +514,33 @@ def persist_bot_controls(
     return summary
 
 
+def persist_network_policy(settings: Settings, pool: ProxyPool | None) -> str:
+    if pool is not None and pool != "direct" and not pool_endpoint(settings, pool):
+        raise ActionPreconditionError(f"代理池 {pool} 尚未配置本地入口。")
+    summary = ""
+
+    def audited_update(current: str | None) -> str | None:
+        nonlocal summary
+        before = current or "legacy"
+        after = pool or "legacy"
+        changed = before != after
+        summary = (
+            f"外部代理池已切换为 {after}。" if changed else "外部代理池设置无需更新。"
+        )
+        outcome = ActionOutcome("completed" if changed else "noop", summary, {
+            "from_pool": before, "to_pool": after, "changed": changed,
+        })
+        ActionAuditLog(settings.data_dir).append(
+            "update_network_policy" if pool is not None else "reset_network_policy",
+            uuid4().hex, outcome,
+            label="更新外部代理池" if pool is not None else "恢复默认外网访问",
+        )
+        return pool
+
+    Database(settings.db_path).update_app_setting(NETWORK_POLICY_KEY, audited_update)
+    return summary
+
+
 def persist_watch_job_update(
     settings: Settings, job_id: int, body: WatchJobUpdateRequest,
 ) -> str | None:
@@ -667,7 +705,9 @@ class DashboardActionRunner:
         raise UnknownActionError("未知修复动作。")
 
     async def _check_llm_latency(self, *, reset: bool) -> ActionOutcome:
-        result = await _probe_llm_upstream(self._settings)
+        result = await _probe_llm_upstream(
+            self._settings, db=Database(self._settings.db_path),
+        )
         if result.errors:
             error = "；".join(result.errors)
             if reset:
@@ -879,6 +919,7 @@ class DashboardActionRunner:
             timeout_seconds=settings.http_timeout_seconds,
             max_concurrency=settings.max_concurrent_collectors,
             max_age_days=settings.collect_max_age_days,
+            settings=settings,
         )
         fetched = sum(source.fetched for source in stats)
         inserted = sum(source.inserted for source in stats)

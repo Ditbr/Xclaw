@@ -16,7 +16,9 @@ import httpx
 
 from xclaw.config import Settings
 from xclaw.models import RawItem, SourceType
+from xclaw.network_policy import resolve_outbound_route_async
 from xclaw.pipeline.errors import IngestError
+from xclaw.storage.db import Database
 
 logger = logging.getLogger(__name__)
 
@@ -313,7 +315,8 @@ def extract_arxiv_pdf_sections(
 
 
 async def fetch_arxiv_fulltext(
-    item: RawItem, settings: Settings, *, client: httpx.AsyncClient | None = None
+    item: RawItem, settings: Settings, *, client: httpx.AsyncClient | None = None,
+    db: Database | None = None,
 ) -> tuple[str, str] | None:
     """Try the available paper formats in order, falling back to the abstract on failure."""
     if (
@@ -330,7 +333,10 @@ async def fetch_arxiv_fulltext(
     timeout = min(settings.http_timeout_seconds, settings.arxiv_fulltext_timeout_seconds)
     max_chars = settings.arxiv_fulltext_max_chars
     proxy_url = settings.outbound_proxy_url.strip()
-    proxy_options = {"proxy_url": proxy_url} if proxy_url else {}
+    route = await resolve_outbound_route_async(settings, db)
+    proxy_options = (
+        {"route": route} if route.selected else {"proxy_url": proxy_url} if proxy_url else {}
+    )
     state = _state
     for source, (host, path, max_bytes) in _SOURCES.items():
         circuit = state.hosts.setdefault(host, _HostCircuit())

@@ -949,7 +949,7 @@ async def test_feishu_guest_bare_link_is_read_only(workspace, monkeypatch):
     await service.drain()
     denied_tool = json.loads(router.requests[1][0][-1]["content"])
     assert denied_tool["error"] == "Unknown tool: ingest_url"
-    fetch.assert_awaited_once_with(url, settings=settings)
+    fetch.assert_awaited_once_with(url, settings=settings, db=db)
     archive.assert_not_called()
     assert db.get_stats() == stats
     assert sorted(settings.vault_dir.rglob("*.md")) == vault_files
@@ -1710,7 +1710,7 @@ async def test_feishu_agent_calls_web_search_and_ingest_tools(workspace, monkeyp
         [choice({"content": f"已归档 [{note.doc_id}]。"}, "stop")],
     ])
 
-    async def search(query, *, settings, max_results, time_range):
+    async def search(query, *, settings, max_results, time_range, db):
         assert (query, max_results, time_range) == ("cursor", 5, None)
         return WebSearchResponse(
             "tavily", [WebSearchHit("Cursor", source_url, "Replay offsets", "Tavily")]
@@ -1782,7 +1782,7 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     )
     url = "https://example.test/replay-guide"
 
-    async def search(query, *, settings, max_results, time_range):
+    async def search(query, *, settings, max_results, time_range, db):
         assert (query, max_results, time_range) == ("事件流游标回放 最佳实践", 5, "week")
         hit = WebSearchHit("事件流回放指南", url, web_snippet, "Tavily")
         return WebSearchResponse("tavily", [hit])
@@ -1833,7 +1833,7 @@ async def test_feishu_agent_synthesizes_large_search_results_on_last_step(worksp
         for index in range(5)
     ]
 
-    async def search(query, *, settings, max_results, time_range):
+    async def search(query, *, settings, max_results, time_range, db):
         assert (query, max_results, time_range) == ("google-gemini gemini-cli", 5, None)
         return WebSearchResponse("zero-key", hits)
 

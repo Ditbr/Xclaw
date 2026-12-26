@@ -1782,7 +1782,7 @@ class AssistantService:
             if not argument:
                 await self._send_text(message_id, "用法：/web <关键词>")
             else:
-                response = await web_search(argument, settings=self._settings)
+                response = await web_search(argument, settings=self._settings, db=self._db)
                 await self._send_reply_card(message_id, build_web_search_card(argument, response))
             return
 

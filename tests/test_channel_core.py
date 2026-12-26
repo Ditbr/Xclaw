@@ -425,7 +425,7 @@ async def test_group_user_web_and_watchlist_rules_gate_tools_and_commands(
     search.assert_not_awaited()
     assert db.list_watch_jobs(chat) == []
     await text("admin-web", "/web test", sender="uid-admin")
-    search.assert_awaited_once_with("test", settings=settings)
+    search.assert_awaited_once_with("test", settings=settings, db=db)
     await text("admin-job", "/remind 09:00 test", sender="uid-admin")
     assert len(db.list_watch_jobs(chat)) == 1
 

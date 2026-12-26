@@ -121,6 +121,37 @@ async def test_update_relay_uses_outbound_proxy_fallback(
         assert relay._http_proxy is bool(expected)
 
 
+async def test_update_relay_cache_is_keyed_by_selected_pool(tmp_path, monkeypatch):
+    from xclaw.network_policy import NETWORK_POLICY_KEY, OutboundRoute
+
+    settings = Settings(
+        _env_file=None, data_dir=tmp_path, android_update_proxy_url="http://legacy.example.test",
+        proxy_pool_ldy_url="http://ldy.example.test:18082",
+    )
+    db = Database(settings.db_path)
+    db.init_schema()
+    db.set_app_setting(NETWORK_POLICY_KEY, "direct")
+    relay = updates.AndroidUpdateRelay(settings, db)
+    created = []
+    original_client = updates.httpx.AsyncClient
+
+    def client(**kwargs):
+        created.append(kwargs)
+        return original_client(**kwargs)
+
+    monkeypatch.setattr(updates.httpx, "AsyncClient", client)
+    direct, direct_http = relay._get_routed_client(OutboundRoute("direct", trust_env=False))
+    ldy, ldy_http = relay._get_routed_client(
+        OutboundRoute("ldy", settings.proxy_pool_ldy_url, trust_env=False),
+    )
+    assert relay._get_routed_client(OutboundRoute("direct", trust_env=False))[0] is direct
+    assert direct is not ldy
+    assert direct_http is False and ldy_http is True
+    assert created[0]["proxy"] is None and created[0]["trust_env"] is False
+    assert created[1]["proxy"] == settings.proxy_pool_ldy_url
+    await relay.aclose()
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("version_code", 0),
     ("version_code", True),
