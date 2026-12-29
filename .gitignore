@@ -12,6 +12,7 @@ build/
 .env
 .env.local
 config/plugins/
+proxy-pools/
 
 # Local Runtime Data (SQLite & Generated Vault)
 data/
