@@ -27,6 +27,7 @@ from xclaw.models import SourceConfig
 from xclaw.network_policy import (
     NETWORK_POLICY_KEY,
     ProxyPool,
+    llm_uses_dedicated_proxy,
     pool_endpoint,
     resolve_outbound_route_async,
 )
@@ -241,9 +242,10 @@ async def _probe_llm_upstream(
 
     probed_targets = ",".join("/".join(labels) for labels in targets.values())
     proxy_url = settings.llm_proxy_url.strip()
-    route = await resolve_outbound_route_async(settings, db)
-    if route.selected:
-        proxy_url = route.proxy_url
+    if not llm_uses_dedicated_proxy(settings):
+        route = await resolve_outbound_route_async(settings, db)
+        if route.selected:
+            proxy_url = route.proxy_url
     proxy_latency_ms = None
     if proxy_url:
         host, port = _probe_address(proxy_url, _PROXY_PORTS, "代理地址配置无效，无法执行探活。")

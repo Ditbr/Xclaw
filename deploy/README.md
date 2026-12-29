@@ -7,6 +7,7 @@
 | [README.md](README.md) | 生产部署资产安装与运维说明 |
 | [Dockerfile.app](Dockerfile.app) | 基于单层基础镜像构建的轻量 3 层应用镜像 |
 | [docker-compose.napcat.yml](docker-compose.napcat.yml) | 可选的 NapCat OneBot v11 Compose 叠加配置 |
+| [docker-compose.proxy-runtime.yml](docker-compose.proxy-runtime.yml) | 内置 sing-box 代理池的可选只读挂载 |
 | [napcat/napcat.json.example](napcat/napcat.json.example) | NapCat 运行时配置示例 |
 | [napcat/onebot11.json.example](napcat/onebot11.json.example) | OneBot 正向 WebSocket 服务配置示例 |
 | [scripts/rebuild-base-image.sh](scripts/rebuild-base-image.sh) | 构建单层基础镜像 `xclaw-base:local` 与轻量应用镜像 |
@@ -79,7 +80,15 @@ sudo systemctl restart tailscaled
 
 将 GOST 安装至 `/usr/local/bin/gost`，并将服务模板复制到 `/etc/systemd/system/xclaw-local-proxy.service`。在 `/etc/xclaw/local-proxy.env` 中设置 `XCLAW_PROXY_UPSTREAM` 指向外部上游 HTTP 或 SOCKS5 代理（如 `socks5://proxy.example.com:1080`），然后执行 `sudo systemctl enable --now xclaw-local-proxy` 启用。在 Xclaw 容器 `.env` 中配置 `HTTPS_PROXY=http://host.docker.internal:18080`，并将国内及内网域名写入 `NO_PROXY`。默认监听 `172.17.0.1`，若 Docker 网桥网段不同请同步调整，参考 [GOST CLI 文档](https://gost.run/en/reference/configuration/cmd/)。
 
-如需在看板和 Android 设置中运行时切换 **直连 / ldy / claw**，另行为 Xclaw 准备两个本地代理入口，并在服务端 `.env` 设置 `XCLAW_PROXY_POOL_LDY_URL` 与 `XCLAW_PROXY_POOL_CLAW_URL`。这些入口可使用 sing-box 独立 inbound 固定到不同 outbound，但不要修改全局 `route.final`，也不要影响宿主机其他服务。启用 Dashboard Actions 后，两端共享同一运行时策略；未选择时完整继承启动配置，恢复默认也无需改 `.env` 或重启。通用配置片段、安全边界与新请求生效语义见 [中国大陆环境出网与镜像源配置](../docs/deploy.md#中国大陆环境出网与镜像源配置)。
+看板和 Android 共用服务端的外网访问设置。已有独立代理入口时，可通过 `XCLAW_PROXY_POOL_LDY_URL` 和 `XCLAW_PROXY_POOL_CLAW_URL` 接入。也可启用 [内置代理池](../docs/deploy.md#内置代理池)，由 Dashboard 管理专用 sing-box 进程。
+
+启用内置模块时，将与容器架构匹配的 sing-box 1.12+ 可执行文件和本地代理池源文件放在宿主机，分别用 `PROXY_RUNTIME_BIN_HOST` 与 `PROXY_POOLS_HOST_DIR` 指定位置。首次启动时在 Compose 命令中附加叠加配置。运行 NapCat 时，在同一条命令中带上其叠加文件和所需 Profile。
+
+```bash
+docker compose -f docker-compose.yml -f deploy/docker-compose.proxy-runtime.yml up -d
+```
+
+当 `.env` 启用 `XCLAW_PROXY_RUNTIME_ENABLED=true` 且宿主机项目目录已有代理池叠加文件时，`hot-update.sh` 会自动带上该文件。首次启用前需把叠加文件放到宿主机的 `deploy/` 目录或 Compose 项目根目录。
 
 ## 宿主机同步脚本与定时任务（Cron）
 

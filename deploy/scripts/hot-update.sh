@@ -55,6 +55,14 @@ update_on_host() (
             break
         fi
     done
+    if [[ -f .env ]] && grep -Eiq \
+        "^[[:space:]]*(export[[:space:]]+)?XCLAW_PROXY_RUNTIME_ENABLED[[:space:]]*=[[:space:]]*(true|\"true\"|'true')[[:space:]]*($|#)" .env; then
+        if [[ -f deploy/docker-compose.proxy-runtime.yml ]]; then
+            compose+=(-f deploy/docker-compose.proxy-runtime.yml)
+        elif [[ -f docker-compose.proxy-runtime.yml ]]; then
+            compose+=(-f docker-compose.proxy-runtime.yml)
+        fi
+    fi
     for profile in "${profiles[@]}"; do
         compose+=(--profile "$profile")
     done

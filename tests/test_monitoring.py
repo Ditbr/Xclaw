@@ -940,6 +940,48 @@ async def test_probe_configured_endpoints(db, settings, diagnostic_inputs):
     assert result["probes"] == probes
 
 
+@pytest.mark.parametrize("pool", ["direct", "ldy", "claw"])
+async def test_endpoint_probes_keep_dedicated_llm_proxy(db, settings, monkeypatch, pool):
+    from xclaw.network_policy import NETWORK_POLICY_KEY
+
+    async def connect(host, port):
+        raise ConnectionRefusedError()
+
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    settings.llm_preserve_dedicated_proxy = True
+    settings.llm_proxy_url = "http://fixture:fixture-password@dedicated.example.test:8080"
+    settings.proxy_pool_ldy_url = "http://ldy.example.test:18082"
+    settings.proxy_pool_claw_url = "http://claw.example.test:18083"
+    settings.onebot_ws_url = ""
+    db.set_app_setting(NETWORK_POLICY_KEY, pool)
+
+    probes = {item["name"]: item for item in await probe_configured_endpoints(settings, db=db)}
+    assert probes["llm_proxy"]["target_masked"] == "http://dedicated.example.test:8080"
+    assert "fixture-password" not in json.dumps(probes)
+    assert ("outbound_pool" in probes) == (pool != "direct")
+
+
+@pytest.mark.parametrize(("state", "listening", "severity"), [
+    ("running", True, "passed"), ("running", False, "warning"), ("degraded", True, "warning"),
+    ("starting", False, "warning"), ("error", False, "critical"), ("stopped", False, "critical"),
+])
+def test_proxy_runtime_diagnostics(db, settings, diagnostic_inputs, state, listening, severity):
+    from xclaw.proxy_runtime import disabled_runtime_status
+
+    settings.proxy_runtime_enabled = True
+    runtime = disabled_runtime_status(settings)
+    runtime["state"] = state
+    runtime["pools"]["ldy"].update(configured=True, listening=listening)
+    result = evaluate_diagnostics(
+        db, settings, **diagnostic_inputs, runtime_status=runtime, now=NOW,
+    )
+    [check] = [row for row in result["checks"] if row["id"] == "proxy_runtime"]
+    assert check["severity"] == severity
+    assert check["details"] == {
+        "state": state, "configured_pools": 1, "listening_pools": int(listening),
+    }
+
+
 def trace(
     db,
     run_id,

@@ -181,7 +181,7 @@ XCLAW_PROXY_POOL_CLAW_URL=http://host.docker.internal:18083
 
 启用 `XCLAW_DASHBOARD_ENABLE_ACTIONS=true` 并配置非空 Dashboard Token 后，可在看板「机器人与权限 → 外网访问」或 Android「设置 → 外网访问」选择 **不使用代理（直连）**、**ldy** 或 **claw**。两端读写同一个服务端 SQLite 策略；App 不会将选择保存到服务器配置档。未配置端点的代理池会显示为不可用，API 与审计只记录池名称，不返回代理 URL、订阅地址或认证信息。
 
-未设置运行时策略时保持原有 `XCLAW_*PROXY_URL` 与环境代理行为。显式直连会同时绕过旧专用代理和环境代理；显式代理池会覆盖它们。选择仅影响 Xclaw 的联网搜索、URL 入库、RSS/普通采集、arXiv 正文、模型、Embedding、视觉、生图与 Android 更新中继，不修改宿主机或其他服务路由。每个新操作读取一次路由快照，在途流式响应、下载和整轮采集不会中途切换；「恢复启动配置」可删除运行时选择并回到兼容模式。
+未设置运行时策略时沿用 `XCLAW_*PROXY_URL` 与环境代理。显式直连会绕过专用代理和环境代理，显式代理池会覆盖它们。校园或其他需要固定 L1/L2 出口的部署可同时设置 `XCLAW_LLM_PRESERVE_DEDICATED_PROXY=true` 和 `XCLAW_LLM_PROXY_URL`，让 L1/L2 模型调用和探活始终使用专用代理。策略适用于 Xclaw 联网搜索、URL 入库、RSS/普通采集、arXiv 正文、模型、Embedding、视觉、生图与 Android 更新中继。每个新操作读取一次路由快照，「恢复启动配置」会删除运行时选择。
 
 若使用 sing-box 提供两个池，建议新增仅监听 Docker 网桥的 Xclaw 专用 mixed inbound，并按 inbound 固定到对应 outbound。下面是需合并进现有配置的片段，outbound 名称仅为占位符，实际网桥地址应按部署环境调整，且不得向公网开放无认证代理：
 
@@ -205,6 +205,24 @@ XCLAW_PROXY_POOL_CLAW_URL=http://host.docker.internal:18083
 > **注意**：
 > 1. `HTTP_PROXY` / `HTTPS_PROXY` 适用于默认 `httpx` 客户端（常规采集器与联网搜索）；`httpx` 不解析 `NO_PROXY` 中的 CIDR 网段（如 `172.17.0.0/16`），内部地址请直接列出主机名或精确 IP（如 `172.17.0.1`、`napcat`、`host.docker.internal`）。
 > 2. 出于 SSRF 防护，公网 URL 入库、自定义 RSS、arXiv 正文增强与 Android 更新中继默认 `trust_env=False`（忽略环境代理）；如需走可信外网代理，请显式配置 `XCLAW_OUTBOUND_PROXY_URL`（仍会逐跳校验重定向与拦截私网/回环/本地主机名，并由看板 `outbound_proxy` 自动探活）。修改后重建对应容器并查看采集与机器人日志。上述环境变量作用于容器运行期，Docker 镜像拉取/构建代理需单独配置，详见 [HTTPX 代理环境变量文档](https://www.python-httpx.org/environment_variables/)。
+
+### 内置代理池
+
+在 Dashboard 同一进程中托管两个 Xclaw 专用池时，使用 sing-box 1.12+，并通过 `.env` 配置本地 sing-box JSON 或 Clash YAML 导出文件。按需为 `ldy`、`claw` 或两个池配置来源。源文件可能包含凭据，应保存于受限目录并通过只读挂载提供给 Dashboard。
+
+```dotenv
+XCLAW_PROXY_RUNTIME_ENABLED=true
+XCLAW_PROXY_POOL_LDY_SOURCE=/app/proxy-pools/ldy.yaml
+XCLAW_PROXY_POOL_CLAW_SOURCE=/app/proxy-pools/claw.json
+XCLAW_PROXY_POOL_LDY_URL=http://dashboard:18082
+XCLAW_PROXY_POOL_CLAW_URL=http://dashboard:18083
+```
+
+分别使用 `XCLAW_PROXY_POOL_LDY_LABEL`、`XCLAW_PROXY_POOL_CLAW_LABEL` 自定义池标签。分容器运行的机器人通过 Compose 内部 `dashboard` 服务名访问监听端口。单进程本地使用时，可省略池 URL，Xclaw 会根据 `XCLAW_PROXY_POOL_*_LISTEN` 计算端点。混合代理入口供可信网络内的 Xclaw 组件使用，请保持 Compose 默认的端口隔离，本机部署可将入口限制到回环地址。挂载和热更新方式见 [部署脚本说明](../deploy/README.md#可选-docker-网桥代理)。
+
+Dashboard 启动时会编译配置并监管 sing-box，生成的配置默认位于数据目录的 `runtime/proxy-pools/`。通过看板或 `POST /api/network-policy/runtime/{action}` 可执行 `start`、`stop`、`reload` 或 `restart`。替换只读来源文件后，执行 `reload` 读取更新后的节点。`GET /api/network-policy` 返回状态、节点数和监听结果，操作写入审计日志。
+
+命令 `xclaw proxy-runtime --check-only` 会调用 sing-box 检查临时编译配置。独立运行时，可在未启动同工作区 Dashboard 托管实例的情况下使用 `xclaw proxy-runtime`。如需为指定节点域名保留最近可用的 DNS 地址，填写 `XCLAW_PROXY_RUNTIME_LKG_DNS_DOMAIN` 与 `XCLAW_PROXY_RUNTIME_LKG_DNS_UPSTREAMS`（逗号分隔的 IP），并让节点的 `domain_resolver` 指向 `XCLAW_PROXY_RUNTIME_LKG_DNS_TAG`。初始地址可来自 `XCLAW_PROXY_RUNTIME_LKG_DNS_SEED_FILE` 指定的只读 JSON，其中 `ip` 应为该节点的公网 IPv4。
 
 ## 备份与恢复 SQLite 与 Vault
 

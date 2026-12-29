@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     llm_max_retries: int = Field(default=1, ge=0, le=5)
     llm_structured_max_retries: int = Field(default=1, ge=0, le=3)
     llm_proxy_url: str = Field(default="", repr=False)
+    llm_preserve_dedicated_proxy: bool = False
     l1_base_url: str = "https://api.deepseek.com/v1"
     l1_api_key: str = ""
     l1_model: str = "deepseek-chat"
@@ -148,6 +149,20 @@ class Settings(BaseSettings):
     outbound_proxy_url: str = Field(default="", repr=False)
     proxy_pool_ldy_url: str = Field(default="", repr=False)
     proxy_pool_claw_url: str = Field(default="", repr=False)
+    proxy_pool_ldy_label: str = "灵动云代理池"
+    proxy_pool_claw_label: str = "独角兽代理池"
+    proxy_runtime_enabled: bool = False
+    proxy_runtime_bin: str = "/usr/local/bin/sing-box"
+    proxy_runtime_config_dir: Path | None = None
+    proxy_pool_ldy_source: Path | None = Field(default=None, repr=False)
+    proxy_pool_claw_source: Path | None = Field(default=None, repr=False)
+    proxy_pool_ldy_listen: str = "0.0.0.0:18082"
+    proxy_pool_claw_listen: str = "0.0.0.0:18083"
+    proxy_runtime_dns_server: str = "223.5.5.5"
+    proxy_runtime_lkg_dns_domain: str = Field(default="", repr=False)
+    proxy_runtime_lkg_dns_upstreams: str = Field(default="", repr=False)
+    proxy_runtime_lkg_dns_seed_file: Path | None = Field(default=None, repr=False)
+    proxy_runtime_lkg_dns_tag: str = "ldy-node-dns"
     max_concurrent_collectors: int = 4
     collect_max_age_days: int = Field(default=30, ge=0)
 

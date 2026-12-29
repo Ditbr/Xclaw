@@ -26,7 +26,11 @@ from openai.types.chat.completion_create_params import ResponseFormat
 from pydantic import BaseModel, ValidationError
 
 from xclaw.config import Settings, has_api_key
-from xclaw.network_policy import resolve_outbound_route_async
+from xclaw.network_policy import (
+    OutboundRoute,
+    llm_uses_dedicated_proxy,
+    resolve_outbound_route_async,
+)
 from xclaw.storage.db import Database
 
 ModelTier = Literal["fast", "strong"]
@@ -178,8 +182,12 @@ class ModelRouter:
             stack = self._stack
             if stack is None:
                 raise RuntimeError("Use ModelRouter inside an async with block")
-            route = await resolve_outbound_route_async(self._settings, self._db)
-            cache_key = (tier, route.cache_key)
+            if llm_uses_dedicated_proxy(self._settings):
+                route = OutboundRoute(None)
+                cache_key = (tier, "dedicated")
+            else:
+                route = await resolve_outbound_route_async(self._settings, self._db)
+                cache_key = (tier, route.cache_key)
             if cache_key in self._clients:
                 return self._clients[cache_key]
             if not has_api_key(config.api_key):

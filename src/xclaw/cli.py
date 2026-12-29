@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -34,6 +35,44 @@ app = typer.Typer(
 )
 app.add_typer(eval_app, name="eval")
 console = Console()
+
+
+@app.command()
+def proxy_runtime(
+    check_only: Annotated[
+        bool, typer.Option(help="Validate local sources and generated config."),
+    ] = False,
+) -> None:
+    """Run the managed sing-box proxy pools independently of the dashboard."""
+    from xclaw.proxy_runtime import ProxyPoolRuntimeManager, ProxyRuntimeError
+
+    manager = ProxyPoolRuntimeManager(Settings())
+
+    async def run() -> None:
+        if check_only:
+            await manager.check()
+            console.print("Proxy runtime configuration is valid.")
+            return
+        stopped = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, stopped.set)
+        try:
+            if not await manager.start():
+                status = manager.status()
+                raise ProxyRuntimeError(status["last_error"] or "Proxy runtime is disabled")
+            console.print("Proxy runtime started.")
+            await stopped.wait()
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+            await manager.stop()
+
+    try:
+        asyncio.run(run())
+    except ProxyRuntimeError as error:
+        console.print(str(error), markup=False, highlight=False, style="red")
+        raise typer.Exit(code=1) from None
+    except KeyboardInterrupt:
+        raise typer.Exit(code=130) from None
 
 
 def configured_embeddings(settings: Settings, db: Database | None):

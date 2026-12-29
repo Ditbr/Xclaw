@@ -10,6 +10,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from xclaw.config import Settings
+from xclaw.proxy_runtime import (
+    RuntimeStatus,
+    disabled_runtime_status,
+    managed_pool_endpoint,
+    pool_label,
+)
 from xclaw.storage.db import Database
 
 NETWORK_POLICY_KEY = "outbound_proxy_pool"
@@ -73,7 +79,11 @@ def pool_endpoint(settings: Settings, pool: ProxyPool) -> str:
         return ""
     return (
         settings.proxy_pool_ldy_url if pool == "ldy" else settings.proxy_pool_claw_url
-    ).strip()
+    ).strip() or managed_pool_endpoint(settings, pool)
+
+
+def llm_uses_dedicated_proxy(settings: Settings) -> bool:
+    return bool(settings.llm_preserve_dedicated_proxy and settings.llm_proxy_url.strip())
 
 
 def resolve_outbound_route(settings: Settings, db: Database | None) -> OutboundRoute:
@@ -92,7 +102,9 @@ async def resolve_outbound_route_async(
     return await asyncio.to_thread(resolve_outbound_route, settings, db)
 
 
-def network_policy_payload(settings: Settings, db: Database) -> dict[str, object]:
+def network_policy_payload(
+    settings: Settings, db: Database, runtime_status: RuntimeStatus | None = None,
+) -> dict[str, object]:
     pool = load_proxy_pool(db)
     return {
         "pool": pool,
@@ -101,4 +113,13 @@ def network_policy_payload(settings: Settings, db: Database) -> dict[str, object
             {"id": item, "available": item == "direct" or bool(pool_endpoint(settings, item))}
             for item in PROXY_POOLS
         ],
+        "pool_labels": {
+            "direct": "不使用代理（直连）",
+            "ldy": pool_label(settings, "ldy"),
+            "claw": pool_label(settings, "claw"),
+        },
+        "llm_uses_dedicated_proxy": llm_uses_dedicated_proxy(settings),
+        "runtime": (
+            disabled_runtime_status(settings) if runtime_status is None else runtime_status
+        ),
     }

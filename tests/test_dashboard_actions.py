@@ -601,6 +601,28 @@ def test_probe_deduplicates_targets_and_reports_latency(
     assert_probe_redacted(response, settings, caplog)
 
 
+@pytest.mark.parametrize("pool", ["direct", "ldy", "claw"])
+def test_llm_latency_action_preserves_dedicated_proxy(workspace, monkeypatch, probe_http, pool):
+    settings, db = workspace
+    settings.l1_base_url = PROBE_URL
+    settings.l1_api_key = PROBE_KEY
+    settings.llm_proxy_url = PROXY_URL
+    settings.llm_preserve_dedicated_proxy = True
+    settings.proxy_pool_ldy_url = "http://ldy.example.test:18082"
+    db.set_app_setting(NETWORK_POLICY_KEY, pool)
+    tcp = AsyncMock(return_value=(None, Mock()))
+    monkeypatch.setattr(actions.asyncio, "open_connection", tcp)
+    factory, _ = probe_http(200)
+
+    with dashboard(settings, db) as client:
+        assert client.post(POST_PROBE).status_code == 200
+
+    tcp.assert_awaited_once_with("192.0.2.18", 8123)
+    factory.assert_called_once_with(
+        proxy=PROXY_URL, timeout=8.0, trust_env=False, follow_redirects=False,
+    )
+
+
 @pytest.mark.parametrize("l2_url", [PROBE_URL, "https://user:pass@second-upstream.example/v1"])
 def test_probe_separate_targets_use_max_latency(workspace, monkeypatch, probe_http, l2_url):
     settings, db = workspace

@@ -8,11 +8,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from xclaw.config import Settings
-from xclaw.network_policy import resolve_outbound_route
+from xclaw.network_policy import llm_uses_dedicated_proxy, resolve_outbound_route
 from xclaw.observability import queries
 from xclaw.observability.actions import actions_for_check
 from xclaw.observability.hardware import workspace_file_details
 from xclaw.observability.runtime import sanitize_error, unresolved_bot_error, utc_now
+from xclaw.proxy_runtime import RuntimeStatus, disabled_runtime_status
 from xclaw.storage.db import Database
 
 _CATEGORIES = ("hardware", "bots", "pipeline", "storage")
@@ -50,7 +51,7 @@ async def probe_configured_endpoints(
                 result.update(ok=True, latency_ms=round((perf_counter() - started) * 1000, 2))
                 writer.close()
                 await writer.wait_closed()
-        except (OSError, ValueError) as error:
+        except (OSError, TimeoutError, ValueError) as error:
             if not result["ok"]:
                 result["error"] = type(error).__name__
         return result
@@ -66,6 +67,8 @@ async def probe_configured_endpoints(
             ("onebot_ws", settings.onebot_ws_url),
         )
     )
+    if route.selected and llm_uses_dedicated_proxy(settings):
+        urls += (("llm_proxy", settings.llm_proxy_url),)
     return await asyncio.gather(*(probe(name, url.strip()) for name, url in urls if url.strip()))
 
 
@@ -100,7 +103,7 @@ def _health_status(counts: dict[str, int], score: int = 100) -> str:
 def evaluate_diagnostics(
     db: Database, settings: Settings, *, hardware: dict[str, Any], bots: dict[str, Any],
     llm: dict[str, Any], pipeline: dict[str, Any], probes: list[dict[str, Any]] | None = None,
-    now: datetime | None = None,
+    now: datetime | None = None, runtime_status: RuntimeStatus | None = None,
 ) -> dict[str, Any]:
     current = utc_now(now)
     checks: list[dict[str, Any]] = []
@@ -249,6 +252,20 @@ def evaluate_diagnostics(
     add("pipeline", "overdue_watch_jobs", _threshold(overdue, 1),
         "Enabled watch jobs more than 15 minutes overdue",
         "监控任务逾期", "检查调度进程与任务的下次运行时间", count=overdue)
+    if settings.proxy_runtime_enabled:
+        runtime = disabled_runtime_status(settings) if runtime_status is None else runtime_status
+        state = runtime["state"]
+        pools = [pool for pool in runtime["pools"].values() if pool["configured"]]
+        listening_count = sum(pool["listening"] for pool in pools)
+        if state in {"error", "stopped", "disabled"}:
+            severity = "critical"
+        elif state == "running" and listening_count == len(pools) and pools:
+            severity = "passed"
+        else:
+            severity = "warning"
+        add("pipeline", "proxy_runtime", severity, "Managed proxy pool runtime",
+            "内置代理池", "检查代理池来源和监听状态，必要时重新加载或启动运行模块",
+            state=state, configured_pools=len(pools), listening_pools=listening_count)
     for probe in probes or []:
         probe = {**probe, "error": sanitize_error(probe.get("error"))}
         add("pipeline", f"endpoint_{probe['name']}", "passed" if probe["ok"] else "critical",

@@ -87,6 +87,7 @@ from xclaw.observability.updates import (
     UpdateRelayConflictError,
     UpdateRelayUpstreamError,
 )
+from xclaw.proxy_runtime import ProxyPoolRuntimeManager
 from xclaw.storage.db import Database, OneBotRequestStatus, PendingReplyStatus
 
 Limit = Annotated[int, Query(ge=1, le=500)]
@@ -286,13 +287,15 @@ def configured_embeddings(settings: Settings, db: Database | None):
 
 def create_dashboard_app(
     settings: Settings, db: Database, *, start_alert_monitor: bool = True,
+    start_proxy_runtime: bool | None = None,
 ) -> FastAPI:
     db = Database(db.db_path, read_only=True)
     hardware_monitor = HardwareMonitor()
     runner = DashboardActionRunner(settings)
     update_relay = AndroidUpdateRelay(settings, db)
     napcat = NapCatClient(settings)
-    napcat_audit = ActionAuditLog(settings.data_dir)
+    action_audit = ActionAuditLog(settings.data_dir)
+    proxy_runtime = ProxyPoolRuntimeManager(settings)
     onebot_action = partial(request_onebot_action, settings)
 
     async def evaluate_for_alerts():
@@ -306,6 +309,11 @@ def create_dashboard_app(
     async def lifespan(_app: FastAPI):
         task = None
         try:
+            start_runtime = settings.proxy_runtime_enabled if start_proxy_runtime is None else (
+                start_proxy_runtime
+            )
+            if start_runtime:
+                await proxy_runtime.start()
             if start_alert_monitor and (tracker := build_diagnostic_alert_tracker(settings)):
                 interval = settings.dashboard_alert_interval_seconds
                 task = asyncio.create_task(run_diagnostic_alert_loop(
@@ -322,12 +330,15 @@ def create_dashboard_app(
                         await task
             finally:
                 try:
-                    await runner.aclose()
+                    await proxy_runtime.stop()
                 finally:
                     try:
-                        await update_relay.aclose()
+                        await runner.aclose()
                     finally:
-                        await napcat.close()
+                        try:
+                            await update_relay.aclose()
+                        finally:
+                            await napcat.close()
 
     app = FastAPI(
         title="Xclaw Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
@@ -394,8 +405,11 @@ def create_dashboard_app(
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(request: Request, error: RequestValidationError) -> Response:
-        if get_route_path(request.scope) == "/api/napcat/auth":
+        path = get_route_path(request.scope)
+        if path == "/api/napcat/auth":
             return JSONResponse({"detail": "NapCat 登录请求格式无效"}, status_code=422)
+        if path.startswith("/api/network-policy/runtime/"):
+            return JSONResponse({"detail": "无效的内置代理池操作"}, status_code=422)
         return await request_validation_exception_handler(request, error)
 
     @app.get("/", response_class=HTMLResponse)
@@ -452,7 +466,7 @@ def create_dashboard_app(
             return result
         finally:
             await run_in_threadpool(
-                napcat_audit.append, f"napcat_{action}", uuid4().hex,
+                action_audit.append, f"napcat_{action}", uuid4().hex,
                 ActionOutcome(status, label, details or {}), label=label,
             )
 
@@ -759,7 +773,7 @@ def create_dashboard_app(
         available, reason = action_capability(settings)
         return {
             "available": available, "disabled_reason": reason,
-            **network_policy_payload(settings, db),
+            **network_policy_payload(settings, db, proxy_runtime.status()),
         }
 
     @api.put("/network-policy", dependencies=[Depends(authorize_write)])
@@ -774,6 +788,30 @@ def create_dashboard_app(
     def reset_network_policy():
         summary = persist_network_policy(settings, None)
         return {"ok": True, "summary": summary, **network_policy()}
+
+    @api.post("/network-policy/runtime/{action}", dependencies=[Depends(authorize_write)])
+    async def change_proxy_runtime(action: Literal["reload", "restart", "start", "stop"]):
+        if not settings.proxy_runtime_enabled:
+            raise HTTPException(409, "内置代理池运行模块未启用")
+        operate, label = {
+            "reload": (proxy_runtime.reload, "重新加载内置代理池"),
+            "restart": (proxy_runtime.restart, "重启内置代理池"),
+            "start": (proxy_runtime.start, "启动内置代理池"),
+            "stop": (proxy_runtime.stop, "停止内置代理池"),
+        }[action]
+        ok = await operate()
+        summary = f"{label}{'已完成' if ok else '失败'}。"
+        outcome = ActionOutcome("completed" if ok else "failed", summary, {})
+        try:
+            await run_in_threadpool(
+                action_audit.append,
+                f"proxy_runtime_{action}", uuid4().hex, outcome, label=label,
+            )
+        except OSError:
+            raise HTTPException(500, "无法记录内置代理池操作审计。") from None
+        if not ok:
+            raise HTTPException(503, summary)
+        return {"ok": True, "summary": summary, **await run_in_threadpool(network_policy)}
 
     @api.get("/bot-controls")
     def bot_controls():
@@ -909,7 +947,7 @@ def create_dashboard_app(
         pipeline = queries.pipeline_health(db, settings, now=now)
         diagnostics_data = evaluate_diagnostics(
             db, settings, hardware=hardware_data, bots=bot_data, llm=llm_data,
-            pipeline=pipeline, probes=probes, now=now,
+            pipeline=pipeline, probes=probes, now=now, runtime_status=proxy_runtime.status(),
         )
         if check_id is not None:
             check = next((c for c in diagnostics_data["checks"] if c["id"] == check_id), None)

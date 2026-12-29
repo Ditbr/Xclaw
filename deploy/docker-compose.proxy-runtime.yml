@@ -1,0 +1,5 @@
+services:
+  dashboard:
+    volumes:
+      - ${PROXY_RUNTIME_BIN_HOST:-/usr/local/bin/sing-box}:/usr/local/bin/sing-box:ro
+      - ${PROXY_POOLS_HOST_DIR:-./proxy-pools}:/app/proxy-pools:ro
