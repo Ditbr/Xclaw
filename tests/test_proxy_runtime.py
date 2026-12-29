@@ -183,7 +183,11 @@ def test_config_orders_private_and_udp_rejection_before_routing(tmp_path):
 
     resolve, private, networks, udp, direct, ldy_rule, claw_rule, reject = config["route"]["rules"]
     assert resolve == {
-        "inbound": ["ldy-in", "claw-in"], "network": "tcp", "action": "resolve", "server": "alidns",
+        "inbound": ["ldy-in", "claw-in"],
+        "domain_suffix": proxy_runtime._DIRECT_SUFFIXES,
+        "network": "tcp",
+        "action": "resolve",
+        "server": "alidns",
     }
     assert private == {"ip_is_private": True, "action": "reject"}
     assert networks["action"] == "reject" and set(networks["ip_cidr"]) == {

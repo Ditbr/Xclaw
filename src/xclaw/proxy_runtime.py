@@ -369,7 +369,7 @@ def build_singbox_config(
             outbounds.append(outbound)
         outbounds.append({
             "type": "urltest", "tag": f"{pool_id}-auto", "outbounds": list(pool.urltest_tags),
-            "url": "http://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 80,
+            "url": "https://www.gstatic.com/generate_204", "interval": "2m", "tolerance": 80,
         })
         pool_rules.append({"inbound": [f"{pool_id}-in"], "outbound": f"{pool_id}-auto"})
 
@@ -377,8 +377,8 @@ def build_singbox_config(
     rules = []
     if active_inbounds:
         rules = [
-            {"inbound": active_inbounds, "network": "tcp", "action": "resolve",
-             "server": _DEFAULT_DNS_TAG},
+            {"inbound": active_inbounds, "domain_suffix": list(_DIRECT_SUFFIXES),
+             "network": "tcp", "action": "resolve", "server": _DEFAULT_DNS_TAG},
             {"ip_is_private": True, "action": "reject"},
             {"ip_cidr": list(_PRIVATE_CIDRS), "action": "reject"},
             {"inbound": active_inbounds, "network": "udp", "action": "reject"},
