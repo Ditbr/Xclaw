@@ -118,3 +118,75 @@ sources:
     params:
       url: "https://bair.berkeley.edu/blog/feed.xml"
       max_items: 8
+
+  - id: rss-huggingface-blog
+    name: Hugging Face Blog
+    type: rss
+    enabled: true
+    params:
+      url: "https://huggingface.co/blog/feed.xml"
+      max_items: 10
+
+  - id: rss-google-research
+    name: Google Research Blog
+    type: rss
+    enabled: true
+    params:
+      url: "https://research.google/blog/rss/"
+      max_items: 10
+
+  - id: rss-nvidia-dev-blog
+    name: NVIDIA Technical Blog
+    type: rss
+    enabled: true
+    params:
+      url: "https://developer.nvidia.com/blog/feed/"
+      max_items: 10
+
+  - id: rss-cloudflare-blog
+    name: Cloudflare Blog
+    type: rss
+    enabled: true
+    params:
+      url: "https://blog.cloudflare.com/rss/"
+      max_items: 8
+
+  - id: rss-eugene-yan
+    name: Eugene Yan
+    type: rss
+    enabled: true
+    params:
+      url: "https://eugeneyan.com/rss/"
+      max_items: 8
+
+  - id: rss-hamel-husain
+    name: Hamel Husain
+    type: rss
+    enabled: true
+    params:
+      url: "https://hamel.dev/index.xml"
+      max_items: 8
+
+  - id: rss-import-ai
+    name: Import AI (Jack Clark)
+    type: rss
+    enabled: true
+    params:
+      url: "https://importai.substack.com/feed"
+      max_items: 8
+
+  - id: rss-latent-space
+    name: Latent Space
+    type: rss
+    enabled: true
+    params:
+      url: "https://www.latent.space/feed"
+      max_items: 8
+
+  - id: rss-mit-tech-review-ai
+    name: MIT Technology Review (AI)
+    type: rss
+    enabled: true
+    params:
+      url: "https://www.technologyreview.com/topic/artificial-intelligence/feed"
+      max_items: 8
