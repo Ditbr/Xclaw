@@ -30,6 +30,7 @@ internal class NativeBridge {
     fun fetchDashboardNetworkPolicy(): String = bridge.fetchDashboardNetworkPolicy()
     fun updateDashboardNetworkPolicy(pool: String): String = bridge.updateDashboardNetworkPolicy(pool)
     fun resetDashboardNetworkPolicy(): String = bridge.resetDashboardNetworkPolicy()
+    fun controlDashboardProxyRuntime(action: String): String = bridge.controlDashboardProxyRuntime(action)
     fun fetchDashboardUpdateManifest(refresh: Boolean): String = bridge.fetchDashboardUpdateManifest(refresh)
     fun downloadDashboardUpdateApk(
         expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,

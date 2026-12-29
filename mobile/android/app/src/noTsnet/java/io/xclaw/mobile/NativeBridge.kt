@@ -13,6 +13,7 @@ internal class NativeBridge {
     fun fetchDashboardNetworkPolicy(): String = missing()
     fun updateDashboardNetworkPolicy(pool: String): String = missing()
     fun resetDashboardNetworkPolicy(): String = missing()
+    fun controlDashboardProxyRuntime(action: String): String = missing()
     fun fetchDashboardUpdateManifest(refresh: Boolean): String = missing()
     fun downloadDashboardUpdateApk(
         expectedSha256: String, expectedSize: Long, destPath: String, onProgress: (Int) -> Unit,

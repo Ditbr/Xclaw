@@ -74,10 +74,25 @@ func (b *Bridge) ResetDashboardNetworkPolicy() (string, error) {
 	return b.requestDashboardNetworkPolicy(http.MethodDelete, nil)
 }
 
+// ControlDashboardProxyRuntime changes the state of the built-in proxy module.
+func (b *Bridge) ControlDashboardProxyRuntime(action string) (string, error) {
+	switch action {
+	case "reload", "restart", "start", "stop":
+	default:
+		return "", errors.New("未知代理模块操作")
+	}
+	return readDashboardNetworkPolicy(b.requestDashboardAPIWithMethod(
+		http.MethodPost, "api/network-policy/runtime/"+action, nil, nil, 30*time.Second,
+	))
+}
+
 func (b *Bridge) requestDashboardNetworkPolicy(method string, body io.Reader) (string, error) {
-	ctx, cancel, res, err := b.requestDashboardAPIWithMethod(
+	return readDashboardNetworkPolicy(b.requestDashboardAPIWithMethod(
 		method, "api/network-policy", nil, body, 20*time.Second,
-	)
+	))
+}
+
+func readDashboardNetworkPolicy(ctx context.Context, cancel context.CancelFunc, res *http.Response, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}

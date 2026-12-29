@@ -45,37 +45,121 @@ internal interface DashboardDiagnosticsClient {
 
 internal data class NetworkPolicyOption(val id: String, val available: Boolean)
 
+internal data class ProxyRuntimePool(
+    val label: String?,
+    val configured: Boolean,
+    val nodeCount: Int,
+    val urltestCount: Int,
+    val listening: Boolean,
+    val sourceFormat: String?,
+    val sourceUpdatedAt: String?,
+) {
+    companion object {
+        fun parse(json: JSONObject) = ProxyRuntimePool(
+            label = json.optionalText("label"),
+            configured = json.optBoolean("configured"),
+            nodeCount = json.optInt("node_count"),
+            urltestCount = json.optInt("urltest_count"),
+            listening = json.optBoolean("listening"),
+            sourceFormat = json.optionalText("source_format"),
+            sourceUpdatedAt = json.optionalText("source_updated_at"),
+        )
+    }
+}
+
+internal data class ProxyRuntimeStatus(
+    val enabled: Boolean,
+    val managed: Boolean,
+    val state: String,
+    val uptimeSeconds: Double,
+    val restartCount: Int,
+    val lastReloadAt: String?,
+    val lastError: String?,
+    val pools: Map<String, ProxyRuntimePool>,
+) {
+    companion object {
+        fun parse(json: JSONObject) = ProxyRuntimeStatus(
+            enabled = json.optBoolean("enabled"),
+            managed = json.optBoolean("managed"),
+            state = json.optionalText("state").orEmpty(),
+            uptimeSeconds = json.optDouble("uptime_seconds", 0.0).takeIf { it.isFinite() && it >= 0 } ?: 0.0,
+            restartCount = json.optInt("restart_count"),
+            lastReloadAt = json.optionalText("last_reload_at"),
+            lastError = json.optionalText("last_error"),
+            pools = buildMap {
+                val pools = json.optJSONObject("pools")
+                pools?.keys()?.forEach { id ->
+                    pools.optJSONObject(id)?.let { put(id, ProxyRuntimePool.parse(it)) }
+                }
+            },
+        )
+    }
+}
+
 internal data class NetworkPolicy(
     val pool: String?,
     val usingLegacyDefaults: Boolean,
     val options: List<NetworkPolicyOption>,
     val available: Boolean,
     val disabledReason: String,
+    val poolLabels: Map<String, String> = defaultPoolLabels,
+    val llmUsesDedicatedProxy: Boolean = false,
+    val runtime: ProxyRuntimeStatus? = null,
+    val summary: String? = null,
 ) {
+    val selectedPool get() = if (usingLegacyDefaults) null else pool
+
+    fun labelFor(poolId: String): String = poolLabels[poolId] ?: defaultPoolLabels[poolId] ?: poolId
+
+    fun shortLabelFor(poolId: String?): String = when (poolId) {
+        null -> "默认"
+        "direct" -> "直连"
+        else -> labelFor(poolId).removeSuffix("代理池").trim().ifEmpty { labelFor(poolId) }
+    }
+
     companion object {
-        private val pools = setOf("direct", "ldy", "claw")
+        val defaultPoolLabels = mapOf(
+            "direct" to "不使用代理（直连）",
+            "ldy" to "灵动云代理池",
+            "claw" to "独角兽代理池",
+        )
 
         fun parse(raw: String): NetworkPolicy {
             val json = JSONObject(raw)
             val pool = if (json.isNull("pool")) null else json.getString("pool").also {
-                require(it in pools) { "未知外网代理池" }
+                require(it in defaultPoolLabels) { "未知外网代理池" }
             }
             val options = json.getJSONArray("options")
+            val labels = json.optJSONObject("pool_labels")
             return NetworkPolicy(
                 pool = pool,
                 usingLegacyDefaults = json.getBoolean("using_legacy_defaults"),
                 options = List(options.length()) { index ->
                     val option = options.getJSONObject(index)
                     val id = option.getString("id")
-                    require(id in pools) { "未知外网代理池" }
+                    require(id in defaultPoolLabels) { "未知外网代理池" }
                     NetworkPolicyOption(id, option.getBoolean("available"))
                 },
                 available = json.getBoolean("available"),
-                disabledReason = json.optString("disabled_reason"),
+                disabledReason = json.optionalText("disabled_reason").orEmpty(),
+                poolLabels = defaultPoolLabels.mapValues { (id, fallback) -> labels?.optionalText(id) ?: fallback },
+                llmUsesDedicatedProxy = json.optBoolean("llm_uses_dedicated_proxy"),
+                runtime = json.optJSONObject("runtime")?.let(ProxyRuntimeStatus::parse),
+                summary = json.optionalText("summary"),
             )
         }
     }
 }
+
+private fun JSONObject.optionalText(key: String): String? =
+    (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+internal data class NetworkPolicyTarget(val profileId: String, val origin: String, val revision: Long)
+
+internal fun BridgeUiState.networkPolicyTarget(profileId: String): NetworkPolicyTarget? =
+    if (state == "running" && proxyOrigin.isNotEmpty() && this.profileId == profileId) {
+        NetworkPolicyTarget(profileId, proxyOrigin, dashboardRevision)
+    } else null
 
 internal class BridgeManager(context: Context) : DashboardUpdateRelay, DashboardDiagnosticsClient, NapCatTransport {
     private val memoryTrimScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -224,6 +308,9 @@ internal class BridgeManager(context: Context) : DashboardUpdateRelay, Dashboard
 
     fun resetNetworkPolicy(): NetworkPolicy =
         NetworkPolicy.parse(updateBridge().resetDashboardNetworkPolicy())
+
+    fun controlProxyRuntime(action: String): NetworkPolicy =
+        NetworkPolicy.parse(updateBridge().controlDashboardProxyRuntime(action))
 
     suspend fun fetchDiagnosticsFor(config: MobileConfig, probe: Boolean): String = withContext(Dispatchers.IO) {
         ioLock.withLock {

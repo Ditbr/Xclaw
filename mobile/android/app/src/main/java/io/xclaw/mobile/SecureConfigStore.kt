@@ -21,6 +21,7 @@ internal data class MobileConfig(
     val biometricRelockTimeoutMs: Long = 60_000L,
     val screenSecurityEnabled: Boolean = true,
     val themeMode: String = "system",
+    val dashboardSkin: String = "signal",
     val diagnosticAlertsEnabled: Boolean = false,
     val diagnosticAlertIntervalMinutes: Int = 30,
 ) {
@@ -79,6 +80,7 @@ internal class SecureConfigStore(private val openPreferences: () -> SharedPrefer
             biometricRelockTimeoutMs = preferences.getLong("biometricRelockTimeoutMs", 60_000L),
             screenSecurityEnabled = preferences.getBoolean("screenSecurityEnabled", true),
             themeMode = preferences.getString("themeMode", "system") ?: "system",
+            dashboardSkin = ThemeController.normalizeSkin(preferences.getString("dashboardSkin", "signal").orEmpty()),
             diagnosticAlertsEnabled = preferences.getBoolean("diagnosticAlertsEnabled", false),
             diagnosticAlertIntervalMinutes = preferences.getInt("diagnosticAlertIntervalMinutes", 30),
         ))
@@ -117,11 +119,23 @@ internal class SecureConfigStore(private val openPreferences: () -> SharedPrefer
             .putLong("biometricRelockTimeoutMs", config.biometricRelockTimeoutMs)
             .putBoolean("screenSecurityEnabled", config.screenSecurityEnabled)
             .putString("themeMode", ThemeController.normalize(config.themeMode))
+            .putString("dashboardSkin", ThemeController.normalizeSkin(config.dashboardSkin))
             .putBoolean("diagnosticAlertsEnabled", config.diagnosticAlertsEnabled)
             .putInt("diagnosticAlertIntervalMinutes", config.diagnosticAlertIntervalMinutes)
 
     fun saveThemeMode(mode: String): Result<Unit> = locked {
         preferences.edit().putString("themeMode", ThemeController.normalize(mode)).commitOrThrow()
+    }
+
+    fun saveDashboardSkin(skin: String): Result<Unit> = locked {
+        preferences.edit().putString("dashboardSkin", ThemeController.normalizeSkin(skin)).commitOrThrow()
+    }
+
+    fun saveAppearance(themeMode: String, dashboardSkin: String): Result<Unit> = locked {
+        preferences.edit()
+            .putString("themeMode", ThemeController.normalize(themeMode))
+            .putString("dashboardSkin", ThemeController.normalizeSkin(dashboardSkin))
+            .commitOrThrow()
     }
 
     fun loadNapCatToken(): Result<String> = locked { readProfiles().active.napcatToken }

@@ -19,6 +19,21 @@ class ServerProfileStoreTest {
 
     @Before fun reset() { prefs.edit().clear().commit() }
 
+    @Test fun savesSkinAndThemeWithoutOverwritingConnectionOrPreferences() {
+        val previous = store.load().getOrThrow().copy(
+            targetUrl = "https://fixture.invalid",
+            diagnosticAlertsEnabled = true,
+        )
+        assertEquals("signal", previous.dashboardSkin)
+        store.save(previous).getOrThrow()
+        store.saveAppearance("dark", "terracotta").getOrThrow()
+        assertEquals(previous.copy(themeMode = "dark", dashboardSkin = "terracotta"), store.load().getOrThrow())
+        store.saveDashboardSkin("ocean").getOrThrow()
+        assertEquals(previous.copy(themeMode = "dark", dashboardSkin = "ocean"), store.load().getOrThrow())
+        store.saveAppearance("unknown", "unknown").getOrThrow()
+        assertEquals(previous, store.load().getOrThrow())
+    }
+
     @Test fun migratesEveryLegacyFieldAndGlobalPreference() {
         prefs.edit().putString("targetUrl", "https://fixture.invalid")
             .putString("dashboardToken", "fixture-dashboard").putString("tailscaleAuthKey", "fixture-auth")
@@ -127,6 +142,7 @@ class ServerProfileStoreTest {
             biometricRelockTimeoutMs = 0,
             screenSecurityEnabled = false,
             themeMode = "dark",
+            dashboardSkin = "graphite",
             diagnosticAlertsEnabled = true,
             diagnosticAlertIntervalMinutes = 15,
         )
@@ -135,6 +151,7 @@ class ServerProfileStoreTest {
             biometricRelockTimeoutMs = 0,
             screenSecurityEnabled = false,
             themeMode = "dark",
+            dashboardSkin = "graphite",
             diagnosticAlertsEnabled = true,
             diagnosticAlertIntervalMinutes = 15,
         )

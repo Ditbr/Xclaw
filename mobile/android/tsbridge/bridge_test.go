@@ -124,6 +124,75 @@ func TestDashboardNetworkPolicy(t *testing.T) {
 	}
 }
 
+func TestControlDashboardProxyRuntime(t *testing.T) {
+	const response = `{"ok":true,"summary":"已完成","runtime":{"enabled":true,"state":"running"}}`
+	for _, action := range []string{"reload", "restart", "start", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			b := newUpdateTestBridge(t, "fixture-token", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/dashboard/api/network-policy/runtime/"+action || r.URL.RawQuery != "" {
+					t.Errorf("unexpected runtime request: %s %s", r.Method, r.URL)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || len(body) != 0 || r.Header.Get("Content-Type") != "" {
+					t.Errorf("runtime action should have no body: %q, %v", body, err)
+				}
+				_, _ = io.WriteString(w, response)
+			})
+			got, err := b.ControlDashboardProxyRuntime(action)
+			if err != nil || got != response {
+				t.Fatalf("runtime action returned %q, %v", got, err)
+			}
+		})
+	}
+	b := newUpdateTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid action reached the server", r.URL)
+	})
+	for _, action := range []string{"", "Reload", " reload", "stop\n", "../stop", "reload?force=true", "status"} {
+		if got, err := b.ControlDashboardProxyRuntime(action); got != "" || err == nil || err.Error() != "未知代理模块操作" {
+			t.Errorf("invalid action %q returned %q, %v", action, got, err)
+		}
+	}
+}
+
+func TestControlDashboardProxyRuntimeResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		size      int
+		streamed  bool
+		wantError string
+	}{
+		{name: "exact limit", size: maxNetworkPolicyBytes},
+		{name: "oversized length", size: maxNetworkPolicyBytes + 1, wantError: "响应过大"},
+		{name: "oversized stream", size: maxNetworkPolicyBytes + 1, streamed: true, wantError: "响应过大"},
+		{name: "older server", status: http.StatusNotFound, wantError: "HTTP 404"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Repeat("x", tc.size)
+			b := newUpdateTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if tc.streamed {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(tc.size))
+				}
+				_, _ = io.WriteString(w, body)
+			})
+			got, err := b.ControlDashboardProxyRuntime("reload")
+			if tc.wantError != "" {
+				if got != "" || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want %q, got %d response bytes and error %v", tc.wantError, len(got), err)
+				}
+			} else if err != nil || got != body {
+				t.Fatalf("want %d bytes, got %d and error %v", tc.size, len(got), err)
+			}
+		})
+	}
+}
+
 type progressRecorder []int
 
 func (p *progressRecorder) OnProgress(percent int) {

@@ -233,6 +233,62 @@
                         style="@style/Widget.Xclaw.NapCatDetail"
                         android:text="与看板共用服务端状态，仅影响 Xclaw 新请求；在途任务不切换，也不改变其他服务路由。"
                         android:layout_marginTop="4dp" />
+                    <TextView
+                        android:id="@+id/dedicated_llm_proxy_note"
+                        style="@style/Widget.Xclaw.NapCatDetail"
+                        android:layout_marginTop="4dp"
+                        android:visibility="gone" />
+                    <LinearLayout
+                        android:id="@+id/proxy_runtime"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:background="@drawable/soft_panel_background"
+                        android:orientation="vertical"
+                        android:padding="12dp"
+                        android:visibility="gone">
+                        <TextView
+                            style="@style/Widget.Xclaw.NapCatTitle"
+                            android:accessibilityHeading="true"
+                            android:text="内置代理池模块" />
+                        <TextView
+                            android:id="@+id/proxy_runtime_status"
+                            style="@style/Widget.Xclaw.NapCatDetail"
+                            android:layout_marginTop="4dp"
+                            android:accessibilityLiveRegion="polite" />
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/proxy_runtime_reload"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="4dp"
+                                android:text="重载节点" />
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/proxy_runtime_restart"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="4dp"
+                                android:text="重启" />
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/proxy_runtime_toggle"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:minWidth="0dp"
+                                android:paddingHorizontal="4dp"
+                                android:text="停止" />
+                        </LinearLayout>
+                    </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.card.MaterialCardView
@@ -250,6 +306,14 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="外观主题：跟随系统"
+                        android:gravity="start|center_vertical"
+                        android:paddingHorizontal="0dp" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/dashboard_skin"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="看板皮肤：森影默认"
                         android:gravity="start|center_vertical"
                         android:paddingHorizontal="0dp" />
                     <com.google.android.material.materialswitch.MaterialSwitch

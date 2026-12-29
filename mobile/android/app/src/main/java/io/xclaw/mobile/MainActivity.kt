@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.SystemClock
@@ -21,6 +22,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.biometric.BiometricPrompt
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
@@ -38,6 +40,7 @@ import io.xclaw.mobile.databinding.ActivityMainBinding
 import io.xclaw.mobile.databinding.DialogUpdateChangelogBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,6 +77,14 @@ class MainActivity : AppCompatActivity() {
     private var pendingBridgeState: BridgeUiState? = null
     private var startupFailed = false
     private var backPressedAt = -2_000L
+    private var appearanceBusy = false
+    private var appearanceDialog: AlertDialog? = null
+    private var proxyDialog: AlertDialog? = null
+    private var networkPolicyTarget: NetworkPolicyTarget? = null
+    private var networkPolicy: NetworkPolicy? = null
+    private var networkPolicyError = ""
+    private var networkPolicyBusy = false
+    private var pendingNetworkPolicyRefresh = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,6 +101,8 @@ class MainActivity : AppCompatActivity() {
         applySystemBars(binding.root)
         downloads = DashboardDownloads(this, savedInstanceState)
         binding.settingsButton.setOnClickListener { openSettings() }
+        binding.skinQuickButton.setOnClickListener { chooseAppearance() }
+        binding.proxyQuickButton.setOnClickListener { chooseQuickProxy() }
         val showChangelog = View.OnClickListener {
             app.startupUpdate.value?.result?.let(::showUpdateChangelogDialog)
         }
@@ -196,6 +209,7 @@ class MainActivity : AppCompatActivity() {
         entered = true
         applyScreenSecurity(config)
         binding.topBar.isVisible = true
+        syncAppearance(config)
         val state = manager.state.value
         val startingBridge = config.targetUrl.isNotBlank() &&
             (state.profileId != config.profileId || state.state in listOf("unconfigured", "stopped", "error"))
@@ -264,6 +278,7 @@ class MainActivity : AppCompatActivity() {
             shape = GradientDrawable.OVAL
             setColor(ContextCompat.getColor(this@MainActivity, color))
         }
+        updateQuickProxy(state)
         if (state.state == "running" && state.proxyOrigin.isNotEmpty()) {
             showDashboard(state)
             syncWebViewAppCapabilities(webView, state.napcatConfigured)
@@ -282,6 +297,174 @@ class MainActivity : AppCompatActivity() {
                 "连接中", state.message, showSettings = true, stage = LoadingStage.TAILSCALE,
             )
             else -> showCard("未连接", state.message, showSettings = true)
+        }
+    }
+
+    private fun chooseAppearance() {
+        if (!app.unlocked || appearanceBusy) return
+        val config = app.preferences
+        val skin = ThemeController.normalizeSkin(config.dashboardSkin)
+        val mode = ThemeController.normalize(config.themeMode)
+        appearanceDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("看板皮肤")
+            .setSingleChoiceItems(
+                ThemeController.skins.map { it.pickerLabel }.toTypedArray(),
+                ThemeController.skins.indexOfFirst { it.id == skin },
+            ) { dialog, index ->
+                dialog.dismiss()
+                saveQuickAppearance(mode, ThemeController.skins[index].id)
+            }
+            .setNeutralButton("主题：${ThemeController.modeLabels[ThemeController.modes.indexOf(mode)]}") { _, _ ->
+                chooseQuickTheme()
+            }
+            .setNegativeButton("关闭", null)
+            .showSecure()
+    }
+
+    private fun chooseQuickTheme() {
+        if (!app.unlocked || appearanceBusy) return
+        val config = app.preferences
+        appearanceDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("主题模式")
+            .setSingleChoiceItems(
+                ThemeController.modeLabels.toTypedArray(),
+                ThemeController.modes.indexOf(ThemeController.normalize(config.themeMode)),
+            ) { dialog, index ->
+                dialog.dismiss()
+                saveQuickAppearance(ThemeController.modes[index], config.dashboardSkin)
+            }
+            .setNegativeButton("关闭", null)
+            .showSecure()
+    }
+
+    private fun saveQuickAppearance(mode: String, skin: String) {
+        if (!app.unlocked || appearanceBusy) return
+        val current = app.preferences
+        if (current.themeMode == mode && current.dashboardSkin == skin) return
+        appearanceBusy = true
+        binding.skinQuickButton.isEnabled = false
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO + NonCancellable) {
+                app.configStore.saveAppearance(mode, skin).onSuccess {
+                    withContext(Dispatchers.Main) {
+                        val updated = app.preferences.copy(themeMode = mode, dashboardSkin = skin)
+                        if (!isDestroyed && app.unlocked) syncAppearance(updated)
+                        app.updatePreferences(updated)
+                    }
+                }
+            }
+            appearanceBusy = false
+            binding.skinQuickButton.isEnabled = true
+            result.onFailure { toast("无法保存外观设置") }
+        }
+    }
+
+    private fun syncAppearance(config: MobileConfig) {
+        val palette = ThemeController.skinPalette(this, config.dashboardSkin)
+        binding.topBar.setBackgroundColor(palette.surface)
+        binding.connectionPill.backgroundTintList = ColorStateList.valueOf(palette.pill)
+        binding.proxyQuickButton.backgroundTintList = ColorStateList.valueOf(palette.pill)
+        listOf(binding.topBarTitle, binding.statusLabel, binding.proxyQuickButton).forEach { it.setTextColor(palette.ink) }
+        listOf(binding.skinQuickButton, binding.refreshButton, binding.settingsButton).forEach {
+            it.imageTintList = ColorStateList.valueOf(palette.ink)
+        }
+        readyDashboard()?.let {
+            it.evaluateJavascript(ThemeController.script(config.themeMode), null)
+            it.evaluateJavascript(ThemeController.skinScript(config.dashboardSkin), null)
+        }
+    }
+
+    private fun readyDashboard(): WebView? = webView?.takeIf {
+        app.unlocked && dashboardPageReady && isDashboardPage(it.url, webOrigin)
+    }
+
+    private fun syncWebNetworkPolicy() {
+        val view = readyDashboard()
+        pendingNetworkPolicyRefresh = view == null
+        view?.evaluateJavascript("window.__xclawRefreshNetworkPolicy?.()", null)
+    }
+
+    private fun currentPolicyTarget(state: BridgeUiState = manager.state.value): NetworkPolicyTarget? =
+        if (app.unlocked) state.networkPolicyTarget(app.preferences.profileId) else null
+
+    private fun updateQuickProxy(state: BridgeUiState = manager.state.value, refresh: Boolean = false) {
+        val target = currentPolicyTarget(state)
+        val changed = target != networkPolicyTarget
+        if (changed) {
+            proxyDialog?.dismiss()
+            networkPolicyTarget = target
+            networkPolicy = null
+            networkPolicyError = ""
+            pendingNetworkPolicyRefresh = false
+        }
+        renderQuickProxy()
+        if (target != null && (changed || refresh)) loadQuickProxy()
+    }
+
+    private fun renderQuickProxy() {
+        val policy = networkPolicy
+        binding.proxyQuickButton.isVisible = networkPolicyTarget != null && app.unlocked
+        binding.proxyQuickButton.isEnabled = !networkPolicyBusy
+        binding.proxyQuickButton.text = policy?.shortLabelFor(policy.selectedPool) ?: "代理池"
+        binding.proxyQuickButton.contentDescription = "外网代理池：${policy?.routeLabel() ?: "尚未读取"}"
+    }
+
+    private fun loadQuickProxy() = requestQuickProxy(operation = manager::fetchNetworkPolicy)
+
+    private fun chooseQuickProxy() {
+        val target = currentPolicyTarget() ?: return
+        if (target != networkPolicyTarget || networkPolicyBusy) return
+        val policy = networkPolicy
+        val canReload = policy?.available == true && policy.runtime?.enabled == true
+        proxyDialog = showNetworkPolicyPicker(
+            policy,
+            error = networkPolicyError,
+            neutralLabel = if (canReload) "重载代理节点" else "刷新状态",
+            onNeutral = {
+                if (target == currentPolicyTarget()) {
+                    if (canReload) requestQuickProxy("代理节点已重载") { manager.controlProxyRuntime("reload") }
+                    else loadQuickProxy()
+                }
+            },
+        ) { pool ->
+            if (target == currentPolicyTarget()) {
+                requestQuickProxy(if (pool == null) "已恢复启动配置" else "外网访问策略已保存") {
+                    if (pool == null) manager.resetNetworkPolicy() else manager.updateNetworkPolicy(pool)
+                }
+            }
+        }
+    }
+
+    private fun requestQuickProxy(successMessage: String? = null, operation: () -> NetworkPolicy) {
+        val target = currentPolicyTarget() ?: return
+        if (target != networkPolicyTarget || networkPolicyBusy) return
+        val previousPolicy = networkPolicy
+        networkPolicyBusy = true
+        networkPolicyError = ""
+        renderQuickProxy()
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching(operation) }
+            networkPolicyBusy = false
+            if (target != currentPolicyTarget() || target != networkPolicyTarget) {
+                updateQuickProxy(refresh = true)
+                return@launch
+            }
+            result.onSuccess {
+                networkPolicy = it
+                val dashboardStatusChanged = previousPolicy != null && previousPolicy != it.copy(
+                    summary = previousPolicy.summary,
+                    runtime = it.runtime?.copy(uptimeSeconds = previousPolicy.runtime?.uptimeSeconds ?: 0.0),
+                )
+                if (successMessage != null || dashboardStatusChanged) {
+                    syncWebNetworkPolicy()
+                }
+                if (successMessage != null) toast(it.summary ?: successMessage)
+            }.onFailure {
+                networkPolicyError = (if (successMessage == null) "读取失败：" else "操作失败：") +
+                    (it.message ?: "无法连接看板")
+                if (successMessage != null) toast(networkPolicyError)
+            }
+            renderQuickProxy()
         }
     }
 
@@ -406,7 +589,8 @@ class MainActivity : AppCompatActivity() {
                     syncWebViewAppCapabilities(view, manager.state.value.napcatConfigured)
                     if (isDashboardPage(url, origin) && isDashboardPage(view.url, webOrigin)) {
                         dashboardPageReady = true
-                        view.evaluateJavascript(ThemeController.script(app.preferences.themeMode), null)
+                        syncAppearance(app.preferences)
+                        if (pendingNetworkPolicyRefresh) syncWebNetworkPolicy()
                         dispatchPermissionJump()
                         dispatchLaunchIntent()
                     }
@@ -452,7 +636,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSettings(showUpdate: Boolean = false) {
-        if (app.unlocked) {
+        if (app.unlocked && !appearanceBusy) {
             settingsLauncher.launch(Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_OPEN_UPDATE, showUpdate))
         }
     }
@@ -576,6 +760,8 @@ class MainActivity : AppCompatActivity() {
         applyScreenSecurity(app.preferences)
         if (!app.unlocked && entered) {
             entered = false
+            appearanceDialog?.dismiss()
+            updateQuickProxy()
             hideDashboard()
             binding.topBar.isVisible = false
             binding.reconnectBanner.isVisible = false
@@ -583,8 +769,12 @@ class MainActivity : AppCompatActivity() {
             loadConfig()
         } else if (app.unlocked) {
             if (!readingConfig && !startupFailed && pendingBridgeState == null &&
-                manager.state.value.profileId == app.preferences.profileId) render(manager.state.value)
-            webView?.takeIf { dashboardPageReady }?.evaluateJavascript(ThemeController.script(app.preferences.themeMode), null)
+                manager.state.value.profileId == app.preferences.profileId
+            ) {
+                render(manager.state.value)
+                updateQuickProxy(refresh = true)
+            }
+            syncAppearance(app.preferences)
         }
         lifecycleScope.launch { lifecycle.withResumed { dispatchLaunchIntent() } }
     }
@@ -616,6 +806,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        appearanceDialog?.dismiss()
+        proxyDialog?.dismiss()
         hideDashboard()
         super.onDestroy()
     }
