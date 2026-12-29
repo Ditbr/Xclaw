@@ -19,6 +19,7 @@ from xclaw.channels.feishu_lite import (
     FeishuLiteEventHandler,
     FeishuLiteWSClient,
 )
+from xclaw.channels.recovery import RecoveryWorker
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.ingest import IngestError
@@ -205,6 +206,14 @@ class LarkAPIMessenger:
         if not resp.success():
             raise RuntimeError(f"Feishu reply_card failed: code={resp.code} msg={resp.msg}")
         return getattr(getattr(resp, "data", None), "message_id", None)
+
+    def deliver_deferred_card(
+        self, chat_id: str, orig_message_id: str, card: dict[str, Any],
+    ) -> None:
+        try:
+            self.reply_card(orig_message_id, card)
+        except Exception:
+            self.send_card(chat_id, card)
 
     def patch_card(self, message_id: str, card: dict[str, Any]) -> None:
         from lark_oapi.api.im.v1 import PatchMessageRequest, PatchMessageRequestBody
@@ -549,10 +558,15 @@ def _serve_on_loop(
         router = loop.run_until_complete(
             stack.enter_async_context(shared_model_router(settings, db))
         )
+        recovery = RecoveryWorker(db)
+        if router is not None:
+            router.add_success_listener(recovery.notify_recovered)
         service = FeishuBotService(
             db, settings, messenger, embed_provider=provider, vault=vault, router=router,
             chat_filter=lambda cid: not cid.startswith(("qq:", "onebot:")),
+            on_pending_enqueued=recovery.notify_enqueued,
         )
+        recovery.register_processor("feishu", service.process_pending_reply)
         service.attach_reporter(reporter)
         ws_client = loop.run_until_complete(make_ws_client())
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -563,6 +577,7 @@ def _serve_on_loop(
             loop.call_soon(lambda: service._schedule(schedule_heartbeat()))
         reporter.mark_connected()
         loop.create_task(reporter.run_forever(lambda: len(service._background_tasks)))
+        loop.create_task(recovery.run_forever())
         try:
             ws_client.start()
         except Exception as error:

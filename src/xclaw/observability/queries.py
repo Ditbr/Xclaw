@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from sqlite3 import Connection, Row
 from typing import Any
 
+from xclaw.channels.recovery import question_preview
 from xclaw.config import Settings
 from xclaw.models import DocumentTier, RawItemStatus
 from xclaw.observability.controls import resolve_effective_bot_controls
@@ -25,6 +26,31 @@ from xclaw.pipeline.watchlist import format_local_time, parse_monthly_schedule
 from xclaw.storage.db import Database
 
 LATENCY_BASELINE_KEY = "dashboard_latency_baseline_at"
+
+
+def pending_reply_item(record: dict[str, Any]) -> dict[str, Any]:
+    fields = (
+        "id", "channel", "chat_id", "message_id", "sender_open_id", "sender_name", "kind",
+        "question_text", "error_type", "error_summary", "status", "attempt_count",
+        "next_retry_at", "expires_at", "created_at", "updated_at", "delivered_at",
+    )
+    return {
+        **{field: record[field] for field in fields},
+        "channel_label": CHANNEL_LABELS.get(record["channel"], record["channel"]),
+        "question_preview": question_preview(record["question_text"]),
+    }
+
+
+def pending_replies(
+    db: Database, *, status: str | None = None, channel: str | None = None, limit: int = 100,
+) -> dict[str, Any]:
+    return {
+        "counts": db.count_pending_replies_by_status(),
+        "items": [
+            pending_reply_item(record)
+            for record in db.list_pending_replies(status=status, channel=channel, limit=limit)
+        ],
+    }
 
 _STUCK_AFTER = timedelta(minutes=30)
 _OVERDUE_AFTER = timedelta(minutes=15)

@@ -369,7 +369,8 @@ async def test_qq_agent_uses_conversational_prompt_and_ignores_feishu_prefixes(
 
 @pytest.mark.parametrize(("timed_out", "expected"), [
     (False, "生成内容过长被截断，请尝试分段或精简要求后重试。"),
-    (True, "模型响应超时，请稍后重试或简化请求。"),
+    (True, "模型服务暂时异常，我已记下你的问题（#1），"
+           "服务恢复后将自动补发回答；如不需要可发送 /cancel_retry 取消。"),
 ])
 async def test_qq_replies_with_agent_stop_message(
     workspace, transport, caplog, timed_out, expected,
@@ -856,7 +857,9 @@ async def test_qq_speaker_labels_are_shared_in_group_history(workspace, transpor
 
     await group("help", "member-one", "/help")
     await group("ask", "member-one", "/ask 原始检索词")
-    rag.assert_awaited_once_with("原始检索词", "qq:ask")
+    rag.assert_awaited_once_with(
+        "原始检索词", "qq:ask", chat_id="qq:group:team", sender_open_id="member-one",
+    )
     await group("clear", "member-one", "/clear")
     assert db.list_recent_chat_messages("qq:group:team") == []
     assert len(router.requests) == 3
@@ -1308,7 +1311,7 @@ async def test_qq_zero_disables_the_delayed_progress_notice(workspace, transport
     service = qq.QQBotService(db, settings, qq.QQAPIMessenger(tokens, client, client))
 
     async def run_agent(*args, on_tool, **kwargs):
-        assert on_tool is None
+        assert callable(on_tool)
         await asyncio.sleep(0)
         return "完成"
 

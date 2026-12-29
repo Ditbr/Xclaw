@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -146,6 +146,15 @@ class ModelRouter:
         self._clients: dict[tuple[ModelTier, str], AsyncOpenAI] = {}
         self._client_lock = asyncio.Lock()
         self._stack: AsyncExitStack | None = None
+        self._success_listeners: list[Callable[[], None]] = []
+
+    def add_success_listener(self, listener: Callable[[], None]) -> None:
+        self._success_listeners.append(listener)
+
+    def _notify_success(self) -> None:
+        for listener in tuple(self._success_listeners):
+            with suppress(Exception, asyncio.CancelledError):
+                listener()
 
     async def __aenter__(self) -> ModelRouter:
         if self._stack is not None:
@@ -282,7 +291,8 @@ class ModelRouter:
                 model=config.model, messages=messages, **options
             )
             trace.update(result)
-            return result
+        self._notify_success()
+        return result
 
     @asynccontextmanager
     async def stream(
@@ -321,6 +331,8 @@ class ModelRouter:
                     yield iterator
                 finally:
                     await iterator.aclose()
+        if trace.status == "ok":
+            self._notify_success()
 
     async def complete_structured(
         self,

@@ -331,6 +331,14 @@ class FeishuHTTPMessenger:
             "message_id"
         )
 
+    def deliver_deferred_card(
+        self, chat_id: str, orig_message_id: str, card: dict[str, Any],
+    ) -> None:
+        try:
+            self.reply_card(orig_message_id, card)
+        except Exception:
+            self.send_card(chat_id, card)
+
     def patch_card(self, message_id: str, card: dict[str, Any]) -> None:
         self._request(
             "patch_card",

@@ -65,6 +65,7 @@ from xclaw.channels.qq import (
     sanitize_qq_text,
     split_qq_message,
 )
+from xclaw.channels.recovery import RecoveryResult, RecoveryWorker, is_cancel_retry_command
 from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.observability.controls import (
@@ -350,6 +351,9 @@ class OneBotActionClient:
     def attach(self, socket: ClientConnection) -> None:
         self._socket = socket
 
+    def is_connected(self) -> bool:
+        return self._socket is not None
+
     def detach(self) -> None:
         self._socket = None
         for future in self._pending.values():
@@ -505,6 +509,19 @@ class OneBotAPIMessenger:
             self._attachments.move_to_end(key)
             if len(self._attachments) > _CONTEXT_LIMIT:
                 self._attachments.popitem(last=False)
+
+    def get_reply_meta(self, message_id: str) -> dict[str, Any]:
+        with self._lock:
+            context = self._replies.get(message_id)
+            if context is None:
+                return {}
+            return {
+                "target_type": context.target_type,
+                "target_id": context.target_id,
+                "qq_msg_id": context.qq_msg_id,
+                "sender_id": context.sender_id,
+                "sender_name": context.sender_name,
+            }
 
     def _reply_context(self, message_id: str) -> OneBotReplyContext:
         with self._lock:
@@ -664,6 +681,7 @@ class OneBotAPIMessenger:
     def _send_text(
         self, target_type: TargetType, target_id: int, text: str, *,
         context: OneBotReplyContext | None = None, resolve_mentions: bool = True,
+        deferred: bool = False,
     ) -> None:
         text = _RAW_CQ_RE.sub("［", text)
         chunks = split_qq_message(
@@ -675,7 +693,16 @@ class OneBotAPIMessenger:
                 sender_id=context.sender_id if context else "", resolve_mentions=resolve_mentions,
             )
             if segments and index == 0 and context and target_type == "group":
-                segments.insert(0, {"type": "reply", "data": {"id": str(context.qq_msg_id)}})
+                reply = {"type": "reply", "data": {"id": str(context.qq_msg_id)}}
+                if deferred:
+                    if _id(context.sender_id) is not None:
+                        segments.insert(0, {"type": "at", "data": {"qq": context.sender_id}})
+                    try:
+                        self._send_message(target_type, target_id, [reply, *segments])
+                    except OneBotActionError:
+                        self._send_message(target_type, target_id, segments)
+                    continue
+                segments.insert(0, reply)
             self._send_message(target_type, target_id, segments)
 
     def reply_text(self, message_id: str, text: str, *, resolve_mentions: bool = True) -> None:
@@ -700,7 +727,8 @@ class OneBotAPIMessenger:
             message_id, render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls),
         )
 
-    def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+    @staticmethod
+    def _chat_target(chat_id: str) -> tuple[TargetType, int]:
         if chat_id.startswith(ONEBOT_GROUP_PREFIX):
             target_type, raw_id = "group", chat_id.removeprefix(ONEBOT_GROUP_PREFIX)
         elif chat_id.startswith(ONEBOT_PRIVATE_PREFIX):
@@ -709,6 +737,29 @@ class OneBotAPIMessenger:
             raise ValueError("Invalid OneBot chat ID")
         if (target_id := _id(raw_id)) is None:
             raise ValueError("Invalid OneBot chat ID")
+        return target_type, target_id
+
+    def deliver_deferred_text(
+        self, chat_id: str, text: str, *, reply_meta: dict[str, Any],
+    ) -> None:
+        target_type, target_id = self._chat_target(chat_id)
+        context = None
+        qq_msg_id = _id(reply_meta.get("qq_msg_id"), message_id=True)
+        if (
+            target_type == "group" and reply_meta.get("target_type") == target_type
+            and _id(reply_meta.get("target_id")) == target_id and qq_msg_id
+        ):
+            context = OneBotReplyContext(
+                target_type, target_id, qq_msg_id,
+                _string(reply_meta.get("sender_id")), _string(reply_meta.get("sender_name")),
+            )
+        self._send_text(
+            target_type, target_id, sanitize_qq_text(text, sanitize_urls=self._sanitize_urls),
+            context=context, deferred=True,
+        )
+
+    def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+        target_type, target_id = self._chat_target(chat_id)
         self._send_text(
             target_type, target_id, render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls),
         )
@@ -867,6 +918,7 @@ class OneBotService:
         embed_provider: EmbeddingProvider | None = None,
         embedding_stack: AsyncExitStack | None = None,
         plugins: Sequence[OneBotPlugin] | None = None,
+        on_pending_enqueued: Callable[[], None] | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -912,6 +964,10 @@ class OneBotService:
             delayed_progress_seconds=settings.qq_progress_notice_seconds or None,
             extra_tools_registrar=self._register_tools,
             tool_output_limit=32_000,
+            reply_meta_provider=lambda _chat, message_id, _sender: messenger.get_reply_meta(
+                message_id,
+            ),
+            on_pending_enqueued=on_pending_enqueued,
         )
         self._casual_behavior = AssistantBehavior(
             assistant_prompt="\n".join(filter(None, (_ONEBOT_CASUAL_PROMPT, extra_prompt))),
@@ -1392,10 +1448,28 @@ class OneBotService:
         if event.get("post_type") != "message":
             return False
         policy = load_bot_controls(self._db)
-        casual = (policy.onebot_mode_override or self._settings.onebot_mode) == "casual"
-        behavior = self._casual_behavior if casual else self._service._default_behavior
+        behavior = self._behavior_for_policy(policy)
         with self._service.use_message_controls(policy, behavior):
-            return await self._handle_message_event(event, policy, casual=casual)
+            return await self._handle_message_event(
+                event, policy, casual=behavior is self._casual_behavior,
+            )
+
+    def _behavior_for_policy(self, policy: BotControlsPolicy) -> AssistantBehavior:
+        if (policy.onebot_mode_override or self._settings.onebot_mode) == "casual":
+            return self._casual_behavior
+        return self._service._default_behavior
+
+    async def process_pending_reply(self, record: dict[str, Any]) -> RecoveryResult:
+        policy = load_bot_controls(self._db)
+        behavior = self._behavior_for_policy(policy)
+        if behavior.enable_knowledge_tools and self._service._can_replay_for_user(
+            "onebot", record["chat_id"], record["sender_open_id"], policy,
+        ) and policy.auto_retry_enabled:
+            await self._ensure_embeddings()
+        with self._service.use_message_controls(policy, behavior):
+            return await self._service.process_pending_reply(
+                record, behavior_for_policy=self._behavior_for_policy,
+            )
 
     @staticmethod
     def _request_summary(request: dict[str, Any], *, comment_limit: int | None = None) -> str:
@@ -1593,17 +1667,18 @@ class OneBotService:
 
         command_parts = text.split(maxsplit=1)
         command = command_parts[0].lower() if command_parts else ""
+        cancel_retry = is_cancel_retry_command(_normalize_incoming_text(text))
         admin_command = command in _ADMIN_COMMANDS
         admin_operation = admin_command and target_type == "private" and self._is_onebot_admin(
             sender_id,
         )
-        if target_type == "private" and not admin_operation:
+        if target_type == "private" and not (admin_operation or cancel_retry):
             allowed = policy.onebot_allowed_users
             if allowed is None:
                 allowed = self._settings.onebot_allowed_user_set
             if allowed and sender_id not in allowed:
                 return False
-        if group and not admin_command and (self_id is None or not any(
+        if group and not (admin_command or cancel_retry) and (self_id is None or not any(
             kind == "at" and _id(data.get("qq")) == self_id for kind, data in parts
         )):
             return False
@@ -1614,6 +1689,8 @@ class OneBotService:
             sender_id=sender_id, sender_name=sender_name,
         )
         metadata = {"chat_id": chat_id, "message_id": message_id, "sender_open_id": sender_id}
+        if cancel_retry:
+            return await self._service.handle_text_message(text=text, **metadata)
         if admin_command:
             argument = command_parts[1] if len(command_parts) > 1 else ""
             if self._service._mark_seen(message_id):
@@ -1846,6 +1923,9 @@ async def _serve_onebot(
             if settings.onebot_mode != "casual" or heartbeat is not None:
                 provider = await stack.enter_async_context(configured_embeddings(settings, db))
             router = await stack.enter_async_context(shared_model_router(settings, db))
+            recovery = RecoveryWorker(db)
+            if router is not None:
+                router.add_success_listener(recovery.notify_recovered)
             actions = OneBotActionClient(loop)
             messenger = OneBotAPIMessenger(
                 actions, db, sanitize_urls=settings.onebot_sanitize_urls,
@@ -1854,13 +1934,17 @@ async def _serve_onebot(
             service = OneBotService(
                 db, settings, messenger, vault=vault, embed_provider=provider, router=router,
                 embedding_stack=stack,
+                on_pending_enqueued=recovery.notify_enqueued,
             )
+            recovery.register_processor("onebot", service.process_pending_reply,
+                                        ready=actions.is_connected)
             service._service.attach_reporter(reporter)
             alerter = build_onebot_alert_tracker(settings)
             gateway = OneBotWebSocketClient(
                 settings, actions, service, reporter=reporter, alerter=alerter,
             )
             async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(recovery.run_forever())
                 tasks.create_task(gateway.run_forever(connect=connect))
                 tasks.create_task(reporter.run_forever(
                     lambda: len(gateway._event_tasks) + len(service._service._background_tasks),

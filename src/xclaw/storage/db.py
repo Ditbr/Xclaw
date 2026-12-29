@@ -100,6 +100,12 @@ _ONEBOT_REQUEST_FIELDS = (
     "status, remark, handled_by, created_at, handled_at"
 )
 OneBotRequestStatus = Literal["pending", "approved", "rejected"]
+PendingReplyStatus = Literal[
+    "pending", "processing", "delivered", "superseded", "expired", "cancelled", "failed"
+]
+PENDING_REPLY_STATUSES = (
+    "pending", "processing", "delivered", "superseded", "expired", "cancelled", "failed",
+)
 
 
 class NewOneBotRequest(TypedDict):
@@ -312,6 +318,31 @@ CREATE TABLE IF NOT EXISTS user_memories (
 CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope_key, id DESC);
 
 """ + _APP_SETTINGS_SCHEMA + _ONEBOT_REQUESTS_SCHEMA + """
+
+CREATE TABLE IF NOT EXISTS pending_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    sender_open_id TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    reply_meta_json TEXT NOT NULL DEFAULT '{}',
+    kind TEXT NOT NULL DEFAULT 'agent',
+    question_text TEXT NOT NULL,
+    error_type TEXT NOT NULL DEFAULT '',
+    error_summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    delivered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pending_replies_due
+    ON pending_replies(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_pending_replies_chat
+    ON pending_replies(chat_id, sender_open_id, status);
 
 CREATE TABLE IF NOT EXISTS traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1692,11 +1723,13 @@ class Database:
             assert cursor.lastrowid is not None
             return cursor.lastrowid
 
-    def append_chat_turn(self, chat_id: str, question: str, answer: str) -> None:
+    def append_chat_turn(
+        self, chat_id: str, question: str, answer: str, *, conn: sqlite3.Connection | None = None,
+    ) -> None:
         """Persist a complete turn atomically."""
         now = _iso(datetime.now(UTC))
-        with self.connect() as conn:
-            conn.executemany(
+        with (self.connect() if conn is None else nullcontext(conn)) as connection:
+            connection.executemany(
                 _INSERT_CHAT_MESSAGE,
                 [(chat_id, "user", question, now), (chat_id, "assistant", answer, now)],
             )
@@ -1713,6 +1746,275 @@ class Database:
     def clear_chat_messages(self, chat_id: str) -> int:
         with self.connect() as conn:
             return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
+
+    def enqueue_pending_reply(
+        self, *, channel: str, chat_id: str, message_id: str, question_text: str,
+        expires_at: str, sender_open_id: str = "", sender_name: str = "",
+        reply_meta: Mapping[str, Any] | None = None, kind: str = "agent",
+        error_type: str = "", error_summary: str = "", next_retry_at: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        now = created_at or datetime.now(UTC).isoformat()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM pending_replies WHERE message_id = ?", (message_id,),
+            ).fetchone()
+            if existing is not None:
+                return dict(existing)
+            self._expire_pending_replies(conn, now)
+            for scope, params, retain in (
+                ("AND chat_id = ? AND sender_open_id = ?", (chat_id, sender_open_id), 2),
+                ("", (), 49),
+            ):
+                conn.execute(
+                    f"""UPDATE pending_replies SET status = 'superseded', updated_at = ?
+                        WHERE id IN (
+                            SELECT id FROM pending_replies WHERE status = 'pending' {scope}
+                            ORDER BY id DESC LIMIT -1 OFFSET ?
+                        )""",
+                    (now, *params, retain),
+                )
+            row = conn.execute(
+                """INSERT INTO pending_replies (
+                       channel, chat_id, message_id, sender_open_id, sender_name, reply_meta_json,
+                       kind, question_text, error_type, error_summary, next_retry_at, expires_at,
+                       created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (
+                    channel, chat_id, message_id, sender_open_id, sender_name,
+                    json.dumps(dict(reply_meta or {}), ensure_ascii=False), kind, question_text,
+                    error_type, error_summary, next_retry_at or now, expires_at, now, now,
+                ),
+            ).fetchone()
+            return dict(row)
+
+    @staticmethod
+    def _has_pending_replies_table(conn: sqlite3.Connection) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_replies'"
+        ).fetchone() is not None
+
+    def get_pending_reply(self, reply_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            if not self._has_pending_replies_table(conn):
+                return None
+            row = conn.execute(
+                "SELECT * FROM pending_replies WHERE id = ?", (reply_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_pending_replies(
+        self, *, status: str | None = None, channel: str | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses = ["1 = 1"]
+        params: list[str | int] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if channel is not None:
+            clauses.append("channel = ?")
+            params.append(channel)
+        with self.connect() as conn:
+            if not self._has_pending_replies_table(conn):
+                return []
+            rows = conn.execute(
+                f"SELECT * FROM pending_replies WHERE {' AND '.join(clauses)} "
+                "ORDER BY id DESC LIMIT ?", (*params, max(0, limit)),
+            )
+            return [dict(row) for row in rows]
+
+    def count_pending_replies_by_status(self) -> dict[str, int]:
+        counts = dict.fromkeys(PENDING_REPLY_STATUSES, 0)
+        with self.connect() as conn:
+            if self._has_pending_replies_table(conn):
+                for status, count in conn.execute(
+                    "SELECT status, COUNT(*) FROM pending_replies GROUP BY status"
+                ):
+                    if status in counts:
+                        counts[status] = count
+        return counts
+
+    @staticmethod
+    def _expire_pending_replies(conn: sqlite3.Connection, now: str) -> int:
+        return conn.execute(
+            """UPDATE pending_replies SET status = 'expired', updated_at = ?
+               WHERE status = 'pending' AND expires_at <= ?""", (now, now),
+        ).rowcount
+
+    def expire_pending_replies(self, *, now: str) -> int:
+        with self.connect() as conn:
+            return self._expire_pending_replies(conn, now)
+
+    def recover_stale_processing_replies(
+        self, *, stale_before: str | None = None, now: str, channels: Sequence[str] | None = None,
+    ) -> int:
+        channel_filter = self._pending_reply_channel_filter(channels)
+        with self.connect() as conn:
+            return conn.execute(
+                f"""UPDATE pending_replies SET status = 'pending', next_retry_at = ?, updated_at = ?
+                    WHERE status = 'processing' AND (? IS NULL OR updated_at < ?)
+                    {channel_filter}""",
+                (now, now, stale_before, stale_before, *(channels or ())),
+            ).rowcount
+
+    @staticmethod
+    def _pending_reply_channel_filter(channels: Sequence[str] | None) -> str:
+        if channels is None:
+            return ""
+        if not channels:
+            return " AND 0"
+        return f" AND channel IN ({', '.join('?' for _ in channels)})"
+
+    def claim_next_due_pending_reply(
+        self, *, now: str, channels: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        channel_filter = self._pending_reply_channel_filter(channels)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._expire_pending_replies(conn, now)
+            row = conn.execute(
+                f"""UPDATE pending_replies SET status = 'processing', updated_at = ?
+                    WHERE id = (
+                        SELECT id FROM pending_replies WHERE status = 'pending'
+                        AND next_retry_at <= ? {channel_filter} ORDER BY id LIMIT 1
+                    ) RETURNING *""",
+                (now, now, *(channels or ())),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def mark_pending_reply_delivered(
+        self, reply_id: int, *, delivered_at: str, chat_turn: tuple[str, str, str] | None = None,
+    ) -> bool:
+        with self.connect() as conn:
+            updated = conn.execute(
+                """UPDATE pending_replies
+                   SET status = 'delivered', updated_at = ?, delivered_at = ?
+                   WHERE id = ? AND status = 'processing'""",
+                (delivered_at, delivered_at, reply_id),
+            ).rowcount
+            if updated and chat_turn is not None:
+                self.append_chat_turn(*chat_turn, conn=conn)
+            return bool(updated)
+
+    def reschedule_pending_reply(
+        self, reply_id: int, *, next_retry_at: str, error_type: str = "",
+        error_summary: str = "", increment_attempt: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        with (self.connect() if conn is None else nullcontext(conn)) as connection:
+            return bool(connection.execute(
+                """UPDATE pending_replies SET status = 'pending', next_retry_at = ?,
+                       error_type = ?, error_summary = ?, attempt_count = attempt_count + ?,
+                       updated_at = ? WHERE id = ? AND status = 'processing'""",
+                (
+                    next_retry_at, error_type, error_summary, int(increment_attempt),
+                    datetime.now(UTC).isoformat(), reply_id,
+                ),
+            ).rowcount)
+
+    def reschedule_due_pending_replies(
+        self, *, now: str, next_retry_at: str, channels: Sequence[str] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        channel_filter = self._pending_reply_channel_filter(channels)
+        with (self.connect() if conn is None else nullcontext(conn)) as connection:
+            return connection.execute(
+                f"""UPDATE pending_replies SET next_retry_at = ?, updated_at = ?
+                    WHERE status = 'pending' AND next_retry_at <= ? AND expires_at > ?
+                    {channel_filter}""",
+                (next_retry_at, now, now, now, *(channels or ())),
+            ).rowcount
+
+    def expedite_pending_replies(
+        self, *, now: str, channels: Sequence[str] | None = None,
+    ) -> int:
+        if channels is not None and not channels:
+            return 0
+        channel_filter = self._pending_reply_channel_filter(channels)
+        with self.connect() as conn:
+            if not self._has_pending_replies_table(conn):
+                return 0
+            return conn.execute(
+                f"""UPDATE pending_replies SET next_retry_at = ?, updated_at = ?
+                    WHERE status = 'pending' AND next_retry_at > ? AND expires_at > ?
+                    {channel_filter}""",
+                (now, now, now, now, *(channels or ())),
+            ).rowcount
+
+    def mark_pending_reply_status(
+        self, reply_id: int, status: str, *, error_type: str | None = None,
+        error_summary: str | None = None,
+    ) -> bool:
+        if status not in PENDING_REPLY_STATUSES:
+            raise ValueError("Unknown pending reply status")
+        with self.connect() as conn:
+            return bool(conn.execute(
+                """UPDATE pending_replies SET status = ?, updated_at = ?,
+                       error_type = COALESCE(?, error_type),
+                       error_summary = COALESCE(?, error_summary)
+                   WHERE id = ? AND status IN ('pending', 'processing')""",
+                (status, datetime.now(UTC).isoformat(), error_type, error_summary, reply_id),
+            ).rowcount)
+
+    def supersede_pending_replies(
+        self, chat_id: str, *, sender_open_id: str | None = None,
+        include_processing: bool = False,
+    ) -> int:
+        with self.connect() as conn:
+            return conn.execute(
+                """UPDATE pending_replies SET status = 'superseded', updated_at = ?
+                   WHERE (status = 'pending' OR (? AND status = 'processing'))
+                   AND chat_id = ? AND (? IS NULL OR sender_open_id = ?)""",
+                (datetime.now(UTC).isoformat(), include_processing, chat_id,
+                 sender_open_id, sender_open_id),
+            ).rowcount
+
+    def cancel_pending_replies_for_user(self, chat_id: str, sender_open_id: str) -> int:
+        with self.connect() as conn:
+            return conn.execute(
+                """UPDATE pending_replies SET status = 'cancelled', updated_at = ?
+                   WHERE status = 'pending' AND chat_id = ? AND sender_open_id = ?""",
+                (datetime.now(UTC).isoformat(), chat_id, sender_open_id),
+            ).rowcount
+
+    def retry_pending_reply(
+        self, reply_id: int, *, now: str, expires_at: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        return self._change_pending_reply(
+            reply_id,
+            """UPDATE pending_replies SET status = 'pending', next_retry_at = ?, updated_at = ?,
+                   expires_at = CASE WHEN expires_at <= ? THEN ? ELSE expires_at END
+               WHERE id = ? AND status IN ('pending', 'failed', 'expired') RETURNING *""",
+            (now, now, now, expires_at), conn=conn,
+        )
+
+    def cancel_pending_reply(
+        self, reply_id: int, *, conn: sqlite3.Connection | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        return self._change_pending_reply(
+            reply_id,
+            """UPDATE pending_replies SET status = 'cancelled', updated_at = ?
+               WHERE id = ? AND status IN ('pending', 'failed') RETURNING *""",
+            (datetime.now(UTC).isoformat(),), conn=conn,
+        )
+
+    def _change_pending_reply(
+        self, reply_id: int, sql: str, params: tuple[str, ...], *, conn: sqlite3.Connection | None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        with (self.connect() if conn is None else nullcontext(conn)) as connection:
+            if conn is None:
+                connection.execute("BEGIN IMMEDIATE")
+            if not self._has_pending_replies_table(connection):
+                return "not_found", None
+            row = connection.execute(sql, (*params, reply_id)).fetchone()
+            if row is not None:
+                return "ok", dict(row)
+            existing = connection.execute(
+                "SELECT * FROM pending_replies WHERE id = ?", (reply_id,),
+            ).fetchone()
+            return ("conflict", dict(existing)) if existing is not None else ("not_found", None)
 
     def touch_qq_group_member(
         self, group_openid: str, member_openid: str, *, observed_name: str = "",

@@ -103,6 +103,9 @@ class BotControlsPolicy(BaseModel):
     qq_group_help_enabled: bool = True
     qq_private_help_enabled: bool = True
     controls_apply_to_admins: bool = False
+    auto_retry_enabled: bool = True
+    auto_retry_ttl_minutes: int = Field(default=180, ge=5, le=1440)
+    auto_retry_allow_qq_proactive: bool = False
     onebot_friend_auto_approve_keyword: str = Field(default="", repr=False)
     media_admin_only: bool = False
     chat_rate_limit_per_hour: int = Field(default=0, ge=0, le=500)

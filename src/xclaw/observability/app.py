@@ -8,6 +8,7 @@ import re
 from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from datetime import timedelta
 from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
@@ -70,6 +71,7 @@ from xclaw.observability.controls import (
     BotControlsPolicy,
     GroupUserRule,
     PrivateUserRule,
+    load_bot_controls,
 )
 from xclaw.observability.diagnostics import (
     build_diagnostic_detail,
@@ -85,11 +87,12 @@ from xclaw.observability.updates import (
     UpdateRelayConflictError,
     UpdateRelayUpstreamError,
 )
-from xclaw.storage.db import Database, OneBotRequestStatus
+from xclaw.storage.db import Database, OneBotRequestStatus, PendingReplyStatus
 
 Limit = Annotated[int, Query(ge=1, le=500)]
 WatchJobID = Annotated[int, PathParam(ge=1)]
 OneBotRequestID = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
+PendingReplyID = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
 _APK_MEDIA_TYPE = "application/vnd.android.package-archive"
 _UNCOMPRESSED_API_PATHS = {"/api/app-update/apk", "/api/napcat/logs/stream"}
 _UIN_PATTERN = r"[1-9][0-9]{4,19}"
@@ -699,6 +702,57 @@ def create_dashboard_app(
     @api.get("/bots")
     def bots():
         return queries.bot_analytics(db, settings)
+
+    @api.get("/pending-replies")
+    def pending_replies(
+        status: Literal["all"] | PendingReplyStatus = "all",
+        channel: BotChannel | None = None,
+        limit: Limit = 100,
+    ):
+        available, reason = action_capability(settings)
+        return {
+            "available": available,
+            "disabled_reason": reason,
+            **queries.pending_replies(
+                db, status=None if status == "all" else status, channel=channel, limit=limit,
+            ),
+        }
+
+    def change_pending_reply(reply_id: int, *, retry: bool):
+        writable = Database(db.db_path)
+        with writable.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if retry:
+                now = utc_now()
+                ttl = load_bot_controls(db).auto_retry_ttl_minutes
+                status, record = writable.retry_pending_reply(
+                    reply_id, now=now.isoformat(),
+                    expires_at=(now + timedelta(minutes=ttl)).isoformat(), conn=conn,
+                )
+                action_id, label = "retry_pending_reply", "立即重试待补答问题"
+                summary = f"已将待补答 #{reply_id} 排入立即重试。"
+            else:
+                status, record = writable.cancel_pending_reply(reply_id, conn=conn)
+                action_id, label = "cancel_pending_reply", "取消待补答问题"
+                summary = f"已取消待补答 #{reply_id}。"
+            if status == "not_found":
+                raise HTTPException(404, "未找到待补答问题。")
+            if status == "conflict":
+                raise HTTPException(409, "待补答问题的当前状态不支持此操作。")
+            assert record is not None
+            ActionAuditLog(settings.data_dir).append(
+                action_id, uuid4().hex,
+                ActionOutcome("completed", summary, {"reply_id": reply_id}), label=label,
+            )
+        return {"ok": True, "summary": summary, "item": queries.pending_reply_item(record)}
+
+    @api.post("/pending-replies/{reply_id}/retry", dependencies=[Depends(authorize_write)])
+    def retry_pending_reply(reply_id: PendingReplyID):
+        return change_pending_reply(reply_id, retry=True)
+
+    @api.post("/pending-replies/{reply_id}/cancel", dependencies=[Depends(authorize_write)])
+    def cancel_pending_reply(reply_id: PendingReplyID):
+        return change_pending_reply(reply_id, retry=False)
 
     @api.get("/network-policy")
     def network_policy():

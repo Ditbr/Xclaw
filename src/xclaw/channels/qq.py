@@ -37,6 +37,7 @@ from xclaw.channels.math_format import (
     fenced_code_spans,
     format_math_for_chat,
 )
+from xclaw.channels.recovery import DeferredReplyExpired, RecoveryResult, RecoveryWorker
 from xclaw.config import QQ_DIGEST_CHAT_KEY, QQ_REPLY_PREFIX_KEY, Settings
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.observability.runtime import BotRuntimeReporter
@@ -339,6 +340,7 @@ class QQReplyContext:
     next_seq: int = 1
     lock: LockType = field(default_factory=Lock, repr=False, compare=False)
     sender_openid: str = ""
+    received_at: float = field(default_factory=time.monotonic, repr=False, compare=False)
 
 
 class QQAPIMessenger:
@@ -386,6 +388,27 @@ class QQAPIMessenger:
             self._attachments.move_to_end(resource_key)
             if len(self._attachments) > _CONTEXT_LIMIT:
                 self._attachments.popitem(last=False)
+
+    def get_reply_meta(self, message_id: str) -> dict[str, Any]:
+        with self._lock:
+            context = self._replies.get(message_id)
+        if context is None:
+            return {}
+        name = ""
+        if self._db is not None and context.target_type == "group":
+            name = self._db.get_qq_group_member_name(context.target_openid, context.sender_openid)
+        return {
+            "target_type": context.target_type, "target_openid": context.target_openid,
+            "qq_msg_id": context.qq_msg_id, "sender_id": context.sender_openid, "sender_name": name,
+        }
+
+    def can_reply_deferred(self, chat_id: str, message_id: str) -> bool:
+        with self._lock:
+            context = self._replies.get(message_id)
+            return (
+                context is not None and context.chat_id == chat_id
+                and time.monotonic() - context.received_at < 300
+            )
 
     def _post(
         self, target_type: str, openid: str, payload: dict[str, Any], *, resource: str = "messages",
@@ -542,11 +565,30 @@ class QQAPIMessenger:
             message_id, render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls)
         )
 
-    def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+    @staticmethod
+    def _chat_target(chat_id: str) -> tuple[str, str]:
         namespace, _, target = chat_id.partition(":")
         target_type, _, openid = target.partition(":")
         if namespace != "qq" or target_type not in _MESSAGE_ENDPOINTS or not openid.strip():
             raise ValueError("Invalid QQ chat ID")
+        return target_type, openid
+
+    def deliver_deferred_text(
+        self, chat_id: str, orig_message_id: str, text: str, *, allow_proactive: bool = False,
+    ) -> None:
+        if self.can_reply_deferred(chat_id, orig_message_id):
+            self.reply_text(orig_message_id, text)
+            return
+        if not allow_proactive:
+            raise DeferredReplyExpired("QQ passive reply is no longer available")
+        target_type, openid = self._chat_target(chat_id)
+        text = sanitize_qq_text(text, sanitize_urls=self._sanitize_urls)
+        self._send_text(
+            target_type, openid, text, lambda payload: self._post(target_type, openid, payload),
+        )
+
+    def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+        target_type, openid = self._chat_target(chat_id)
         text = render_card_as_qq_text(card, sanitize_urls=self._sanitize_urls)
         self._send_text(
             target_type, openid, text, lambda payload: self._post(target_type, openid, payload),
@@ -613,6 +655,7 @@ class QQBotService:
         chat_semaphore: asyncio.Semaphore | None = None,
         embed_provider: EmbeddingProvider | None = None,
         plugins: Sequence[ChannelPlugin] = (),
+        on_pending_enqueued: Callable[[], None] | None = None,
     ) -> None:
         self._db = db
         self._messenger = messenger
@@ -634,7 +677,14 @@ class QQBotService:
             delayed_progress_seconds=settings.qq_progress_notice_seconds or None,
             extra_tools_registrar=self._register_tools,
             plugins=plugins,
+            reply_meta_provider=lambda _chat, message_id, _sender: messenger.get_reply_meta(
+                message_id,
+            ),
+            on_pending_enqueued=on_pending_enqueued,
         )
+
+    async def process_pending_reply(self, record: dict[str, Any]) -> RecoveryResult:
+        return await self._service.process_pending_reply(record)
 
     def _register_tools(self, registry: ToolRegistry, chat_id: str, sender_open_id: str) -> None:
         if not chat_id.startswith(QQ_GROUP_PREFIX):
@@ -1034,6 +1084,9 @@ async def _serve_qq(
         async with AsyncExitStack() as stack:
             provider = await stack.enter_async_context(configured_embeddings(settings, db))
             router = await stack.enter_async_context(shared_model_router(settings, db))
+            recovery = RecoveryWorker(db)
+            if router is not None:
+                router.add_success_listener(recovery.notify_recovered)
             client = stack.enter_context(httpx.Client(timeout=settings.http_timeout_seconds))
             attachments = stack.enter_context(
                 httpx.Client(timeout=settings.http_timeout_seconds, trust_env=False)
@@ -1048,12 +1101,15 @@ async def _serve_qq(
             )
             service = QQBotService(
                 db, settings, messenger, embed_provider=provider, vault=vault, router=router,
+                on_pending_enqueued=recovery.notify_enqueued,
             )
+            recovery.register_processor("qq", service.process_pending_reply)
             service._service.attach_reporter(reporter)
             gateway = QQWebSocketClient(
                 tokens, client, service, api_base=api_base, reporter=reporter,
             )
             async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(recovery.run_forever())
                 tasks.create_task(gateway.run_forever(connect=connect))
                 tasks.create_task(reporter.run_forever(
                     lambda: len(gateway._event_tasks) + len(service._service._background_tasks),

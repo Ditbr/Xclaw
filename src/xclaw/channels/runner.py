@@ -39,6 +39,7 @@ from xclaw.channels.qq import (
     QQWebSocketClient,
     _run_heartbeat,
 )
+from xclaw.channels.recovery import RecoveryWorker
 from xclaw.llm.embeddings import configured_embeddings
 from xclaw.observability.alerts import build_onebot_alert_tracker
 from xclaw.observability.runtime import BotRuntimeReporter
@@ -246,6 +247,9 @@ async def _serve_all_on_loop(
             ):
                 provider = await stack.enter_async_context(configured_embeddings(settings, db))
             router = await stack.enter_async_context(shared_model_router(settings, db))
+            recovery = RecoveryWorker(db)
+            if router is not None:
+                router.add_success_listener(recovery.notify_recovered)
             chat_semaphore = asyncio.Semaphore(settings.chat_concurrency)
 
             if "feishu" in channels:
@@ -267,7 +271,9 @@ async def _serve_all_on_loop(
                     db, settings, messenger, vault=vault, embed_provider=provider,
                     router=router, chat_semaphore=chat_semaphore,
                     chat_filter=lambda cid: not cid.startswith(("qq:", "onebot:")),
+                    on_pending_enqueued=recovery.notify_enqueued,
                 )
+                recovery.register_processor("feishu", assistant.process_pending_reply)
                 reporter = reporters["feishu"]
                 if settings.feishu_transport == "sdk":
                     client = build_feishu_ws_client(
@@ -309,7 +315,9 @@ async def _serve_all_on_loop(
                 qq_service = QQBotService(
                     db, settings, qq_messenger, vault=vault, embed_provider=provider,
                     router=router, chat_semaphore=chat_semaphore,
+                    on_pending_enqueued=recovery.notify_enqueued,
                 )
+                recovery.register_processor("qq", qq_service.process_pending_reply)
                 qq_gateway = QQWebSocketClient(
                     tokens, qq_http, qq_service, api_base=api_base, reporter=reporters["qq"],
                 )
@@ -328,6 +336,10 @@ async def _serve_all_on_loop(
                     db, settings, onebot_messenger, vault=vault, embed_provider=provider,
                     router=router, chat_semaphore=chat_semaphore,
                     embedding_stack=stack,
+                    on_pending_enqueued=recovery.notify_enqueued,
+                )
+                recovery.register_processor(
+                    "onebot", onebot_service.process_pending_reply, ready=actions.is_connected,
                 )
                 onebot_gateway = OneBotWebSocketClient(
                     settings, actions, onebot_service, reporter=reporters["onebot"],
@@ -339,6 +351,7 @@ async def _serve_all_on_loop(
                     onebot_gateway._event_tasks,
                 )
 
+            tasks.append(loop.create_task(recovery.run_forever()))
             if heartbeat_channel is not None:
                 from xclaw.pipeline.heartbeat import Heartbeat
 

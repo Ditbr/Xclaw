@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Iterator,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -27,7 +36,16 @@ from pydantic import Field
 
 from xclaw.agent.loop import AgentLoop, AgentStop
 from xclaw.agent.rag import AgenticRAG, GroundedAnswer
-from xclaw.channels.math_format import format_math_for_chat
+from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE, format_math_for_chat
+from xclaw.channels.recovery import (
+    READ_ONLY_TOOLS,
+    DeferredReplyExpired,
+    RecoveryResult,
+    is_cancel_retry_command,
+    is_recoverable_llm_error,
+    question_preview,
+    summarize_recovery_error,
+)
 from xclaw.config import (
     FEISHU_DIGEST_CHAT_KEY,
     FEISHU_REPLY_PREFIX_KEY,
@@ -44,7 +62,12 @@ from xclaw.observability.controls import (
     PrivateUserRule,
     load_bot_controls,
 )
-from xclaw.observability.runtime import BotRuntimeReporter, classify_channel
+from xclaw.observability.runtime import (
+    BotRuntimeReporter,
+    classify_channel,
+    parse_timestamp,
+    utc_now,
+)
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_chat_artifact
 from xclaw.pipeline.ingest import (
     _MAX_PDF_BYTES,
@@ -867,10 +890,14 @@ class AssistantService:
         extra_tools_registrar: Callable[[ToolRegistry, str, str], None] | None = None,
         tool_output_limit: int = 8000,
         plugins: Sequence[ChannelPlugin] = (),
+        reply_meta_provider: Callable[[str, str, str], dict[str, Any]] | None = None,
+        on_pending_enqueued: Callable[[], None] | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
         self._messenger = messenger
+        self._reply_meta_provider = reply_meta_provider
+        self._on_pending_enqueued = on_pending_enqueued
         self._router = router
         self._embed_provider = embed_provider
         self._admin_open_ids = admin_open_ids
@@ -1121,10 +1148,11 @@ class AssistantService:
             return self._behavior.help_text
         return _DEFAULT_HELP_TEXT.replace("`", "")
 
-    def clear_chat_history(self, chat_id: str) -> int:
+    def clear_chat_history(self, chat_id: str, *, include_processing: bool = False) -> int:
         if not chat_id:
             return 0
         count = self._db.clear_chat_messages(chat_id)
+        self._db.supersede_pending_replies(chat_id, include_processing=include_processing)
         self._db.delete_app_setting(f"{LATEST_IMAGE_PREFIX}{chat_id}")
         return count
 
@@ -1619,6 +1647,11 @@ class AssistantService:
         )
         if intercepted is not None:
             return intercepted
+        if chat_id and is_cancel_retry_command(cleaned):
+            count = self._db.cancel_pending_replies_for_user(chat_id, sender_open_id)
+            reply = f"已取消 {count} 条待补答问题。" if count else "当前没有待取消的补答问题。"
+            await self._send_text(message_id, reply)
+            return True
         rule = (
             None if self._is_controls_exempt(sender_open_id, policy)
             else policy.find_user_rule(chat_id, sender_open_id)
@@ -1787,7 +1820,7 @@ class AssistantService:
             return
 
         if cmd == "/clear":
-            await asyncio.to_thread(self.clear_chat_history, chat_id)
+            await asyncio.to_thread(self.clear_chat_history, chat_id, include_processing=True)
             await self._send_text(message_id, "已清空当前会话的记忆。")
             return
 
@@ -1863,7 +1896,9 @@ class AssistantService:
 
         if cmd == "/ask":
             if argument:
-                await self._reply_rag_answer(argument, message_id)
+                await self._reply_rag_answer(
+                    argument, message_id, chat_id=chat_id, sender_open_id=sender_open_id,
+                )
             else:
                 await self._send_text(message_id, "用法：/ask 问题")
             return
@@ -2164,21 +2199,76 @@ class AssistantService:
             logger.warning("Feishu weekly synthesis or delivery failed (%s)", type(error).__name__)
             await self._send_text(message_id, "趋势周报暂未送达，请查看服务日志后重试。")
 
-    async def _reply_rag_answer(self, question: str, message_id: str) -> None:
+    def _defer_reply(
+        self, chat_id: str, message_id: str, sender_open_id: str, question: str,
+        error: Exception, policy: BotControlsPolicy, *, kind: str,
+    ) -> str | None:
+        if not (policy.auto_retry_enabled and chat_id and is_recoverable_llm_error(error)):
+            return None
+        try:
+            metadata = (
+                self._reply_meta_provider(chat_id, message_id, sender_open_id)
+                if self._reply_meta_provider is not None else {}
+            )
+        except Exception as metadata_error:
+            logger.warning("Cannot collect deferred reply metadata (%s)",
+                           type(metadata_error).__name__)
+            metadata = {}
+        now = utc_now()
+        error_type, summary = summarize_recovery_error(error)
+        try:
+            record = self._db.enqueue_pending_reply(
+                channel=classify_channel(chat_id), chat_id=chat_id, message_id=message_id,
+                sender_open_id=sender_open_id, sender_name=metadata.get("sender_name") or "",
+                reply_meta=metadata, kind=kind, question_text=question, error_type=error_type,
+                error_summary=summary, created_at=now.isoformat(),
+                expires_at=(now + timedelta(minutes=policy.auto_retry_ttl_minutes)).isoformat(),
+            )
+        except (SQLiteError, TypeError, ValueError) as storage_error:
+            logger.warning("Cannot enqueue deferred reply (%s)", type(storage_error).__name__)
+            return None
+        if not record or record["status"] not in {"pending", "processing"}:
+            return None
+        if self._on_pending_enqueued is not None:
+            try:
+                self._on_pending_enqueued()
+            except Exception as callback_error:
+                logger.warning("Cannot wake deferred reply worker (%s)",
+                               type(callback_error).__name__)
+        return (
+            f"模型服务暂时异常，我已记下你的问题（#{record['id']}），"
+            "服务恢复后将自动补发回答；如不需要可发送 /cancel_retry 取消。"
+        )
+
+    async def _reply_rag_answer(
+        self, question: str, message_id: str, *, chat_id: str = "", sender_open_id: str = "",
+    ) -> None:
         try:
             grounded = await self._run_rag_answer(question)
         except Exception as error:
             self._record_error(error)
-            logger.exception("Feishu RAG answer failed")
-            detail = str(error) if isinstance(error, ValueError) else type(error).__name__
-            await self._send_text(message_id, f"检索问答失败：{detail}")
+            logger.warning("%s RAG answer failed (%s)", self._channel_name, type(error).__name__)
+            deferred = self._defer_reply(
+                chat_id, message_id, sender_open_id, question, error, self._current_policy(),
+                kind="rag",
+            )
+            if deferred is None:
+                detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+                deferred = f"检索问答失败：{detail}"
+            await self._send_text(message_id, deferred)
         else:
             await self._send_reply_card(message_id, build_answer_card(grounded))
+            if chat_id:
+                self._db.supersede_pending_replies(
+                    chat_id, sender_open_id=sender_open_id, include_processing=True,
+                )
 
     async def _reply_agent(
         self, chat_id: str, message_id: str, question: str, *, sender_open_id: str = ""
     ) -> None:
+        original_question = question
         question = self._speaker_question(chat_id, sender_open_id, question)
+        policy = self._current_policy()
         patch_card = getattr(self._messenger, "patch_card", None)
         placeholder_id = None
         if callable(patch_card):
@@ -2195,6 +2285,7 @@ class AssistantService:
         last_progress = float("-inf")
         loop = asyncio.get_running_loop()
         media_running = 0
+        has_side_effect = False
 
         async def patch_progress(tool_name: str) -> None:
             try:
@@ -2206,7 +2297,9 @@ class AssistantService:
                 logger.debug("Could not update Feishu thinking card", exc_info=True)
 
         def on_tool(tool_name: str, status: str) -> None:
-            nonlocal last_progress, progress_task, media_running
+            nonlocal last_progress, progress_task, media_running, has_side_effect
+            if status == "running" and tool_name not in READ_ONLY_TOOLS:
+                has_side_effect = True
             if tool_name in {"generate_image", "edit_image", "generate_file"}:
                 media_running += 1 if status == "running" else -1
             if not progress_enabled or status != "running":
@@ -2237,13 +2330,16 @@ class AssistantService:
                     question,
                     message_id=message_id,
                     sender_open_id=sender_open_id,
-                    on_tool=on_tool if progress_enabled or self._delayed_progress_seconds else None,
+                    on_tool=on_tool if (
+                        progress_enabled or self._delayed_progress_seconds
+                        or policy.auto_retry_enabled
+                    ) else None,
                     on_history_cleared=on_history_cleared,
                 )
             answered = True
         except Exception as error:
             self._record_error(error)
-            logger.exception("%s assistant turn failed", self._channel_name)
+            logger.warning("%s assistant turn failed", self._channel_name)
             text = "暂时无法完成回答，请稍后重试。"
             if isinstance(error, AgentStop):
                 reason = str(error).lower()
@@ -2251,6 +2347,11 @@ class AssistantService:
                     text = "模型响应超时，请稍后重试或简化请求。"
                 elif "ended with length" in reason:
                     text = "生成内容过长被截断，请尝试分段或精简要求后重试。"
+            if not has_side_effect:
+                text = self._defer_reply(
+                    chat_id, message_id, sender_open_id, original_question, error, policy,
+                    kind="agent",
+                ) or text
         finally:
             progress_enabled = False
             # Wait for the SDK call in the worker thread before replacing the card.
@@ -2275,8 +2376,202 @@ class AssistantService:
         await self._finish_thinking_card(
             message_id, placeholder_id, patch_card, build_agent_reply_card(text, cited_docs), text
         )
-        if answered and chat_id and not history_cleared:
-            await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, text)
+        if answered and chat_id:
+            if not history_cleared:
+                await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, text)
+            self._db.supersede_pending_replies(
+                chat_id, sender_open_id=sender_open_id, include_processing=True,
+            )
+
+    def _can_replay_for_user(
+        self, channel: str, chat_id: str, sender_open_id: str, policy: BotControlsPolicy,
+    ) -> bool:
+        if channel in policy.paused_channels:
+            return False
+        if self._is_controls_exempt(sender_open_id, policy):
+            return True
+        rule = policy.find_user_rule(chat_id, sender_open_id)
+        if rule is not None and rule.muted:
+            return False
+        allowed: Collection[str] | None
+        target = chat_id
+        if channel == "onebot":
+            if chat_id.startswith("onebot:group:"):
+                target = chat_id.removeprefix("onebot:group:")
+                allowed = policy.onebot_allowed_groups
+                if allowed is None:
+                    allowed = self._settings.onebot_allowed_group_set
+            else:
+                target = sender_open_id
+                allowed = policy.onebot_allowed_users
+                if allowed is None:
+                    allowed = self._settings.onebot_allowed_user_set
+        else:
+            allowed = policy.qq_allowed_chats if channel == "qq" else policy.feishu_allowed_chats
+        return not allowed or target in allowed
+
+    def _defer_processing_reply(self, record: dict[str, Any]) -> RecoveryResult:
+        next_retry = (utc_now() + timedelta(seconds=10)).isoformat()
+        self._db.reschedule_pending_reply(
+            record["id"], next_retry_at=next_retry, error_type=record["error_type"],
+            error_summary=record["error_summary"], increment_attempt=False,
+        )
+        return "deferred"
+
+    async def process_pending_reply(
+        self, record: dict[str, Any], *,
+        behavior_for_policy: Callable[[BotControlsPolicy], AssistantBehavior] | None = None,
+    ) -> RecoveryResult:
+        reply_id = record["id"]
+        channel, chat_id, sender = record["channel"], record["chat_id"], record["sender_open_id"]
+        message_id, question = record["message_id"], record["question_text"]
+        async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
+            current = self._db.get_pending_reply(reply_id)
+            if current is None or current["status"] != "processing":
+                return "cancelled"
+            policy = load_bot_controls(self._db)
+            now = utc_now()
+            if not policy.auto_retry_enabled:
+                return self._defer_processing_reply(current)
+            if not self._can_replay_for_user(channel, chat_id, sender, policy):
+                self._db.mark_pending_reply_status(reply_id, "cancelled")
+                return "cancelled"
+            expires_at = parse_timestamp(record["expires_at"])
+            created_at = parse_timestamp(record["created_at"])
+            can_reply_passively = getattr(self._messenger, "can_reply_deferred", None)
+            qq_expired = channel == "qq" and not policy.auto_retry_allow_qq_proactive and (
+                created_at is None or now - created_at > timedelta(seconds=270)
+                or (
+                    can_reply_passively is not None and not can_reply_passively(chat_id, message_id)
+                )
+            )
+            if expires_at is None or expires_at <= now or qq_expired:
+                self._db.mark_pending_reply_status(reply_id, "expired")
+                return "expired"
+
+            has_side_effect = False
+            history_cleared = False
+            grounded = None
+            history_question = question
+
+            def on_tool(tool_name: str, status: str) -> None:
+                nonlocal has_side_effect
+                if status == "running" and tool_name not in READ_ONLY_TOOLS:
+                    has_side_effect = True
+
+            def on_history_cleared() -> None:
+                nonlocal history_cleared
+                history_cleared = True
+
+            behavior = behavior_for_policy(policy) if behavior_for_policy else self._behavior
+            try:
+                with self.use_message_controls(policy, behavior):
+                    if record["kind"] == "rag":
+                        grounded = await self._run_rag_answer(question)
+                        answer = grounded.answer
+                    else:
+                        history_question = self._speaker_question(chat_id, sender, question)
+                        answer = await self._run_agent(
+                            chat_id, history_question, message_id=message_id, sender_open_id=sender,
+                            on_tool=on_tool, on_history_cleared=on_history_cleared,
+                        )
+            except asyncio.CancelledError:
+                if has_side_effect:
+                    self._db.mark_pending_reply_status(reply_id, "failed")
+                raise
+            except Exception as error:
+                error_type, summary = summarize_recovery_error(error)
+                transient = not has_side_effect and is_recoverable_llm_error(error)
+                self._db.mark_pending_reply_status(
+                    reply_id, "processing" if transient else "failed",
+                    error_type=error_type, error_summary=summary,
+                )
+                return "transient_error" if transient else "failed"
+
+            policy = load_bot_controls(self._db)
+            if not self._can_replay_for_user(channel, chat_id, sender, policy):
+                self._db.mark_pending_reply_status(reply_id, "cancelled")
+                return "cancelled"
+            if not policy.auto_retry_enabled:
+                if has_side_effect:
+                    self._db.mark_pending_reply_status(reply_id, "failed")
+                    return "failed"
+                return self._defer_processing_reply(current)
+            if expires_at <= utc_now():
+                self._db.mark_pending_reply_status(reply_id, "expired")
+                return "expired"
+
+            # Complete an in-flight send and its SQLite write even during graceful shutdown.
+            def deliver() -> None:
+                self._deliver_deferred_reply(record, answer, grounded, policy)
+                self._db.mark_pending_reply_delivered(
+                    reply_id, delivered_at=utc_now().isoformat(),
+                    chat_turn=None if history_cleared else (chat_id, history_question, answer),
+                )
+
+            delivery = asyncio.get_running_loop().run_in_executor(None, deliver)
+            try:
+                await asyncio.shield(delivery)
+            except asyncio.CancelledError:
+                try:
+                    await delivery
+                except Exception as error:
+                    self._record_deferred_delivery_failure(reply_id, error)
+                raise
+            except Exception as error:
+                return self._record_deferred_delivery_failure(reply_id, error)
+            self._record_reply()
+            return "delivered"
+
+    def _record_deferred_delivery_failure(self, reply_id: int, error: Exception) -> RecoveryResult:
+        if isinstance(error, DeferredReplyExpired):
+            self._db.mark_pending_reply_status(reply_id, "expired")
+            return "expired"
+        error_type, summary = summarize_recovery_error(error)
+        self._db.mark_pending_reply_status(
+            reply_id, "failed", error_type=error_type, error_summary=summary,
+        )
+        return "failed"
+
+    def _deliver_deferred_reply(
+        self, record: dict[str, Any], answer: str, grounded: GroundedAnswer | None,
+        policy: BotControlsPolicy,
+    ) -> None:
+        chat_id, message_id = record["chat_id"], record["message_id"]
+        channel = record["channel"]
+        preview = question_preview(record["question_text"])
+        if channel != "feishu":
+            preview = MENTION_PLACEHOLDER_RE.sub(lambda match: f"@{match[1]}", preview)
+            answer = format_math_for_chat(answer)
+        heading = f"【服务已恢复 · 自动补答】\n原问题：{preview}"
+        if channel == "feishu":
+            card = build_answer_card(grounded) if grounded is not None else build_agent_reply_card(
+                answer
+            )
+            card["elements"].insert(0, {"tag": "markdown", "content": _card_markdown(heading)})
+            card = self._prepare_card(card)
+            deliver_card = getattr(self._messenger, "deliver_deferred_card", None)
+            if deliver_card is not None:
+                deliver_card(chat_id, message_id, card)
+                return
+            try:
+                self._messenger.reply_card(message_id, card)
+            except Exception:
+                self._messenger.send_card(chat_id, card)
+            return
+
+        text = f"{heading}\n\n{self._apply_reply_prefix(answer, self._effective_reply_prefix())}"
+        deliver_text = getattr(self._messenger, "deliver_deferred_text", None)
+        if deliver_text is None:
+            raise ValueError("Channel does not support deferred text delivery")
+        if channel == "onebot":
+            deliver_text(
+                chat_id, text, reply_meta=json.loads(record["reply_meta_json"]),
+            )
+        else:
+            deliver_text(
+                chat_id, message_id, text, allow_proactive=policy.auto_retry_allow_qq_proactive,
+            )
 
     async def _finish_thinking_card(
         self, message_id: str, placeholder_id: str | None,

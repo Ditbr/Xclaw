@@ -696,7 +696,8 @@ async def test_thinking_card_finishes_with_error_if_agent_fails(workspace, monke
 
 
 @pytest.mark.parametrize(("reason", "expected"), [
-    ("Model response TIMED OUT", "模型响应超时，请稍后重试或简化请求。"),
+    ("Model response TIMED OUT", "模型服务暂时异常，我已记下你的问题（#1），"
+                                 "服务恢复后将自动补发回答；如不需要可发送 /cancel_retry 取消。"),
     ("Maximum model steps reached", "暂时无法完成回答，请稍后重试。"),
 ])
 async def test_feishu_replies_with_agent_stop_message(workspace, monkeypatch, reason, expected):
