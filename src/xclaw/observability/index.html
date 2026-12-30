@@ -148,16 +148,20 @@
     .spark #healthLine { stroke-dasharray:1; stroke-dashoffset:1; }
     .health-card.has-data .spark .area { opacity:1; }
     .health-card.has-data .spark #healthLine { stroke-dashoffset:0; }
-    .bots-card { grid-column:span 5; padding:22px; }
+    .bots-card { grid-column:span 5; padding:22px; container-type:inline-size; container-name:bots-card; }
     .bot-list { display:grid; gap:9px; }
-    .bot-row { display:grid; grid-template-columns:minmax(150px,1.35fr) minmax(76px,.65fr) minmax(76px,.65fr) auto; align-items:center; gap:12px; padding:13px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); cursor:pointer; transition:transform var(--dur-press) var(--ease-out),background-color var(--dur-fast) ease,border-color var(--dur-fast) ease; }
+    .bot-row { display:grid; grid-template-columns:minmax(0,1.4fr) auto auto auto; align-items:center; gap:12px; padding:13px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); cursor:pointer; transition:transform var(--dur-press) var(--ease-out),background-color var(--dur-fast) ease,border-color var(--dur-fast) ease; }
     .bot-id { display:flex; align-items:center; gap:11px; min-width:0; }
-    .bot-id > div { min-width:0; flex:1; }
+    .bot-id > :not(.bot-logo) { min-width:0; flex:1; }
     .bot-logo { width:36px; height:36px; border-radius:var(--radius-md); display:grid; place-items:center; background:var(--soft); font-size:var(--text-secondary); font-weight:750; flex:0 0 auto; }
     .bot-name { font-size:var(--text-body); font-weight:650; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .bot-sub { font-size:var(--text-micro); color:var(--muted); margin-top:3px; }
-    .bot-metric { font-size:var(--text-body); }
+    .bot-sub { font-size:var(--text-micro); color:var(--muted); margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .bot-metric { font-size:var(--text-body); white-space:nowrap; }
     .bot-metric small { display:block; color:var(--muted); font-size:var(--text-micro); margin-bottom:3px; }
+    @container bots-card (max-width:450px) {
+      .bot-row { grid-template-columns:minmax(0,1fr) auto; }
+      .bot-row .bot-metric { display:none; }
+    }
     .badge { display:inline-flex; align-items:center; justify-content:center; gap:5px; padding:4px 8px; border-radius:999px; background:var(--soft); font-size:var(--text-micro); line-height:1.35; color:var(--muted); white-space:nowrap; }
     .badge.good { color:var(--green); background:color-mix(in srgb,var(--green) 11%,transparent); }
     .badge.warn { color:var(--amber); background:color-mix(in srgb,var(--amber) 11%,transparent); }
@@ -166,7 +170,7 @@
     .metric-label { font-size:var(--text-secondary); color:var(--muted); display:flex; justify-content:space-between; gap:8px; align-items:center; }
     .metric-value { font-size:30px; font-weight:580; letter-spacing:-.045em; margin-top:14px; }
     .metric-value small { font-size:var(--text-secondary); color:var(--muted); letter-spacing:0; }
-    .metric-delta { font-size:var(--text-micro); color:var(--muted); margin-top:5px; }
+    .metric-delta { font-size:var(--text-micro); color:var(--muted); margin-top:5px; padding-right:56px; overflow-wrap:anywhere; }
     .mini-bar { position:absolute; right:16px; bottom:17px; width:48px; height:25px; display:flex; align-items:flex-end; gap:3px; }
     .mini-bar i { width:4px; background:var(--line); border-radius:3px; }
     .mini-bar i:last-child { background:var(--green); }
@@ -475,7 +479,7 @@
       .pipeline-compact { align-items:flex-start; flex-wrap:wrap; }
       .pipeline-compact .pipeline { flex-basis:100%; order:3; }
       .health-card, .bots-card { grid-column:span 12; }
-      .bot-row { grid-template-columns:minmax(130px,1fr) repeat(2,minmax(80px,.6fr)) auto; }
+      .bot-row { grid-template-columns:minmax(0,1.4fr) auto auto auto; }
       .bot-control-grid { grid-template-columns:1fr; }
       .control-card { display:grid; grid-template-columns:1fr 1fr; gap:0 18px; }
       .control-top, .control-stats { grid-column:span 2; }
@@ -520,6 +524,7 @@
       .bot-row .bot-metric { display:none; }
       .metric-card { padding:15px; }
       .metric-value { font-size:25px; }
+      .metric-delta { padding-right:0; }
       .mini-bar { display:none; }
       .gauge-grid { grid-template-columns:1fr; }
       .control-card { display:block; }
