@@ -289,6 +289,7 @@ async def test_summary_tool_and_command_keep_the_newest_transcript_within_budget
         assert not (await registry.call("summarize_recent_chat", invalid))["ok"]
     result = await registry.call("summarize_recent_chat", {"limit": 5, "hours": 168})
     assert result["ok"] and result["result"]["truncated"]
+    assert result["result"]["source"] == "local_chat_history"
     assert result["result"]["message_count"] == 1 and result["result"]["hours"] == 168
     [row] = result["result"]["messages"]
     assert set(row) == {"created_at", "role", "content"}
@@ -301,6 +302,50 @@ async def test_summary_tool_and_command_keep_the_newest_transcript_within_budget
     assert len(transcript) <= 12000 and transcript.endswith(row["content"])
     assert "older" not in transcript and "another chat" not in transcript
     assert "summarize_recent_chat" in core.READ_ONLY_TOOLS
+
+
+@pytest.mark.parametrize("outcome", ["provided", "empty", "declined", "failed"])
+async def test_summary_history_provider_overrides_local_history_or_falls_back(
+    workspace, settings, monkeypatch, caplog, outcome,
+):
+    db, _ = workspace
+    chat_id = "onebot:group:room"
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr(core, "utc_now", lambda: now)
+    local = {"role": "user", "created_at": now.isoformat(), "content": "本地群聊记录"}
+    remote = {"role": "user", "created_at": now.isoformat(), "content": "历史" + "新" * 12_000}
+    lookup = Mock(return_value=[local])
+    monkeypatch.setattr(db, "list_chat_messages_for_summary", lookup)
+    provider = AsyncMock(return_value={
+        "provided": ([local, remote], "provider_history"), "empty": ([], "provider_history"),
+    }.get(outcome))
+    if outcome == "failed":
+        provider.side_effect = RuntimeError("sensitive transport details")
+    service = AssistantService(db, settings, Messenger(), summary_history_provider=provider)
+
+    result = await service._recent_chat_for_summary(chat_id, limit=5, hours=3)
+    provider.assert_awaited_once_with(chat_id, 5, 3)
+    assert result["hours"] == 3
+    if outcome in {"provided", "empty"}:
+        lookup.assert_not_called()
+        assert result["source"] == "provider_history"
+        if outcome == "provided":
+            assert result["message_count"] == 1 and result["truncated"]
+            [row] = result["messages"]
+            assert row["content"].startswith("…新")
+            assert len(core._summary_message_prefix(row) + row["content"]) == 12_000
+        else:
+            assert result["message_count"] == 0 and not result["truncated"]
+            assert result["messages"] == []
+    else:
+        lookup.assert_called_once_with(
+            chat_id, limit=5, since_iso=(now - timedelta(hours=3)).isoformat(),
+        )
+        assert result["source"] == "local_chat_history"
+        assert result["messages"] == [local]
+    warning = "Chat summary history provider failed (RuntimeError)"
+    assert (warning in caplog.text) is (outcome == "failed")
+    assert "sensitive transport details" not in caplog.text
 
 
 async def test_assistant_pause_and_chat_allowlists_apply_to_all_message_entries(

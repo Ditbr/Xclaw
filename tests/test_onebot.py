@@ -21,6 +21,7 @@ from typer.testing import CliRunner
 
 from xclaw import cli
 from xclaw.channels import core, feishu, onebot
+from xclaw.channels.recovery import READ_ONLY_TOOLS
 from xclaw.config import (
     ONEBOT_DIGEST_CHAT_KEY,
     ONEBOT_REPLY_PREFIX_KEY,
@@ -103,6 +104,10 @@ def message(message_id, body, *, user=USER, group=None, card="", nickname=""):
         event["group_id"] = group
     event["raw_message" if isinstance(body, str) else "message"] = body
     return event
+
+
+def history_message(message_id, body, at, **kwargs):
+    return {**message(message_id, body, **kwargs), "time": at.timestamp()}
 
 
 def replies(socket):
@@ -236,6 +241,7 @@ async def test_casual_chat_uses_media_and_scoped_management_tools(workspace, wir
         "generate_image", "edit_image", "generate_file", "list_onebot_groups",
         "list_onebot_group_members", "manage_onebot_group_rules", "manage_onebot_group_jobs",
         "clear_conversation_history", "get_bot_help", "summarize_recent_chat",
+        "summarize_onebot_group_chat",
     }
     prompt = messages[0]["content"]
     for guidance in ("像朋友", "简短直接", "一到三句", "Markdown 标题", "Unicode", "[[at:me]]"):
@@ -306,13 +312,39 @@ async def test_casual_help_clear_and_disabled_commands(workspace, wire):
 
 
 @pytest.mark.parametrize("mode", ["casual", "full"])
-async def test_onebot_group_summary_command_and_natural_catch_up(workspace, wire, mode):
+async def test_onebot_group_summary_command_and_natural_catch_up(
+    workspace, wire, monkeypatch, mode,
+):
     db, settings, _ = workspace
     settings.onebot_mode = mode
     messenger, socket = wire
     chat_id = f"onebot:group:{GROUP}"
-    db.append_chat_turn(chat_id, "项目会议时间？", "周五开会。")
+    db.append_chat_turn(chat_id, "本地内容", "本地回复")
     db.append_chat_message(f"onebot:private:{USER}", "user", "私聊内容")
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr(onebot, "utc_now", lambda: now)
+    cutoff = now - timedelta(hours=6)
+    unknown = USER + 50
+    history = [
+        history_message(11, [segment("text", text="过期消息")], cutoff - timedelta(seconds=1)),
+        history_message(12, [
+            segment("at", qq=str(USER + 1)), segment("text", text=" 项目会议时间？ "),
+            segment("at", qq=str(unknown)),
+        ], cutoff, card="小林", nickname="备用昵称"),
+        history_message(
+            13, [segment("text", text="周五开会。")], now, user=USER + 1, nickname="小周",
+        ),
+        history_message(14, [segment("text", text="我可以发提醒。")], now, user=BOT),
+        history_message(
+            15, [segment("at", qq=str(BOT)), segment("text", text=" /SUMMARY 6h")], now,
+        ),
+        history_message(16, f"[CQ:reply,id=17][CQ:at,qq={BOT}] /摘要 5", now),
+        history_message(17, [segment("text", text="/总结 6小时内")], now),
+        history_message(18, [segment("text", text="@机器人 /summary 5")], now),
+    ]
+    socket.respond = lambda action, params: {
+        "messages": history if params["group_id"] == GROUP else [],
+    } if action == "get_group_msg_history" else {}
     router = ScriptedRouter([
         call_chunks("summarize_recent_chat", '{"limit":5,"hours":6}', "catch-up"),
         [choice({"content": "项目会议安排在周五。"}, "stop")],
@@ -337,7 +369,16 @@ async def test_onebot_group_summary_command_and_natural_catch_up(workspace, wire
     assert router.complete.await_count == 3
     (prompt,), options = router.complete.await_args
     assert options["run_id"].startswith("summary-onebot-")
-    assert "周五开会" in prompt[-1]["content"] and "私聊内容" not in prompt[-1]["content"]
+    assert "包含群成员之间的消息" in prompt[0]["content"]
+    transcript = prompt[-1]["content"]
+    assert "[小林] @小周 项目会议时间？ @群友" in transcript
+    assert "[小周] 周五开会。" in transcript
+    excluded_text = (
+        "私聊内容", "本地内容", "过期消息", "/SUMMARY", "/summary", "/摘要", "/总结", str(unknown),
+    )
+    for excluded in excluded_text:
+        assert excluded not in transcript
+    assert "过期消息" in router.complete.await_args_list[0].args[0][-1]["content"]
     assert len(db.list_recent_chat_messages(chat_id)) == 2
 
     assert await send(6, "帮我回顾最近 6 小时聊了什么")
@@ -346,15 +387,166 @@ async def test_onebot_group_summary_command_and_natural_catch_up(workspace, wire
     tool_result = json.loads(tool_message["content"])
     assert tool_result["ok"]
     payload = tool_result["result"]
-    assert payload["message_count"] == 2 and payload["hours"] == 6 and not payload["truncated"]
+    assert payload["source"] == "onebot_history"
+    assert payload["message_count"] == 3 and payload["hours"] == 6 and not payload["truncated"]
+    assert payload["messages"][0]["created_at"] == cutoff.isoformat()
     assert [(m["role"], m["content"]) for m in payload["messages"]] == [
-        ("user", "项目会议时间？"), ("assistant", "周五开会。"),
+        ("user", "[小林] @小周 项目会议时间？ @群友"),
+        ("user", "[小周] 周五开会。"),
+        ("assistant", "我可以发提醒。"),
     ]
 
     save_bot_controls(db, BotControlsPolicy(chat_rate_limit_per_hour=1))
     assert await send(7, "/summary")
     assert "本小时对话次数已达上限" in replies(socket)[-1]
     assert router.complete.await_count == 3
+    assert [params for action, params in socket.requests if action == "get_group_msg_history"] == [
+        {"group_id": GROUP, "count": 50}, {"group_id": GROUP, "count": 15},
+        {"group_id": GROUP, "count": 160}, {"group_id": GROUP + 1, "count": 50},
+        {"group_id": GROUP, "count": 120},
+    ]
+
+
+async def test_group_history_formats_segments_and_keeps_the_newest_messages(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    chat_id = f"onebot:group:{GROUP}"
+    now = datetime(2026, 12, 3, 12, 0, 0, 500000, tzinfo=UTC)
+    db.set_qq_group_member_name(f"onebot:{GROUP}", str(USER), "登记昵称")
+    media_parts = [
+        segment("at", qq=str(USER)), segment("text", text=" "), segment("at", qq="all"),
+        segment("image", url="图片内部数据"),
+        segment("file", file_name="附件.txt", file_id="内部文件编号"), segment("file"),
+        segment("record"), segment("video"), segment("forward"), segment("face"), segment("mface"),
+        segment("reply", id="内部消息编号"),
+    ]
+    card = {"prompt": "项目卡片", "meta": {"news": {
+        "title": "进度", "desc": "待审核", "jumpUrl": "https://example.invalid/project",
+        "id": "内部卡片编号",
+    }}}
+    history = [
+        history_message(20, [segment("text", text="超出条数")], now),
+        history_message(21, media_parts, now),
+        history_message(22, [segment("json", data=json.dumps(card))], now, user=USER + 1),
+        history_message(23, [segment("json", data="{invalid")], now, user=USER + 1),
+        history_message(24, f"旧格式 [CQ:at,qq={USER}] 文字[CQ:reply,id=123]", now, user=USER + 1),
+        history_message(
+            25, [segment("text", text=f"账号 {USER}，QQ号：12345678，@87654321 请看")], now,
+            user=USER + 1, card=str(USER + 1), nickname="小夏",
+        ),
+        history_message(26, [segment("reply", id="skip")], now),
+        {"time": "invalid", "message": [segment("text", text="无效时间")]},
+    ]
+    socket.respond = lambda action, params: history
+    service = onebot.OneBotService(db, settings, messenger)
+    result = await service._service._recent_chat_for_summary(chat_id, limit=5, hours=None)
+
+    assert result["source"] == "onebot_history" and result["message_count"] == 5
+    assert all(row["created_at"] == now.isoformat() for row in result["messages"])
+    assert [row["content"] for row in result["messages"]] == [
+        "[登记昵称] @登记昵称 @全体成员[图片][文件: 附件.txt][文件]"
+        "[语音][视频][合并转发][表情][表情]",
+        "[群友] 项目卡片 进度 待审核 https://example.invalid/project",
+        "[群友] [卡片消息]",
+        "[群友] 旧格式  文字",
+        "[小夏] 账号 [号码已隐藏]，QQ号：[号码已隐藏]，@群友 请看",
+    ]
+    assert socket.requests == [("get_group_msg_history", {"group_id": GROUP, "count": 15})]
+
+
+@pytest.mark.parametrize("outcome", ["action_error", "invalid_payload", "invalid_messages"])
+async def test_onebot_group_history_falls_back_and_private_summary_skips_action(
+    workspace, wire, caplog, outcome,
+):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    group_chat = f"onebot:group:{GROUP}"
+    private_chat = f"onebot:private:{USER}"
+    db.append_chat_message(group_chat, "user", "本地群聊记录")
+    db.append_chat_message(private_chat, "user", "本地私聊记录")
+    if outcome == "action_error":
+        socket.failed_actions.add("get_group_msg_history")
+    else:
+        payload = "invalid" if outcome == "invalid_payload" else [{"message": []}]
+        socket.respond = lambda action, params: {"messages": payload}
+    complete = AsyncMock(return_value=SimpleNamespace(choices=[]))
+    service = onebot.OneBotService(
+        db, settings, messenger, router=SimpleNamespace(complete=complete),
+    )
+
+    for chat, content in ((group_chat, "本地群聊记录"), (private_chat, "本地私聊记录")):
+        result = await service._service._recent_chat_for_summary(chat, limit=5, hours=None)
+        assert result["source"] == "local_chat_history"
+        assert [row["content"] for row in result["messages"]] == [content]
+    assert socket.requests == [("get_group_msg_history", {"group_id": GROUP, "count": 15})]
+    assert "using local chat history" in caplog.text
+
+    assert await service.handle_event(message(1, f"[CQ:at,qq={BOT}] /summary", group=GROUP))
+    assert await service.handle_event(message(2, "/summary"))
+    (group_prompt,), _ = complete.await_args_list[0]
+    (private_prompt,), _ = complete.await_args_list[1]
+    assert "本地群聊记录" in group_prompt[-1]["content"]
+    assert "发给机器人的消息" in group_prompt[0]["content"]
+    assert "本地私聊记录" in private_prompt[-1]["content"]
+    assert "发给机器人的消息" not in private_prompt[0]["content"]
+    assert [action for action, _ in socket.requests] == [
+        "get_group_msg_history", "get_group_msg_history", "send_group_msg", "send_private_msg",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_onebot_admin_summarizes_another_group_in_private(workspace, wire, monkeypatch, mode):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    settings.onebot_admin_user_ids = str(USER)
+    settings.onebot_allowed_groups = str(GROUP)
+    messenger, socket = wire
+    target_group = 12345
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr(onebot, "utc_now", lambda: now)
+    socket.respond = lambda action, params: {
+        "get_group_list": [{"group_id": target_group, "group_name": "项目组"}],
+        "get_group_msg_history": {"messages": [history_message(
+            30, [segment("text", text="评审改到周六。")], now, card="小林", group=target_group,
+        )]},
+    }.get(action, {})
+    tool = "summarize_onebot_group_chat"
+    router = ScriptedRouter([
+        call_chunks("list_onebot_groups", '{"query":"项目组"}', "lookup"),
+        call_chunks(tool, json.dumps({"group_id": str(target_group), "hours": 3}), "group-summary"),
+        [choice({"content": "项目组评审改到周六。"}, "stop")],
+        [choice({"content": "这个操作需要管理员权限。"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    admin_chat = f"onebot:private:{USER}"
+    registry = ToolRegistry()
+    service._register_tools(registry, admin_chat, str(USER))
+    for invalid in ({"limit": 4}, {"limit": 151}, {"hours": 0}, {"hours": 169}, {"extra": True}):
+        assert not (await registry.call(tool, {"group_id": str(target_group), **invalid}))["ok"]
+
+    assert await service.handle_event(message(1, "私聊总结项目组最近三小时的聊天"))
+    messages, options = router.requests[0]
+    assert {tool, "list_onebot_groups"} <= {item["function"]["name"] for item in options["tools"]}
+    assert f"再调用 {tool}" in messages[0]["content"]
+    assert "按群名先用 list_onebot_groups" in messages[0]["content"]
+    assert "勿披露 QQ 号" in messages[0]["content"]
+    [result] = [json.loads(row["content"]) for row in router.requests[2][0]
+                if row.get("tool_call_id") == "group-summary"]
+    assert result == {"ok": True, "result": {
+        "group_id": str(target_group), "source": "onebot_history", "message_count": 1,
+        "hours": 3, "truncated": False, "messages": [{
+            "role": "user", "created_at": now.isoformat(), "content": "[小林] 评审改到周六。",
+        }],
+    }}
+
+    assert await service.handle_event(message(2, "私聊总结项目组", user=USER + 1))
+    assert tool not in {item["function"]["name"] for item in router.requests[-1][1]["tools"]}
+    assert replies(socket) == ["项目组评审改到周六。", "这个操作需要管理员权限。"]
+    assert [action for action, _ in socket.requests] == [
+        "get_group_list", "get_group_msg_history", "send_private_msg", "send_private_msg",
+    ]
+    assert socket.requests[1][1] == {"group_id": target_group, "count": 120}
+    assert tool in READ_ONLY_TOOLS
 
 
 async def test_private_text_admin_and_channel_settings(workspace, wire):
