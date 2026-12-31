@@ -23,6 +23,7 @@ import yaml
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from xclaw.channels.onebot_transport import OneBotActionError
 from xclaw.collectors.registry import CollectorRegistry
 from xclaw.config import Settings
 from xclaw.models import DocumentRecord, DocumentTier, RawItem, SourceConfig, SourceType
@@ -46,10 +47,12 @@ CHECK_ACTIONS = {
     "stuck_runs": ["trigger_heartbeat"],
     "llm_chat_latency": ["probe_llm_latency", "reset_latency_baseline"],
     "llm_latency": ["probe_llm_latency", "reset_latency_baseline"],
+    "disk": ["clean_napcat_cache"],
 }
 POST_WAL = "/api/actions/checkpoint_wal"
 POST_TEST_ALERT = "/api/actions/send_test_alert"
 POST_SYNC = "/api/actions/sync_offsite_backup"
+POST_CLEAN_CACHE = "/api/actions/clean_napcat_cache"
 POST_PROBE = "/api/actions/probe_llm_latency"
 POST_RESET_BASELINE = "/api/actions/reset_latency_baseline"
 GROUP_USERS = "/api/bot-controls/group-users"
@@ -260,7 +263,7 @@ def test_bot_controls_api_persistence_projection_reset_and_redacted_audit(worksp
         assert reset.is_success and reset.json()["effective"] == defaults
         assert db.get_app_setting(BOT_CONTROLS_KEY) is None
         action_data = client.get("/api/actions").json()
-        assert len(action_data["actions"]) == 10
+        assert len(action_data["actions"]) == 11
         audit = action_data["recent_audit"]
         assert {row["action_id"]: row["label"] for row in audit} == {
             "update_bot_controls": "更新机器人控制与配额",
@@ -474,7 +477,7 @@ def test_action_capability_and_diagnostic_metadata(
         assert set(by_id) == {"send_test_alert"} | {
             action_id for action_ids in CHECK_ACTIONS.values() for action_id in action_ids
         }
-        assert len(payload["actions"]) == 10
+        assert len(payload["actions"]) == 11
         for action_id, metadata in by_id.items():
             assert set(metadata) == {
                 "id", "label", "description", "available", "disabled_reason", "confirm",
@@ -492,6 +495,39 @@ def test_action_capability_and_diagnostic_metadata(
             assert detail.json()["actions"] == [by_id[action_id] for action_id in action_ids]
         assert client.get("/api/diagnostics/ram").json()["actions"] == []
     assert not audit_path(settings).exists()
+
+
+@pytest.mark.parametrize(("url", "transport_fails", "status"), [
+    ("ws://127.0.0.1:3001", False, 200),
+    ("   ", False, 400),
+    ("ws://127.0.0.1:3001", True, 500),
+])
+def test_clean_napcat_cache_dashboard_action(workspace, monkeypatch, url, transport_fails, status):
+    settings, db = workspace
+    settings.onebot_ws_url = url
+    request = AsyncMock(
+        side_effect=OneBotActionError("fixture diagnostic") if transport_fails else None,
+    )
+    monkeypatch.setattr(actions, "request_onebot_action", request)
+    with dashboard(settings, db) as client:
+        response = client.post(POST_CLEAN_CACHE)
+        [entry] = client.get("/api/actions").json()["recent_audit"]
+    assert response.status_code == status
+    assert entry["action_id"] == "clean_napcat_cache"
+    if url.strip():
+        request.assert_awaited_once_with(settings, "clean_cache", {})
+    else:
+        request.assert_not_awaited()
+        assert "XCLAW_ONEBOT_WS_URL" in response.json()["detail"]
+    if status == 200:
+        assert entry["status"] == response.json()["status"] == "completed"
+        assert response.json()["summary"] == (
+            "已触发 NapCat 缓存清理（临时图片、语音、文件与日志缓存）。"
+        )
+    else:
+        assert entry["status"] == "failed"
+        assert response.json()["detail"] == entry["error"]
+        assert "fixture diagnostic" not in response.text
 
 
 def test_whitespace_dashboard_token_is_unconfigured(workspace):

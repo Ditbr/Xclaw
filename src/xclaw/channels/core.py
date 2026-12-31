@@ -151,7 +151,7 @@ _IMAGE_EDIT_INTENT_RE = re.compile(
     r"^(?:(?:请|帮我|请你|麻烦你|帮忙|(?:能|可以)帮我)\s*)*"
     r"(?:把[^。！？!?\n]{1,80}?(?:换成|改成|变成|去掉|删除|加上|[Pp]成|修成)|"
     r"改图|修图|修改这张图|编辑这张图|按这张图改|基于这张图|参考这张图生成|"
-    r"换背景|换衣服|换发型|加滤镜|去水印|抠图|改成[^。！？!?\n]+风格|"
+    r"(?:改|修改|换)(?:一下)?背景|换衣服|换发型|加滤镜|去水印|抠图|改成[^。！？!?\n]+风格|"
     r"(?:去掉|删除|加上)(?:背景|文字|水印|人物|滤镜)|"
     r"(?:(?:please|can you|could you|would you)\s+)*"
     r"(?:edit this (?:image|picture|photo)\b|change the background\b|"
@@ -1599,7 +1599,7 @@ class AssistantService:
 
     async def handle_image_message(
         self, *, chat_id: str, message_id: str, image_key: str, prompt: str = "",
-        sender_open_id: str = "",
+        sender_open_id: str = "", message_context: str = "",
     ) -> bool:
         if not message_id or not image_key or self._mark_seen(message_id):
             return False
@@ -1659,8 +1659,9 @@ class AssistantService:
                         send_image, sender_open_id=sender_open_id, policy=policy,
                     )
                 elif use_vision:
+                    vision_prompt = "\n\n".join(filter(None, (message_context, prompt)))
                     await self._analyze_chat_image(
-                        chat_id, message_id, data, prompt, placeholder, patch_card,
+                        chat_id, message_id, data, vision_prompt, placeholder, patch_card,
                         sender_open_id=sender_open_id,
                     )
                 else:
@@ -1754,17 +1755,18 @@ class AssistantService:
             await asyncio.to_thread(self._db.append_chat_turn, chat_id, question, analysis)
 
     async def handle_text_message(
-        self, *, chat_id: str, message_id: str, text: str, sender_open_id: str = ""
+        self, *, chat_id: str, message_id: str, text: str, sender_open_id: str = "",
+        message_context: str = "",
     ) -> bool:
         """Handle incoming text. Return False for duplicates or empty messages."""
         cleaned = _normalize_incoming_text(text)
-        if not message_id or not cleaned or self._mark_seen(message_id):
+        if not message_id or not (cleaned or message_context) or self._mark_seen(message_id):
             return False
 
         if self._reporter is not None:
             self._reporter.record_message_received()
         chat_id = chat_id.strip()
-        cmd, *tail = cleaned.split(maxsplit=1)
+        cmd, *tail = cleaned.split(maxsplit=1) or ("",)
         argument = tail[0] if tail else ""
         policy = self._current_policy()
         intercepted = await self.intercept_message(
@@ -1855,7 +1857,10 @@ class AssistantService:
             )
             with self.use_message_controls(policy, self._behavior):
                 async with lock:
-                    await self._handle_message(chat_id, message_id, cleaned, sender_open_id, policy)
+                    await self._handle_message(
+                        chat_id, message_id, cleaned, sender_open_id, policy,
+                        message_context=message_context,
+                    )
         return True
 
     async def _handle_watch_command(
@@ -1918,9 +1923,9 @@ class AssistantService:
 
     async def _handle_message(
         self, chat_id: str, message_id: str, cleaned: str, sender_open_id: str,
-        policy: BotControlsPolicy,
+        policy: BotControlsPolicy, *, message_context: str = "",
     ) -> None:
-        cmd, *tail = cleaned.split(maxsplit=1)
+        cmd, *tail = cleaned.split(maxsplit=1) or ("",)
         argument = tail[0] if tail else ""
         unknown_command_reply = (
             _UNKNOWN_COMMAND_REPLY if self.is_help_allowed(chat_id, sender_open_id, policy)
@@ -2035,7 +2040,8 @@ class AssistantService:
         if cmd == "/ask":
             if argument:
                 await self._reply_rag_answer(
-                    argument, message_id, chat_id=chat_id, sender_open_id=sender_open_id,
+                    "\n\n".join(filter(None, (message_context, argument))), message_id,
+                    chat_id=chat_id, sender_open_id=sender_open_id,
                 )
             else:
                 await self._send_text(message_id, "用法：/ask 问题")
@@ -2099,7 +2105,8 @@ class AssistantService:
             await self._send_text(message_id, unknown_command_reply)
             return
 
-        await self._reply_agent(chat_id, message_id, cleaned, sender_open_id=sender_open_id)
+        question = "\n\n".join(filter(None, (message_context, cleaned)))
+        await self._reply_agent(chat_id, message_id, question, sender_open_id=sender_open_id)
 
     async def _reply_memory(self, message_id: str, scope_key: str, argument: str) -> None:
         parts = argument.split(maxsplit=1)

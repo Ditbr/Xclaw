@@ -199,6 +199,9 @@ class Settings(BaseSettings):
     onebot_allowed_users: str = ""
     onebot_plugin_paths: Annotated[list[str], NoDecode] = Field(default_factory=list)
     onebot_sanitize_urls: bool = False
+    onebot_emoji_ack_enabled: bool = True
+    onebot_emoji_ack_id: str = "128064"
+    onebot_long_reply_forward_threshold: int = Field(default=1200, ge=0, le=20_000)
     onebot_offline_alert_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
     onebot_alert_cooldown_seconds: float = Field(default=3600.0, ge=0.0, allow_inf_nan=False)
 

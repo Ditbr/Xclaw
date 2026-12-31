@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from functools import partial
 from pathlib import Path
 from stat import S_ISREG
 from time import perf_counter
@@ -22,6 +23,8 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from xclaw.channels.onebot_requests import clean_napcat_cache
+from xclaw.channels.onebot_transport import OneBotActionError, request_onebot_action
 from xclaw.config import Settings, has_api_key, load_effective_sources
 from xclaw.models import SourceConfig
 from xclaw.network_policy import (
@@ -112,6 +115,11 @@ _ACTIONS = {
         "执行 WAL Checkpoint",
         "触发 SQLite WAL TRUNCATE 检查点以回收已提交日志空间",
         ("sqlite_wal",),
+    ),
+    "clean_napcat_cache": ActionSpec(
+        "清理 NapCat 缓存",
+        "通过 OneBot 清理 NapCat 的临时图片、语音、文件与日志缓存",
+        ("disk",),
     ),
     "trigger_heartbeat": ActionSpec(
         "续跑 / 触发心跳",
@@ -691,6 +699,14 @@ class DashboardActionRunner:
             return await self._send_test_alert()
         if action_id == "sync_offsite_backup":
             return await self._sync_offsite_backup()
+        if action_id == "clean_napcat_cache":
+            if not settings.onebot_ws_url.strip():
+                raise ActionPreconditionError("未配置 XCLAW_ONEBOT_WS_URL，无法清理 NapCat 缓存。")
+            try:
+                summary = await clean_napcat_cache(partial(request_onebot_action, settings))
+            except OneBotActionError:
+                raise ActionExecutionError("NapCat 缓存清理失败，请检查 OneBot 连接。") from None
+            return ActionOutcome("completed", summary, {})
         if action_id in ("probe_llm_latency", "reset_latency_baseline"):
             return await self._check_llm_latency(reset=action_id == "reset_latency_baseline")
         if action_id == "backfill_vectors" and not has_api_key(settings.embed_api_key):

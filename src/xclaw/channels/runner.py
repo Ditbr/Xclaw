@@ -331,6 +331,7 @@ async def _serve_all_on_loop(
                 onebot_messenger = OneBotAPIMessenger(
                     actions, db, sanitize_urls=settings.onebot_sanitize_urls,
                     download_timeout=min(settings.http_timeout_seconds, _ACTION_TIMEOUT),
+                    long_reply_forward_threshold=settings.onebot_long_reply_forward_threshold,
                 )
                 onebot_service = OneBotService(
                     db, settings, onebot_messenger, vault=vault, embed_provider=provider,

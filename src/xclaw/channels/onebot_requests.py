@@ -1,4 +1,4 @@
-"""Shared OneBot request approval for the bot and Dashboard."""
+"""Shared OneBot actions for the bot and Dashboard."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -8,6 +8,11 @@ from uuid import uuid4
 from xclaw.storage.db import Database, NewOneBotRequest
 
 RequestAction = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+async def clean_napcat_cache(action: RequestAction) -> str:
+    await action("clean_cache", {})
+    return "已触发 NapCat 缓存清理（临时图片、语音、文件与日志缓存）。"
 
 
 class OneBotRequestError(RuntimeError):

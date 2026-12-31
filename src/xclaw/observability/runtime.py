@@ -213,10 +213,13 @@ class BotRuntimeReporter:
                 self._record_error(reason, "connection", now)
             self._notify_change()
 
-    def mark_offline(self) -> None:
+    def mark_offline(self, reason: str | None = None) -> None:
         with self._lock:
+            now = utc_now()
             if self._state["connected"]:
-                self._state["last_disconnected_at"] = utc_now().isoformat()
+                self._state["last_disconnected_at"] = now.isoformat()
+            if reason:
+                self._record_error(reason, "connection", now)
             self._state.update(status="offline", connected=False)
             self._notify_change()
 

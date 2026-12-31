@@ -4,7 +4,7 @@ import asyncio
 import json
 import socket
 from base64 import b64decode
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from sqlite3 import OperationalError
@@ -14,6 +14,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from pydantic import ValidationError
 from pypdf import PdfReader
 from test_agent import ScriptedRouter, call_chunks, choice
 from test_ingest_web import SynthesisRouter
@@ -30,6 +31,7 @@ from xclaw.config import (
 )
 from xclaw.llm.image_gen import GeneratedImage
 from xclaw.models import SourceConfig
+from xclaw.observability.alerts import OfflineAlertTracker
 from xclaw.observability.controls import (
     BotControlsPolicy,
     GroupUserRule,
@@ -37,6 +39,7 @@ from xclaw.observability.controls import (
     load_bot_controls,
     save_bot_controls,
 )
+from xclaw.observability.runtime import BotRuntimeReporter
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, MAX_ARTIFACT_BYTES
 from xclaw.storage.db import Database
@@ -51,11 +54,15 @@ class ActionSocket:
     def __init__(self, actions):
         self.actions = actions
         self.requests = []
+        self.notifications = []
         self.respond = lambda action, params: {}
         self.failed_actions = set()
 
     async def send(self, message):
         frame = json.loads(message)
+        if "echo" not in frame:
+            self.notifications.append(frame)
+            return
         action, params = frame["action"], frame["params"]
         self.requests.append((action, params))
         failed = action in self.failed_actions
@@ -122,6 +129,262 @@ def test_onebot_mode_defaults_to_casual(monkeypatch):
     assert Settings(_env_file=None).onebot_mode == "casual"
     monkeypatch.setenv("XCLAW_ONEBOT_MODE", "full")
     assert Settings(_env_file=None).onebot_mode == "full"
+
+
+def test_onebot_reply_settings_defaults_and_environment(monkeypatch):
+    for name in (
+        "EMOJI_ACK_ENABLED", "EMOJI_ACK_ID", "LONG_REPLY_FORWARD_THRESHOLD",
+    ):
+        monkeypatch.delenv(f"XCLAW_ONEBOT_{name}", raising=False)
+    defaults = Settings(_env_file=None)
+    assert defaults.onebot_emoji_ack_enabled is True
+    assert defaults.onebot_emoji_ack_id == "128064"
+    assert defaults.onebot_long_reply_forward_threshold == 1200
+    monkeypatch.setenv("XCLAW_ONEBOT_EMOJI_ACK_ENABLED", "false")
+    monkeypatch.setenv("XCLAW_ONEBOT_EMOJI_ACK_ID", "76")
+    monkeypatch.setenv("XCLAW_ONEBOT_LONG_REPLY_FORWARD_THRESHOLD", "0")
+    overrides = Settings(_env_file=None)
+    assert overrides.onebot_emoji_ack_enabled is False
+    assert overrides.onebot_emoji_ack_id == "76"
+    assert overrides.onebot_long_reply_forward_threshold == 0
+    for threshold in (-1, 20_001):
+        with pytest.raises(ValidationError, match="onebot_long_reply_forward_threshold"):
+            Settings(_env_file=None, onebot_long_reply_forward_threshold=threshold)
+
+
+@pytest.mark.parametrize("quoted_command", ["/help", "/summary"])
+async def test_quoted_text_is_redacted_bounded_context(workspace, wire, quoted_command):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    author, mentioned = USER + 10, USER + 11
+    quoted = message(-17, [
+        segment("text", text=f"{quoted_command} {author} QQ号：{USER + 50} "),
+        segment("at", qq=mentioned),
+        segment("text", text=f" {mentioned} {GROUP} " + "字" * 1600 + "截断后"),
+    ], group=GROUP, user=author, card="小林")
+    socket.respond = lambda action, _: quoted if action == "get_msg" else {}
+    router = ScriptedRouter([[choice({"content": "收到"}, "stop")]] * 2)
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    prefix = [segment("at", qq=BOT), segment("reply", id="-17")]
+
+    assert await service.handle_event(message(
+        1, [*prefix, segment("text", text="说的是哪件事？")], group=GROUP,
+    ))
+    assert socket.requests[0] == ("get_msg", {"message_id": -17})
+    prompt = router.requests[0][0][-1]["content"]
+    quote = prompt.split("[引用 ", 1)[1].split("\n\n", 1)[0]
+    assert len("[引用 " + quote) == 1500
+    assert quote.startswith(f"小林 的消息] {quoted_command} [号码已隐藏] QQ号：[号码已隐藏] @群友")
+    assert all(str(identifier) not in quote for identifier in (author, mentioned, GROUP, USER + 50))
+    assert "截断后" not in quote and prompt.endswith("说的是哪件事？")
+
+    assert await service.handle_event(message(2, prefix, group=GROUP))
+    assert len(router.requests) == 2
+    assert replies(socket)[-1] == "收到"
+    assert await service.handle_event(message(
+        3, [*prefix, segment("text", text="/help")], group=GROUP,
+    ))
+    assert len(router.requests) == 2
+    assert "/clear" in replies(socket)[-1]
+
+
+@pytest.mark.parametrize(
+    ("caption", "own_image"),
+    [("分析这张图", False), ("改一下背景", False), ("/edit 换背景", True)],
+)
+async def test_quoted_image_fallback_and_own_image_priority(
+    workspace, wire, monkeypatch, caption, own_image,
+):
+    db, settings, vault = workspace
+    messenger, socket = wire
+    quoted = message(-12, [segment("image", file="quoted.jpg")], group=GROUP, nickname="小林")
+    socket.respond = lambda action, _: (
+        quoted if action == "get_msg" else {"base64": "dXBsb2Fk"} if action == "get_image" else {}
+    )
+    analyze = AsyncMock(return_value="图片分析")
+    edit = AsyncMock(return_value=GeneratedImage(b"edited", "image/png", "edited.png"))
+    monkeypatch.setattr(core, "analyze_image", analyze)
+    monkeypatch.setattr(core, "edit_image_bytes", edit)
+    service = onebot.OneBotService(db, settings, messenger, vault=vault)
+    parts = [segment("at", qq=BOT), segment("reply", id=-12), segment("text", text=caption)]
+    if own_image:
+        parts.append(segment("image", file="current.jpg"))
+
+    assert await service.handle_event(message(1, parts, group=GROUP))
+    assert ("get_image", {"file": "current.jpg" if own_image else "quoted.jpg"}) in socket.requests
+    assert sum(action == "get_image" for action, _ in socket.requests) == 1
+    if caption.startswith("分析"):
+        assert "[引用 小林 的消息] [图片]\n\n分析这张图" in analyze.await_args.kwargs["prompt"]
+        edit.assert_not_awaited()
+    else:
+        edit.assert_awaited_once()
+        assert edit.await_args.args == (b"upload", caption.removeprefix("/edit "))
+        analyze.assert_not_awaited()
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_forward_context_expands_nodes_with_depth_and_privacy(workspace, wire, quoted):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    author, mentioned = USER + 14, USER + 15
+    root = segment("forward", id="root")
+    payloads = {
+        "root": [segment("node", user_id=str(author), nickname=f"小林 {author}", content=[
+            segment("text", text=f"群号 {GROUP}，{mentioned}，QQ: {USER + 50} "),
+            segment("at", qq=mentioned),
+            segment("forward", id="child"),
+        ])],
+        "child": [{"user_id": mentioned, "sender": {"nickname": "小周"}, "message": [
+            segment("text", text="第二层"),
+            segment("node", user_id=USER, nickname="小吴", message=[
+                segment("text", text="第三层"),
+                segment("forward", id="root"),
+                segment("forward", id="too-deep"),
+            ]),
+        ]}],
+    }
+
+    def respond(action, params):
+        if action == "get_msg":
+            return message(-8, [root], group=GROUP, nickname="转发人")
+        if action == "get_forward_msg":
+            return {"messages": payloads[params["message_id"]]}
+        return {}
+
+    socket.respond = respond
+    router = ScriptedRouter([[choice({"content": "总结好了"}, "stop")]])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    parts = [segment("at", qq=BOT), segment("reply", id=-8) if quoted else root]
+    assert await service.handle_event(message(1, parts, group=GROUP))
+    assert [params for action, params in socket.requests if action == "get_forward_msg"] == [
+        {"message_id": "root"}, {"message_id": "child"},
+    ]
+    prompt = router.requests[0][0][-1]["content"]
+    expected = "[引用 转发人 的消息] [合并转发]" if quoted else None
+    if expected:
+        assert expected in prompt
+    assert "[合并转发记录]\n[小林 [号码已隐藏]] 群号 [号码已隐藏]" in prompt
+    assert "@群友" in prompt and "[小周] 第二层" in prompt and "[小吴] 第三层" in prompt
+    identifiers = (author, mentioned, GROUP, USER + 50)
+    assert all(str(identifier) not in prompt for identifier in identifiers)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+async def test_forward_context_bounds_message_count_and_characters(workspace, wire, wide):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    rows = [
+        {"nickname": "群友", "content": f"第{index}条。" + ("字" * 2300 if wide else "")}
+        for index in range(1, 42)
+    ]
+    socket.respond = lambda action, _: {"messages": rows} if action == "get_forward_msg" else {}
+    router = ScriptedRouter([[choice({"content": "看到了"}, "stop")]])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    assert await service.handle_event(message(1, [segment("forward", id="wide")]))
+    prompt = router.requests[0][0][-1]["content"]
+    forward = prompt[prompt.index("[合并转发记录]"):]
+    if wide:
+        assert len(forward) == 4000 and "第3条。" not in forward
+    else:
+        assert forward.count("\n") == 40 and "第40条。" in forward and "第41条。" not in forward
+
+
+async def test_context_lookups_and_ack_require_an_eligible_message(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    group_id, user_id = 20_001, 10_001
+    settings.onebot_allowed_groups = str(group_id)
+    settings.onebot_allowed_users = str(user_id)
+    service = onebot.OneBotService(db, settings, messenger)
+    rich = [
+        segment("reply", id=-123), segment("forward", id="fixture"),
+        segment("record", file="voice.amr"), segment("text", text="你好"),
+    ]
+    tagged = [segment("at", qq=BOT), *rich]
+    for event in (
+        message(1, rich, group=group_id, user=user_id),
+        message(2, tagged, group=group_id + 1, user=user_id),
+        message(3, rich, user=user_id + 1),
+        message("invalid", tagged, group=group_id, user=user_id),
+        message(6, [segment("at", qq=BOT), segment("reply", id="invalid")], group=group_id),
+    ):
+        assert not await service.handle_event(event)
+    save_bot_controls(db, BotControlsPolicy(group_user_rules=[
+        GroupUserRule(group_id=str(group_id), user_id=str(user_id), muted=True),
+    ]))
+    assert not await service.handle_event(message(4, tagged, group=group_id, user=user_id))
+    save_bot_controls(db, BotControlsPolicy(paused_channels=["onebot"]))
+    assert not await service.handle_event(message(5, tagged, group=group_id, user=user_id))
+    await asyncio.sleep(0)
+    assert socket.requests == socket.notifications == []
+
+
+async def test_voice_uses_message_id_and_transcripts_follow_normal_routing(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    transcript = {-1: " 说好的时间 ", 2: "/help", 3: "   "}
+    socket.respond = lambda action, params: (
+        {"text": transcript[params["message_id"]]} if action == "fetch_ptt_text" else {}
+    )
+    router = ScriptedRouter([[choice({"content": "知道了"}, "stop")]] * 2)
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    record = segment("record", file="voice.amr")
+
+    assert await service.handle_event(message("-1", [record, segment("text", text="提醒我")]))
+    assert router.requests[0][0][-1]["content"] == "提醒我\n说好的时间"
+    assert await service.handle_event(message(2, [record]))
+    assert "/clear" in replies(socket)[-1] and len(router.requests) == 1
+    assert await service.handle_event(message(3, [record]))
+    assert replies(socket)[-1] == "暂时无法识别这条语音，请再发一次或改发文字~"
+
+    socket.failed_actions.update({"get_msg", "get_forward_msg", "fetch_ptt_text"})
+    assert await service.handle_event(message(4, [record]))
+    assert replies(socket)[-1] == "暂时无法识别这条语音，请再发一次或改发文字~"
+    assert await service.handle_event(message(5, [
+        record, segment("reply", id=-7), segment("forward", id="missing"),
+        segment("text", text="只看文字"),
+    ]))
+    assert router.requests[-1][0][-1]["content"] == "只看文字"
+    assert [params for action, params in socket.requests if action == "fetch_ptt_text"] == [
+        {"message_id": number} for number in (-1, 2, 3, 4, 5)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "emoji_id", "expected"), [(True, " 128064 ", True), (False, "128064", False),
+                                         (True, "  ", False)],
+)
+async def test_emoji_ack_does_not_wait_for_send_or_echo(
+    workspace, wire, monkeypatch, enabled, emoji_id, expected,
+):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_emoji_ack_enabled = enabled
+    settings.onebot_emoji_ack_id = emoji_id
+    original_send = socket.send
+    release = asyncio.Event()
+
+    async def send(raw):
+        await original_send(raw)
+        if "echo" not in json.loads(raw):
+            await release.wait()
+            raise OSError("simulated send failure")
+
+    monkeypatch.setattr(socket, "send", send)
+    service = onebot.OneBotService(db, settings, messenger)
+    event = message(-21, [segment("at", qq=BOT), segment("text", text="/help")], group=GROUP)
+    try:
+        assert await asyncio.wait_for(service.handle_event(event), timeout=1)
+        assert not await service.handle_event(event)
+        assert "/clear" in replies(socket)[-1]
+        assert socket.notifications == ([{
+            "action": "set_msg_emoji_like",
+            "params": {"message_id": -21, "emoji_id": "128064", "set": True},
+        }] if expected else [])
+        assert not socket.actions._pending
+    finally:
+        release.set()
+        await asyncio.gather(*socket.actions._nowait_tasks)
 
 
 async def test_onebot_allowlists_and_pause_update_without_reconnecting(workspace, wire):
@@ -1220,6 +1483,64 @@ async def test_mentions_cq_neutralization_chunking_and_proactive_card(workspace,
     })
 
 
+@pytest.mark.parametrize(("length", "threshold", "fail", "expected"), [
+    (1200, 1200, False, ["send_group_forward_msg"]),
+    (1900, 20_000, False, ["send_group_forward_msg"]),
+    (1900, 1200, True, ["send_group_forward_msg", "send_group_msg", "send_group_msg"]),
+    (1900, 0, False, ["send_group_msg", "send_group_msg"]),
+])
+async def test_long_group_reply_forward_packaging_and_fallback(
+    workspace, wire, length, threshold, fail, expected,
+):
+    db, settings, _ = workspace
+    _, socket = wire
+    messenger = onebot.OneBotAPIMessenger(
+        socket.actions, db, long_reply_forward_threshold=threshold,
+    )
+    service = onebot.OneBotService(db, settings, messenger)
+    await service.handle_event({"post_type": "notice", "notice_type": "fixture", "self_id": BOT})
+    messenger.register_incoming(
+        "long", target_type="group", target_id=GROUP, qq_msg_id=-17, sender_id=str(USER),
+    )
+    if fail:
+        socket.failed_actions.add("send_group_forward_msg")
+    text = "字" * length
+    await asyncio.to_thread(messenger.reply_text, "long", text)
+    assert [action for action, _ in socket.requests] == expected
+    if expected[0] == "send_group_forward_msg":
+        assert socket.requests[0][1] == {
+            "group_id": GROUP,
+            "messages": [
+                segment("node", user_id=str(BOT), nickname="Xclaw", content=[
+                    segment("text", text=chunk),
+                ])
+                for chunk in onebot.split_qq_message(text)
+            ],
+        }
+    if "send_group_msg" in expected:
+        first, second = [
+            params["message"] for action, params in socket.requests if action == "send_group_msg"
+        ]
+        assert first[0] == segment("reply", id="-17")
+        assert second[0]["type"] == "text"
+        assert "".join(replies(socket)) == text
+
+
+async def test_long_deferred_group_reply_keeps_real_mention(workspace, wire):
+    messenger, socket = wire
+    await asyncio.to_thread(
+        messenger.deliver_deferred_text, f"onebot:group:{GROUP}", "字" * 1900,
+        reply_meta={
+            "target_type": "group", "target_id": GROUP, "qq_msg_id": -17,
+            "sender_id": str(USER),
+        },
+    )
+    assert [action for action, _ in socket.requests] == ["send_group_msg", "send_group_msg"]
+    assert socket.requests[0][1]["message"][:2] == [
+        segment("reply", id="-17"), segment("at", qq=str(USER)),
+    ]
+
+
 async def test_mentions_use_cached_cards_and_nicknames_without_extra_rpc(workspace, wire):
     db, _, _ = workspace
     messenger, socket = wire
@@ -1369,6 +1690,7 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
     service = Mock(handle_event=AsyncMock(), drain=AsyncMock())
     events_handled = asyncio.Event()
     request_received = asyncio.Event()
+    notice_received = asyncio.Event()
     connections = []
     handler_errors = []
 
@@ -1376,6 +1698,12 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
         if event.get("post_type") == "request":
             assert event == {"post_type": "request", "flag": "test-request"}
             request_received.set()
+            return
+        if event.get("post_type") == "notice":
+            assert event == {
+                "post_type": "notice", "notice_type": "group_increase", "group_id": GROUP,
+            }
+            notice_received.set()
             return
         assert event == message(42, "hello")
         result = await asyncio.to_thread(actions.call, "event_reply", {"value": 3})
@@ -1392,6 +1720,9 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
                 await websocket.send(json.dumps({"echo": [], "status": "ok"}))
                 await websocket.send(json.dumps({"post_type": "meta_event"}))
                 await websocket.send(json.dumps({"post_type": "request", "flag": "test-request"}))
+                await websocket.send(json.dumps({
+                    "post_type": "notice", "notice_type": "group_increase", "group_id": GROUP,
+                }))
                 await websocket.send(json.dumps(message(42, "hello")))
                 requests = [json.loads(await websocket.recv()) for _ in range(3)]
                 echoes = {UUID(hex=request["echo"]) for request in requests}
@@ -1424,6 +1755,7 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
             assert results == [1, 2]
             await events_handled.wait()
             await request_received.wait()
+            await notice_received.wait()
             with pytest.raises(onebot.OneBotActionError, match="disconnected"):
                 await asyncio.to_thread(actions.call, "disconnect", {})
             while len(connections) < 2:
@@ -1434,9 +1766,148 @@ async def test_websocket_correlates_actions_spawns_events_and_reconnects(workspa
             gateway_task.cancel()
             with suppress(asyncio.CancelledError):
                 await gateway_task
-    assert service.handle_event.await_count == 2
+    assert service.handle_event.await_count == 3
     service.drain.assert_awaited_once()
     assert not handler_errors
+
+
+async def test_bot_offline_notice_updates_runtime_and_pushplus_on_open_websocket(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_offline_alert_seconds = 0.01
+    settings.onebot_access_token = "fixture-access"
+    reporter = BotRuntimeReporter(settings.data_dir, "onebot")
+    service = onebot.OneBotService(db, settings, messenger)
+    service._service.attach_reporter(reporter)
+    notified = asyncio.Event()
+
+    async def notify(title, _):
+        if "已下线" in title:
+            notified.set()
+        return True
+
+    notifier = Mock(send=AsyncMock(side_effect=notify))
+    tracker = OfflineAlertTracker(
+        notifier, data_dir=settings.data_dir, grace_seconds=settings.onebot_offline_alert_seconds,
+    )
+    gateway = onebot.OneBotWebSocketClient(
+        settings, socket.actions, service, reporter=reporter, alerter=tracker,
+    )
+
+    async def frames():
+        yield json.dumps({
+            "post_type": "notice", "notice_type": "bot_offline", "user_id": BOT,
+            "tag": "offline", "message": f"{BOT} 掉线 fixture-access token=fixture-labeled",
+        })
+        report = json.loads(reporter.path.read_text())
+        assert report["status"] == "offline" and report["connected"] is False
+        assert report["last_disconnected_at"] and report["active_errors_count"] == 1
+        assert "offline" in report["last_error"] and "掉线" in report["last_error"]
+        assert all(value not in report["last_error"] for value in (
+            str(BOT), "fixture-access", "fixture-labeled",
+        ))
+        await notified.wait()
+        yield json.dumps({
+            "post_type": "meta_event", "meta_event_type": "heartbeat", "status": {"online": True},
+        })
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        yield frames()
+
+    await asyncio.wait_for(gateway._connect_once(connect), timeout=2)
+    reporter.flush()
+    report = json.loads(reporter.path.read_text())
+    assert report["status"] == "online" and report["connected"] is True
+    assert report["active_errors_count"] == 0
+    assert notifier.send.await_count == 2
+    assert tracker.offline_since is None
+
+
+async def test_group_member_notices_update_card_and_invalidate_only_that_group(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger)
+    members = {
+        GROUP: [{"user_id": USER, "card": "旧名片"}],
+        GROUP + 1: [{"user_id": USER + 1, "nickname": "其他群"}],
+    }
+    socket.respond = lambda _, params: members[params["group_id"]]
+    await messenger.get_group_member_list(GROUP)
+    await messenger.get_group_member_list(GROUP + 1)
+    base_notice = {"post_type": "notice", "group_id": str(GROUP)}
+    assert not await service.handle_event({
+        **base_notice, "notice_type": "group_card", "user_id": "invalid", "card_new": "无效",
+    })
+    await messenger.get_group_member_list(GROUP)
+    assert len(socket.requests) == 2
+
+    assert await service.handle_event({
+        **base_notice, "notice_type": "group_card", "user_id": str(USER), "card_new": " 新名片 ",
+    })
+    assert db.get_qq_group_member_name(f"onebot:{GROUP}", str(USER)) == "新名片"
+    members[GROUP][0]["card"] = "新名片"
+    assert (await messenger.get_group_member_list(GROUP))[0]["card"] == "新名片"
+    for notice in ("group_increase", "group_decrease"):
+        assert await service.handle_event({**base_notice, "notice_type": notice, "user_id": USER})
+        await messenger.get_group_member_list(GROUP)
+        await messenger.get_group_member_list(GROUP + 1)
+    assert [params["group_id"] for _, params in socket.requests] == [
+        GROUP, GROUP + 1, GROUP, GROUP, GROUP,
+    ]
+
+
+async def test_group_card_notice_supersedes_inflight_roster_response(workspace, wire, monkeypatch):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger)
+    entered, release = asyncio.Event(), asyncio.Event()
+    send = socket.send
+    socket.respond = lambda *_: [{"user_id": USER, "card": "旧名片"}]
+
+    async def delay_response(raw):
+        entered.set()
+        await release.wait()
+        await send(raw)
+
+    monkeypatch.setattr(socket, "send", delay_response)
+    pending = asyncio.create_task(messenger.get_group_member_list(GROUP))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert await service.handle_event({
+            "post_type": "notice", "notice_type": "group_card", "group_id": GROUP,
+            "user_id": USER, "card_new": "新名片",
+        })
+    finally:
+        release.set()
+        await pending
+    assert db.get_qq_group_member_name(f"onebot:{GROUP}", str(USER)) == "新名片"
+    socket.respond = lambda *_: [{"user_id": USER, "card": "新名片"}]
+    assert (await messenger.get_group_member_list(GROUP))[0]["card"] == "新名片"
+    assert len(socket.requests) == 2
+
+
+async def test_clean_cache_requires_an_explicit_onebot_admin_in_private(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_admin_user_ids = str(USER)
+    service = onebot.OneBotService(db, settings, messenger)
+    assert await service.handle_event(message(1, "/cleancache", user=USER + 1))
+    assert "管理员私聊" in replies(socket)[-1]
+    assert await service.handle_event(message(
+        2, [segment("at", qq=BOT), segment("text", text="/cleancache")], group=GROUP,
+    ))
+    assert "管理员私聊" in replies(socket)[-1]
+    assert all(action != "clean_cache" for action, _ in socket.requests)
+
+    settings.onebot_allowed_users = str(USER + 1)
+    assert await service.handle_event(message(3, "/cleancache"))
+    assert socket.requests[-2] == ("clean_cache", {})
+    assert replies(socket)[-1] == "已触发 NapCat 缓存清理（临时图片、语音、文件与日志缓存）。"
+    assert all(frame["params"]["message_id"] != 3 for frame in socket.notifications)
+    socket.failed_actions.add("clean_cache")
+    assert await service.handle_event(message(4, "/cleancache"))
+    assert replies(socket)[-1] == "NapCat 缓存清理失败，请检查 OneBot 连接。"
 
 
 async def test_onebot_request_events_deduplicate_auto_approve_and_notify_admins(workspace, wire):

@@ -26,6 +26,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from xclaw.channels.core import (
+    _IMAGE_EDIT_COMMANDS,
     _SUMMARY_COMMANDS,
     AssistantBehavior,
     _normalize_incoming_text,
@@ -40,6 +41,8 @@ from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
 from xclaw.channels.onebot_plugins import OneBotPlugin, OneBotPluginContext, load_onebot_plugins
 from xclaw.channels.onebot_requests import (
     OneBotRequestError,
+    RequestAction,
+    clean_napcat_cache,
     handle_onebot_request,
     sync_doubt_friend_requests,
 )
@@ -76,7 +79,7 @@ from xclaw.observability.controls import (
     load_bot_controls,
     update_bot_controls,
 )
-from xclaw.observability.runtime import BotRuntimeReporter, utc_now
+from xclaw.observability.runtime import BotRuntimeReporter, sanitize_error, utc_now
 from xclaw.pipeline.errors import IngestError
 from xclaw.pipeline.export import MAX_ARTIFACT_BYTES
 from xclaw.pipeline.ingest import _fetch
@@ -109,6 +112,13 @@ _ACTION_TIMEOUT = 30
 _MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 _MAX_FRAME_BYTES = 4 * ((_MAX_DOWNLOAD_BYTES + 2) // 3) + 65536
 _MAX_EVENT_TASKS = 128
+_MAX_NOWAIT_ACTIONS = 128
+_QUOTE_TEXT_LIMIT = 1500
+_FORWARD_DEPTH_LIMIT = 3
+_FORWARD_MESSAGE_LIMIT = 40
+_FORWARD_TEXT_LIMIT = 4000
+_FORWARD_LOOKUP_TIMEOUT = 8
+_OFFLINE_NOTICE = "NapCat 报告 QQ 账号离线"
 _GROUP_MEMBER_CACHE_SIZE = 64
 _GROUP_MEMBER_CACHE_TTL = 60
 _GROUP_ROSTER_LIMIT = 40
@@ -146,7 +156,8 @@ _ONEBOT_CASUAL_HELP = (
 _GROUP_RULE_COMMANDS = {"/grouprule", "/grule"}
 _GROUP_JOB_COMMANDS = {"/groupjob", "/gjob"}
 _REQUEST_COMMANDS = {"/friend", "/req"}
-_ADMIN_COMMANDS = _GROUP_RULE_COMMANDS | _GROUP_JOB_COMMANDS | _REQUEST_COMMANDS
+_CACHE_COMMAND = "/cleancache"
+_ADMIN_COMMANDS = _GROUP_RULE_COMMANDS | _GROUP_JOB_COMMANDS | _REQUEST_COMMANDS | {_CACHE_COMMAND}
 _REQUEST_HELP = (
     "/friend list 查看待处理申请\n"
     "/friend doubt 同步并查看可疑好友申请\n"
@@ -374,6 +385,7 @@ class OneBotActionClient:
         self._timeout = timeout
         self._socket: ClientConnection | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._nowait_tasks: set[asyncio.Task[None]] = set()
 
     def attach(self, socket: ClientConnection) -> None:
         self._socket = socket
@@ -383,6 +395,8 @@ class OneBotActionClient:
 
     def detach(self) -> None:
         self._socket = None
+        for task in self._nowait_tasks:
+            task.cancel()
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(OneBotActionError("OneBot WebSocket disconnected"))
@@ -392,6 +406,23 @@ class OneBotActionClient:
         echo = frame.get("echo")
         if isinstance(echo, str) and (future := self._pending.get(echo)) and not future.done():
             future.set_result(frame)
+
+    def send_nowait(self, action: str, params: dict[str, Any]) -> None:
+        """Schedule a best-effort action on the socket's event loop without an echo."""
+        socket = self._socket
+        if socket is None or len(self._nowait_tasks) >= _MAX_NOWAIT_ACTIONS:
+            return
+
+        async def send() -> None:
+            try:
+                async with asyncio.timeout(self._timeout):
+                    await socket.send(json.dumps({"action": action, "params": params}))
+            except Exception as error:
+                logger.debug("Could not send OneBot %s (%s)", action, type(error).__name__)
+
+        task = self._loop.create_task(send())
+        self._nowait_tasks.add(task)
+        task.add_done_callback(self._nowait_tasks.discard)
 
     async def request(self, action: str, params: dict[str, Any]) -> Any:
         from websockets.exceptions import ConnectionClosed
@@ -501,11 +532,14 @@ class OneBotAPIMessenger:
     def __init__(
         self, actions: OneBotActionClient, db: Database, *,
         sanitize_urls: bool = False, download_timeout: float = 30,
+        long_reply_forward_threshold: int = 1200,
     ) -> None:
         self._actions = actions
         self._db = db
         self._sanitize_urls = sanitize_urls
         self._download_timeout = download_timeout
+        self._long_reply_forward_threshold = long_reply_forward_threshold
+        self._self_id: int | None = None
         self._lock = Lock()
         self._replies: OrderedDict[str, OneBotReplyContext] = OrderedDict()
         self._attachments: OrderedDict[tuple[str, str], OneBotAttachment] = OrderedDict()
@@ -513,6 +547,11 @@ class OneBotAPIMessenger:
         self._group_members: OrderedDict[int, tuple[float, dict[str, dict[str, Any]]]] = (
             OrderedDict()
         )
+        self._group_member_revision = 0
+
+    def observe_self_id(self, self_id: int) -> None:
+        with self._lock:
+            self._self_id = self_id
 
     def register_incoming(
         self, message_id: str, *, target_type: TargetType, target_id: int, qq_msg_id: int,
@@ -570,6 +609,11 @@ class OneBotAPIMessenger:
         self._group_members.move_to_end(group_id)
         return members
 
+    def invalidate_group_members(self, group_id: int) -> None:
+        with self._lock:
+            self._group_members.pop(group_id, None)
+            self._group_member_revision += 1
+
     def _observe_group_members(self, group_id: int, members: Iterable[dict[str, Any]]) -> None:
         group = _group_key(group_id)
         try:
@@ -584,8 +628,9 @@ class OneBotAPIMessenger:
     ) -> list[dict[str, Any]]:
         if type(group_id) is not int or _id(group_id) is None:
             raise ValueError("group_id must be a positive integer")
-        if not no_cache:
-            with self._lock:
+        with self._lock:
+            revision = self._group_member_revision
+            if not no_cache:
                 cached = self._cached_group_members(group_id)
                 if cached is not None:
                     return [member.copy() for member in cached.values()]
@@ -600,6 +645,9 @@ class OneBotAPIMessenger:
         }
         observed = list(members.values())
         with self._lock:
+            if revision != self._group_member_revision:
+                # A notice may supersede this response while the action is in flight.
+                return [member.copy() for member in observed]
             self._group_members[group_id] = (monotonic() + _GROUP_MEMBER_CACHE_TTL, members)
             self._group_members.move_to_end(group_id)
             if len(self._group_members) > _GROUP_MEMBER_CACHE_SIZE:
@@ -615,6 +663,8 @@ class OneBotAPIMessenger:
         if type(user_id) is not int or _id(user_id) is None:
             raise ValueError("user_id must be a positive integer")
         uid = str(user_id)
+        with self._lock:
+            revision = self._group_member_revision
         try:
             data = await self._actions.request(
                 "get_group_member_info",
@@ -625,6 +675,8 @@ class OneBotAPIMessenger:
         member = _normalize_group_member(data)
         if member is not None and member["user_id"] == uid:
             with self._lock:
+                if revision != self._group_member_revision:
+                    return member
                 cached = self._cached_group_members(group_id)
                 if cached is not None:
                     cached[uid] = member
@@ -714,11 +766,35 @@ class OneBotAPIMessenger:
         chunks = split_qq_message(
             text, protected_pattern=MENTION_PLACEHOLDER_RE if resolve_mentions else None,
         )
-        for index, chunk in enumerate(chunks):
-            segments = self._segments(
+        rendered = [
+            self._segments(
                 chunk, group_id=target_id if target_type == "group" else None,
                 sender_id=context.sender_id if context else "", resolve_mentions=resolve_mentions,
             )
+            for chunk in chunks
+        ]
+        deferred_ping = deferred and context is not None and _id(context.sender_id) is not None
+        threshold = self._long_reply_forward_threshold
+        if (
+            rendered and target_type == "group" and threshold > 0
+            and (len(text) >= threshold or len(chunks) >= 2)
+            and not deferred_ping
+            and not any(segment["type"] == "at" for parts in rendered for segment in parts)
+        ):
+            with self._lock:
+                author = str(self._self_id or 10000)
+            nodes = [
+                {"type": "node", "data": {"user_id": author, "nickname": "Xclaw", "content": parts}}
+                for parts in rendered if parts
+            ]
+            try:
+                self._actions.call(
+                    "send_group_forward_msg", {"group_id": target_id, "messages": nodes},
+                )
+                return
+            except OneBotActionError:
+                logger.debug("OneBot could not send merged reply, falling back to group text")
+        for index, segments in enumerate(rendered):
             if segments and index == 0 and context and target_type == "group":
                 reply = {"type": "reply", "data": {"id": str(context.qq_msg_id)}}
                 if deferred:
@@ -940,40 +1016,60 @@ def _history_card_text(value: Any) -> str:
     return " ".join(dict.fromkeys(filter(None, fields))) or "[卡片消息]"
 
 
+def _describe_message_parts(
+    parts: Iterable[tuple[str, dict[str, Any]]], names: Mapping[int, str],
+) -> tuple[str, str]:
+    body, command_parts = [], []
+    for kind, data in parts:
+        if kind == "at":
+            qq = data.get("qq")
+            name = "全体成员" if qq == "all" else names.get(_id(qq) or 0, "群友")
+            body.append(f"@{name}")
+            command_parts.append(" ")
+            continue
+        if kind == "text":
+            value = data.get("text")
+            part = value if isinstance(value, str) else ""
+        elif kind == "file":
+            name = _string(data.get("name")) or _string(data.get("file_name"))
+            name = re.split(r"[/\\]", name)[-1]
+            part = f"[文件: {name}]" if name else "[文件]"
+        elif kind == "json":
+            part = _history_card_text(data.get("data"))
+        else:
+            part = _HISTORY_MEDIA_LABELS.get(kind, "")
+        body.append(part)
+        command_parts.append(part)
+    return "".join(body), "".join(command_parts)
+
+
 def _history_message_body(message: dict[str, Any], names: Mapping[int, str]) -> str:
-    if not isinstance(message.get("message"), list):
-        body = _cq_unescape(_CQ_RE.sub("", _string(message.get("raw_message"))))
-        command_text = body
+    if isinstance(message.get("message"), list):
+        body, command_text = _describe_message_parts(_message_parts(message), names)
     else:
-        parts, command_parts = [], []
-        for kind, data in _message_parts(message):
-            if kind == "at":
-                qq = data.get("qq")
-                target = _id(qq) or 0
-                name = "全体成员" if qq == "all" else names.get(target, "群友")
-                parts.append(f"@{name}")
-                command_parts.append(" ")
-                continue
-            if kind == "text":
-                value = data.get("text")
-                part = value if isinstance(value, str) else ""
-            elif kind == "file":
-                name = _string(data.get("name")) or _string(data.get("file_name"))
-                name = re.split(r"[/\\]", name)[-1]
-                part = f"[文件: {name}]" if name else "[文件]"
-            elif kind == "json":
-                part = _history_card_text(data.get("data"))
-            else:
-                part = _HISTORY_MEDIA_LABELS.get(kind, "")
-            parts.append(part)
-            command_parts.append(part)
-        body, command_text = "".join(parts), "".join(command_parts)
+        body = command_text = _cq_unescape(_CQ_RE.sub("", _string(message.get("raw_message"))))
 
     command_text = _CQ_RE.sub(" ", command_text).lstrip()
     command = _HISTORY_LEADING_MENTIONS_RE.sub("", command_text).split(maxsplit=1)
     if command and command[0].lower() in _SUMMARY_COMMANDS:
         return ""
     return body
+
+
+def _redact_qq_ids(text: str, hidden_ids: set[str]) -> str:
+    def redact(match: re.Match[str]) -> str:
+        if match["mention"]:
+            return "@群友"
+        if match["label"]:
+            return f"{match['label']}[号码已隐藏]"
+        return "[号码已隐藏]" if match[0].lstrip("0") in hidden_ids else match[0]
+
+    return _HISTORY_NUMBER_RE.sub(redact, text)
+
+
+def _safe_history_name(value: Any, hidden_ids: set[str]) -> str:
+    name = " ".join(_CQ_RE.sub(" ", _string(value)).split()).lstrip("@ ")
+    return "" if name.isdecimal() else _redact_qq_ids(name, hidden_ids)
 
 
 def _format_group_history(
@@ -992,25 +1088,19 @@ def _format_group_history(
                 if kind == "at" and (uid := _id(data.get("qq"))) is not None:
                     hidden_ids.add(str(uid))
 
-    def redact(match: re.Match[str]) -> str:
-        if match["mention"]:
-            return "@群友"
-        if match["label"]:
-            return f"{match['label']}[号码已隐藏]"
-        return "[号码已隐藏]" if match[0].lstrip("0") in hidden_ids else match[0]
-
-    def safe_name(value: Any) -> str:
-        name = " ".join(_CQ_RE.sub(" ", _string(value)).split()).lstrip("@ ")
-        return "" if name.isdecimal() else _HISTORY_NUMBER_RE.sub(redact, name)
-
-    local_names = {uid: name for uid, value in local_names.items() if (name := safe_name(value))}
+    local_names = {
+        uid: name for uid, value in local_names.items()
+        if (name := _safe_history_name(value, hidden_ids))
+    }
     mentions = dict(local_names)
     speakers = []
     for message in messages:
         uid = _id(message.get("user_id"))
         sender = message.get("sender")
         sender = sender if isinstance(sender, dict) else {}
-        observed = safe_name(sender.get("card")) or safe_name(sender.get("nickname"))
+        observed = _safe_history_name(sender.get("card"), hidden_ids) or _safe_history_name(
+            sender.get("nickname"), hidden_ids,
+        )
         speakers.append(observed or local_names.get(uid or 0, "群友"))
         if uid is not None and observed:
             mentions[uid] = observed
@@ -1028,7 +1118,7 @@ def _format_group_history(
         body = _CQ_RE.sub(" ", _history_message_body(message, mentions)).strip()
         if not body:
             continue
-        body = _HISTORY_NUMBER_RE.sub(redact, body)
+        body = _redact_qq_ids(body, hidden_ids)
         uid = _id(message.get("user_id"))
         role = "assistant" if uid is not None and uid == _id(message.get("self_id")) else "user"
         rows.append({
@@ -1036,6 +1126,110 @@ def _format_group_history(
             "content": body if role == "assistant" else f"[{speaker}] {body}",
         })
     return rows[-limit:]
+
+
+def _context_speaker(message: dict[str, Any], hidden_ids: set[str]) -> str:
+    sender = message.get("sender")
+    sender = sender if isinstance(sender, dict) else message
+    return (
+        _safe_history_name(sender.get("card"), hidden_ids)
+        or _safe_history_name(sender.get("nickname"), hidden_ids)
+        or "群友"
+    )
+
+
+def _context_body(parts: Sequence[tuple[str, dict[str, Any]]], hidden_ids: set[str]) -> str:
+    body, _ = _describe_message_parts(parts, {})
+    return _redact_qq_ids(_CQ_RE.sub(" ", body).strip(), hidden_ids)
+
+
+def _context_ids(
+    message: dict[str, Any], parts: Sequence[tuple[str, dict[str, Any]]], hidden_ids: set[str],
+) -> None:
+    sender = message.get("sender")
+    hidden_ids.update(
+        str(qq) for value in (
+            message.get("user_id"), message.get("self_id"), message.get("group_id"),
+            sender.get("user_id") if isinstance(sender, dict) else None,
+        ) if (qq := _id(value)) is not None
+    )
+    hidden_ids.update(
+        str(qq) for kind, data in parts if kind == "at" and (qq := _id(data.get("qq"))) is not None
+    )
+
+
+async def _lookup_context(
+    action: RequestAction, name: str, message_id: int | str,
+) -> dict[str, Any]:
+    try:
+        result = await action(name, {"message_id": message_id})
+    except OneBotActionError:
+        logger.debug("OneBot %s context lookup failed", name)
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+async def _forward_context(
+    action: RequestAction, parts: Sequence[tuple[str, dict[str, Any]]], hidden_ids: set[str],
+) -> str:
+    if not any(kind == "forward" for kind, _ in parts):
+        return ""
+    messages = []
+    looked_up: set[str] = set()
+    remaining = _FORWARD_MESSAGE_LIMIT
+
+    async def collect(items: Iterable[Any], depth: int) -> None:
+        nonlocal remaining
+        for item in items:
+            if not remaining:
+                break
+            remaining -= 1
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "node":
+                item = item.get("data")
+                if not isinstance(item, dict):
+                    continue
+            if not item.get("message") and isinstance(item.get("content"), (list, str)):
+                item = {**item, "message": item["content"]}
+            node_parts = list(_message_parts(item))
+            _context_ids(item, node_parts, hidden_ids)
+            messages.append((item, node_parts))
+            if depth < _FORWARD_DEPTH_LIMIT:
+                await expand(node_parts, depth + 1)
+
+    async def expand(segments: Sequence[tuple[str, dict[str, Any]]], depth: int) -> None:
+        for kind, data in segments:
+            if not remaining or len(looked_up) >= _FORWARD_MESSAGE_LIMIT:
+                break
+            if kind == "node":
+                await collect((data,), depth)
+            elif kind == "forward":
+                items = data.get("messages") or data.get("content")
+                if isinstance(items, list) and items:
+                    await collect(items, depth)
+                elif (forward_id := _string(data.get("id"))) and forward_id not in looked_up:
+                    looked_up.add(forward_id)
+                    result = await _lookup_context(action, "get_forward_msg", forward_id)
+                    if isinstance(items := result.get("messages"), list):
+                        await collect(items, depth)
+
+    try:
+        async with asyncio.timeout(_FORWARD_LOOKUP_TIMEOUT):
+            await expand(parts, 1)
+    except TimeoutError:
+        logger.debug("OneBot merged forward expansion timed out")
+
+    lines = ["[合并转发记录]"]
+    remaining_chars = _FORWARD_TEXT_LIMIT - len(lines[0])
+    for item, node_parts in messages:
+        if body := _context_body(node_parts, hidden_ids):
+            line = f"[{_context_speaker(item, hidden_ids)}] {body}"[:remaining_chars - 1]
+            lines.append(line)
+            remaining_chars -= len(line) + 1
+            if remaining_chars <= 1:
+                break
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def _attachment(kind: str, data: dict[str, Any]) -> OneBotAttachment | None:
@@ -1072,7 +1266,7 @@ class OneBotService:
             load_onebot_plugins(settings.onebot_plugin_paths, settings=settings)
             if plugins is None else plugins
         )
-        self._plugin_messages: set[str] = set()
+        self._active_messages: set[str] = set()
         for plugin in self._plugins:
             try:
                 if hook := getattr(plugin, "init_storage", None):
@@ -1659,9 +1853,14 @@ class OneBotService:
         )
 
     async def handle_event(self, event: dict[str, Any]) -> bool:
-        if event.get("post_type") == "request":
+        if (self_id := _id(event.get("self_id"))) is not None:
+            self.observe_self_id(self_id)
+        post_type = event.get("post_type")
+        if post_type == "request":
             return await self._handle_request_event(event)
-        if event.get("post_type") != "message":
+        if post_type == "notice":
+            return await self._handle_notice_event(event)
+        if post_type != "message":
             return False
         policy = load_bot_controls(self._db)
         behavior = self._behavior_for_policy(policy)
@@ -1669,6 +1868,47 @@ class OneBotService:
             return await self._handle_message_event(
                 event, policy, casual=behavior is self._casual_behavior,
             )
+
+    def observe_self_id(self, self_id: int) -> None:
+        self._messenger.observe_self_id(self_id)
+
+    async def _handle_notice_event(self, event: dict[str, Any]) -> bool:
+        notice_type = event.get("notice_type")
+        if notice_type == "bot_offline":
+            if (reporter := self._service._reporter) is not None:
+                detail = " ".join(filter(None, (_string(event.get("tag")),
+                                                _string(event.get("message")))))
+                for value in (
+                    self._settings.onebot_access_token, self._settings.dashboard_napcat_token,
+                    self._settings.pushplus_token,
+                ):
+                    if secret := value.strip():
+                        detail = detail.replace(secret, "[redacted]")
+                hidden_ids: set[str] = set()
+                _context_ids(event, (), hidden_ids)
+                detail = sanitize_error(_redact_qq_ids(detail, hidden_ids))
+                reporter.mark_offline(f"{_OFFLINE_NOTICE}：{detail}" if detail else _OFFLINE_NOTICE)
+                await asyncio.to_thread(reporter.flush)
+            return True
+
+        if (group_id := _id(event.get("group_id"))) is None:
+            return False
+        if notice_type == "group_card":
+            if (user_id := _id(event.get("user_id"))) is None:
+                return False
+            self._messenger.invalidate_group_members(group_id)
+            try:
+                await asyncio.to_thread(
+                    self._db.touch_qq_group_member, _group_key(group_id), str(user_id),
+                    observed_name=_string(event.get("card_new")),
+                )
+            except SQLiteError:
+                logger.warning("Could not update OneBot group card", exc_info=True)
+            return True
+        if notice_type in ("group_increase", "group_decrease"):
+            self._messenger.invalidate_group_members(group_id)
+            return True
+        return False
 
     def _behavior_for_policy(self, policy: BotControlsPolicy) -> AssistantBehavior:
         if (policy.onebot_mode_override or self._settings.onebot_mode) == "casual":
@@ -1788,43 +2028,32 @@ class OneBotService:
         self, *, chat_id: str, message_id: str, sender_open_id: str, sender_name: str,
         group_id: str, text: str, command: str,
     ) -> bool | None:
-        if message_id in self._service._seen_messages or message_id in self._plugin_messages:
-            return False
-        self._plugin_messages.add(message_id)
-        try:
-            intercepted = await self._service.intercept_message(
-                chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
-                command=command,
-            )
-            reply = None
-            if intercepted is None:
-                for plugin in self._plugins:
-                    try:
-                        if hook := getattr(plugin, "handle_message", None):
-                            result = await hook(
-                                self._plugin_context, chat_id=chat_id, group_id=group_id,
-                                sender_id=sender_open_id, sender_name=sender_name, text=text,
-                                is_admin=self._is_onebot_admin(sender_open_id),
-                                is_group=bool(group_id),
-                            )
-                            if result is not None:
-                                if not isinstance(result, str):
-                                    raise TypeError("handle_message must return a string or None")
-                                reply = result
-                                break
-                    except (Exception, SystemExit):
-                        logger.exception("OneBot plugin %s failed to handle message", plugin.name)
-            if intercepted is None and reply is None:
-                return None
-            self._service._mark_seen(message_id)
-            if self._service._reporter is not None:
-                self._service._reporter.record_message_received()
-            if intercepted is not None:
-                return intercepted
-            await self._service._send_text(message_id, reply)
-            return True
-        finally:
-            self._plugin_messages.discard(message_id)
+        intercepted = await self._service.intercept_message(
+            chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id, command=command,
+        )
+        if intercepted is not None:
+            self._record_handled_message(message_id)
+            return intercepted
+        for plugin in self._plugins:
+            try:
+                hook = getattr(plugin, "handle_message", None)
+                if hook is None:
+                    continue
+                reply = await hook(
+                    self._plugin_context, chat_id=chat_id, group_id=group_id,
+                    sender_id=sender_open_id, sender_name=sender_name, text=text,
+                    is_admin=self._is_onebot_admin(sender_open_id), is_group=bool(group_id),
+                )
+                if reply is not None and not isinstance(reply, str):
+                    raise TypeError("handle_message must return a string or None")
+            except (Exception, SystemExit):
+                logger.exception("OneBot plugin %s failed to handle message", plugin.name)
+                continue
+            if reply is not None:
+                self._record_handled_message(message_id)
+                await self._service._send_text(message_id, reply)
+                return True
+        return None
 
     async def _handle_message_event(
         self, event: dict[str, Any], policy: BotControlsPolicy, *, casual: bool,
@@ -1862,12 +2091,15 @@ class OneBotService:
         parts = list(_message_parts(event))
         text_parts = []
         image = document = None
+        mentioned = not group
         for kind, data in parts:
             if kind == "text" and isinstance(data.get("text"), str):
                 text_parts.append(data["text"])
             elif group and kind == "at":
                 qq = _id(data.get("qq"))
-                if qq is not None and qq != self_id:
+                if qq is not None and qq == self_id:
+                    mentioned = True
+                elif qq is not None:
                     text_parts.append(f" @{qq} ")
                 elif data.get("qq") == "all":
                     text_parts.append(" @全体成员 ")
@@ -1877,130 +2109,233 @@ class OneBotService:
                 elif attachment.kind == "file" and document is None:
                     document = attachment
         text = "".join(text_parts).strip()
-        attachment = image or document
-        if not (text or attachment):
+        has_record = any(kind == "record" for kind, _ in parts)
+        has_context_ref = any(
+            (kind == "reply" and _id(data.get("id"), message_id=True) is not None)
+            or (kind == "forward" and (
+                _string(data.get("id"))
+                or isinstance(data.get("messages") or data.get("content"), list)
+            ))
+            for kind, data in parts
+        )
+        if not (text or image or document or has_record or has_context_ref):
             return False
 
-        command_parts = text.split(maxsplit=1)
-        command = command_parts[0].lower() if command_parts else ""
+        command = text.split(maxsplit=1)[0].lower() if text else ""
         cancel_retry = is_cancel_retry_command(_normalize_incoming_text(text))
-        admin_command = command in _ADMIN_COMMANDS
-        admin_operation = admin_command and target_type == "private" and self._is_onebot_admin(
-            sender_id,
+        admin_operation = (
+            command in _ADMIN_COMMANDS and not group and self._is_onebot_admin(sender_id)
         )
-        if target_type == "private" and not (admin_operation or cancel_retry):
+        private_allowed = True
+        if not group:
             allowed = policy.onebot_allowed_users
             if allowed is None:
                 allowed = self._settings.onebot_allowed_user_set
-            if allowed and sender_id not in allowed:
+            private_allowed = not allowed or sender_id in allowed
+            if not (private_allowed or admin_operation or cancel_retry):
                 return False
-        if group and not (admin_command or cancel_retry) and (self_id is None or not any(
-            kind == "at" and _id(data.get("qq")) == self_id for kind, data in parts
-        )):
+        if not mentioned and command not in _ADMIN_COMMANDS and not cancel_retry:
             return False
 
         message_id = f"{chat_id}:{qq_msg_id}"
+        if message_id in self._service._seen_messages or message_id in self._active_messages:
+            return False
         self._messenger.register_incoming(
             message_id, target_type=target_type, target_id=target_id, qq_msg_id=qq_msg_id,
             sender_id=sender_id, sender_name=sender_name,
         )
         metadata = {"chat_id": chat_id, "message_id": message_id, "sender_open_id": sender_id}
-        if cancel_retry:
-            return await self._service.handle_text_message(text=text, **metadata)
-        if admin_command:
-            argument = command_parts[1] if len(command_parts) > 1 else ""
-            if self._service._mark_seen(message_id):
-                return False
-            if self._service._reporter is not None:
-                self._service._reporter.record_message_received()
-            if not admin_operation:
-                intercepted = await self._service.intercept_message(command=command, **metadata)
-                if intercepted is not None:
-                    return intercepted
-            is_rule = command in _GROUP_RULE_COMMANDS
-            is_request = command in _REQUEST_COMMANDS
+        self._active_messages.add(message_id)
+        try:
+            paused = "onebot" in policy.paused_channels
+            rule = policy.find_user_rule(chat_id, sender_id)
+            muted = rule and rule.muted and not self._service._is_controls_exempt(sender_id, policy)
+            if (paused or muted) and not admin_operation:
+                self._record_handled_message(message_id)
+                return bool(await self._service.intercept_message(command=command, **metadata))
+
+            if mentioned and private_allowed and not (paused or muted):
+                emoji_id = self._settings.onebot_emoji_ack_id.strip()
+                if self._settings.onebot_emoji_ack_enabled and emoji_id:
+                    self._messenger._actions.send_nowait("set_msg_emoji_like", {
+                        "message_id": qq_msg_id, "emoji_id": emoji_id, "set": True,
+                    })
+            if cancel_retry:
+                return await self._service.handle_text_message(text=text, **metadata)
+            if command in _ADMIN_COMMANDS:
+                return await self._handle_admin_command(text, **metadata)
+
+            if has_record:
+                result = await _lookup_context(self._messenger.request, "fetch_ptt_text", qq_msg_id)
+                text = "\n".join(filter(None, (text, _string(result.get("text")))))
+                command = text.split(maxsplit=1)[0].lower() if text else ""
+                if command in _ADMIN_COMMANDS:
+                    return await self._handle_admin_command(text, **metadata)
+
+            message_context, quoted_image = await self._message_context(event, parts)
+            if image is None and (not command.startswith("/") or command in _IMAGE_EDIT_COMMANDS):
+                image = quoted_image
+            attachment = image or document
+            if not (text or attachment or message_context):
+                self._record_handled_message(message_id)
+                if has_record:
+                    await self._service._send_text(
+                        message_id, "暂时无法识别这条语音，请再发一次或改发文字~",
+                    )
+                return has_record
+
+            if not casual and (attachment is not None or command not in _SUMMARY_COMMANDS):
+                await self._ensure_embeddings()
+            if self._plugins:
+                plugin_command = ""
+                if attachment is None or (casual and document and image is None):
+                    cleaned = _normalize_incoming_text(text).split(maxsplit=1)
+                    plugin_command = cleaned[0] if cleaned else ""
+                handled = await self._handle_plugin_message(
+                    **metadata, sender_name=sender_name, group_id=str(target_id) if group else "",
+                    text=text, command=plugin_command,
+                )
+                if handled is not None:
+                    return handled
+            if casual and document and image is None:
+                if text or message_context:
+                    return await self._service.handle_text_message(
+                        text=text, message_context=message_context, **metadata,
+                    )
+                self._record_handled_message(message_id)
+                await self._service._send_text(
+                    message_id, "我这边只支持聊天、生图、改图和生成文件，暂不接收文档归档哦~",
+                )
+                return True
+            if attachment:
+                key = f"{message_id}:attachment"
+                self._messenger.register_attachment(message_id, key, attachment)
+                if attachment.kind == "image":
+                    return await self._service.handle_image_message(
+                        image_key=key, prompt=text, message_context=message_context, **metadata,
+                    )
+                return await self._service.handle_file_message(
+                    file_key=key, file_name=attachment.name, **metadata,
+                )
             if group:
-                subject = "申请" if is_request else ("群规则" if is_rule else "群任务")
-                reply = f"请私聊机器人执行{subject}管理命令。"
-            elif not admin_operation:
+                nickname = _REGISTER_NICKNAME_RE.fullmatch(text)
+                if nickname or _GROUP_ROSTER_RE.fullmatch(text):
+                    self._record_handled_message(message_id)
+                    reply = await self._group_command_reply(target_id, sender_id, nickname)
+                    await asyncio.to_thread(
+                        self._messenger.reply_text, message_id, reply, resolve_mentions=False,
+                    )
+                    return True
+            return await self._service.handle_text_message(
+                text=text, message_context=message_context, **metadata,
+            )
+        finally:
+            self._active_messages.discard(message_id)
+
+    def _record_handled_message(self, message_id: str) -> None:
+        self._service._mark_seen(message_id)
+        if (reporter := self._service._reporter) is not None:
+            reporter.record_message_received()
+
+    async def _handle_admin_command(
+        self, text: str, *, chat_id: str, message_id: str, sender_open_id: str,
+    ) -> bool:
+        command, *tail = text.split(maxsplit=1)
+        command = command.lower()
+        argument = tail[0] if tail else ""
+        group = chat_id.startswith(ONEBOT_GROUP_PREFIX)
+        admin_operation = not group and self._is_onebot_admin(sender_open_id)
+        self._record_handled_message(message_id)
+        if not admin_operation:
+            intercepted = await self._service.intercept_message(
+                chat_id=chat_id, message_id=message_id, sender_open_id=sender_open_id,
+                command=command,
+            )
+            if intercepted is not None:
+                return intercepted
+        is_rule = command in _GROUP_RULE_COMMANDS
+        is_request = command in _REQUEST_COMMANDS
+        if command == _CACHE_COMMAND:
+            if group or not admin_operation:
                 reply = "该操作仅限 QQ 小号管理员私聊执行。"
             else:
                 try:
-                    if is_request:
-                        reply = await self._request_command(argument, sender_id)
-                    elif is_rule:
-                        reply = await self._group_rule_command(argument)
-                    else:
-                        reply = await self._group_job_command(argument, sender_id)
-                except (OneBotActionError, OneBotRequestError) as error:
-                    reply = f"申请操作失败：{error}"
-                except ToolError as error:
-                    reply = str(error)
-                except SQLiteError:
-                    logger.warning("Could not access storage for OneBot admin command %s", command)
-                    reply = "暂时无法访问数据库，请稍后重试。"
-                except ValidationError as error:
-                    details = "；".join(issue["msg"] for issue in error.errors(include_input=False))
-                    reply = f"参数无效：{details}"
-                except ValueError:
-                    help_text = _REQUEST_HELP if is_request else (
-                        _GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP
-                    )
-                    reply = f"参数无效。\n{help_text}"
-            await self._service._send_text(message_id, reply)
-            return True
-        if (
-            not casual and "onebot" not in policy.paused_channels
-            and (attachment is not None or command not in _SUMMARY_COMMANDS)
-        ):
-            await self._ensure_embeddings()
-        if self._plugins:
-            command = ""
-            if attachment is None or (casual and document and image is None):
-                cleaned = _normalize_incoming_text(text).split(maxsplit=1)
-                command = cleaned[0] if cleaned else ""
-            handled = await self._handle_plugin_message(
-                **metadata, sender_name=sender_name, group_id=str(target_id) if group else "",
-                text=text, command=command,
-            )
-            if handled is not None:
-                return handled
-        if casual and document and image is None:
-            if text:
-                return await self._service.handle_text_message(text=text, **metadata)
-            if self._service._mark_seen(message_id):
-                return False
-            intercepted = await self._service.intercept_message(**metadata)
-            if intercepted is not None:
-                return intercepted
-            await self._service._send_text(
-                message_id, "我这边只支持聊天、生图、改图和生成文件，暂不接收文档归档哦~",
-            )
-            return True
-        if attachment:
-            key = f"{message_id}:attachment"
-            self._messenger.register_attachment(message_id, key, attachment)
-            if attachment.kind == "image":
-                return await self._service.handle_image_message(
-                    image_key=key, prompt=text, **metadata,
+                    reply = await clean_napcat_cache(self._messenger.request)
+                except OneBotActionError:
+                    reply = "NapCat 缓存清理失败，请检查 OneBot 连接。"
+        elif group:
+            subject = "申请" if is_request else ("群规则" if is_rule else "群任务")
+            reply = f"请私聊机器人执行{subject}管理命令。"
+        elif not admin_operation:
+            reply = "该操作仅限 QQ 小号管理员私聊执行。"
+        else:
+            try:
+                if is_request:
+                    reply = await self._request_command(argument, sender_open_id)
+                elif is_rule:
+                    reply = await self._group_rule_command(argument)
+                else:
+                    reply = await self._group_job_command(argument, sender_open_id)
+            except (OneBotActionError, OneBotRequestError) as error:
+                reply = f"申请操作失败：{error}"
+            except ToolError as error:
+                reply = str(error)
+            except SQLiteError:
+                logger.warning("Could not access storage for OneBot admin command %s", command)
+                reply = "暂时无法访问数据库，请稍后重试。"
+            except ValidationError as error:
+                details = "；".join(issue["msg"] for issue in error.errors(include_input=False))
+                reply = f"参数无效：{details}"
+            except ValueError:
+                help_text = _REQUEST_HELP if is_request else (
+                    _GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP
                 )
-            return await self._service.handle_file_message(
-                file_key=key, file_name=attachment.name, **metadata,
-            )
-        if group:
-            nickname = _REGISTER_NICKNAME_RE.fullmatch(text)
-            if nickname or _GROUP_ROSTER_RE.fullmatch(text):
-                if self._service._mark_seen(message_id):
-                    return False
-                intercepted = await self._service.intercept_message(**metadata)
-                if intercepted is not None:
-                    return intercepted
-                reply = await self._group_command_reply(target_id, sender_id, nickname)
-                await asyncio.to_thread(
-                    self._messenger.reply_text, message_id, reply, resolve_mentions=False,
-                )
-                return True
-        return await self._service.handle_text_message(text=text, **metadata)
+                reply = f"参数无效。\n{help_text}"
+        await self._service._send_text(message_id, reply)
+        return True
+
+    async def _message_context(
+        self, event: dict[str, Any], parts: list[tuple[str, dict[str, Any]]],
+    ) -> tuple[str, OneBotAttachment | None]:
+        reply_id = next(
+            (qq for kind, data in parts if kind == "reply"
+             and (qq := _id(data.get("id"), message_id=True)) is not None),
+            None,
+        )
+        if reply_id is None and not any(kind == "forward" for kind, _ in parts):
+            return "", None
+
+        hidden_ids: set[str] = set()
+        _context_ids(event, parts, hidden_ids)
+        quoted = {}
+        if reply_id is not None:
+            quoted = await _lookup_context(self._messenger.request, "get_msg", reply_id)
+            quoted_type = quoted.get("message_type")
+            quoted_group = _id(quoted.get("group_id"))
+            quoted_user = _id(quoted.get("user_id"))
+            if (
+                quoted_type and quoted_type != event.get("message_type")
+                or quoted_group is not None and quoted_group != _id(event.get("group_id"))
+                or quoted_type == "private" and quoted_user is not None
+                and quoted_user not in {_id(event.get("user_id")), _id(event.get("self_id"))}
+            ):
+                quoted = {}
+
+        quoted_parts = list(_message_parts(quoted))
+        _context_ids(quoted, quoted_parts, hidden_ids)
+        forward = await _forward_context(
+            self._messenger.request, [*parts, *quoted_parts], hidden_ids,
+        )
+        quote = ""
+        if body := _context_body(quoted_parts, hidden_ids):
+            speaker = _context_speaker(quoted, hidden_ids)
+            quote = f"[引用 {speaker} 的消息] {body}"[:_QUOTE_TEXT_LIMIT]
+        image = next(
+            (attachment for kind, data in quoted_parts if kind == "image"
+             and (attachment := _attachment(kind, data)) is not None),
+            None,
+        )
+        return "\n\n".join(filter(None, (quote, forward))), image
 
     async def drain(self) -> None:
         await self._service.drain()
@@ -2017,6 +2352,7 @@ class OneBotWebSocketClient:
         self._service = service
         self._reporter = reporter
         self._alerter = alerter
+        self._offline_alert_seconds = settings.onebot_offline_alert_seconds
         self._event_tasks: set[asyncio.Task[None]] = set()
 
     async def _handle_event(self, frame: dict[str, Any]) -> None:
@@ -2035,6 +2371,8 @@ class OneBotWebSocketClient:
         ) as socket:
             logger.info("OneBot WebSocket connected")
             self._actions.attach(socket)
+            account_offline = False
+            alert_check = None
             if self._reporter is not None:
                 self._reporter.mark_connected()
             try:
@@ -2047,28 +2385,57 @@ class OneBotWebSocketClient:
                         continue
                     if not isinstance(frame, dict):
                         continue
+                    post_type = frame.get("post_type")
                     if "echo" in frame:
                         self._actions.accept_response(frame)
-                    elif frame.get("post_type") in ("message", "request"):
+                    elif post_type == "notice" and frame.get("notice_type") == "bot_offline":
+                        await self._handle_event(frame)
+                        account_offline = True
+                        if self._alerter is not None:
+                            await self._alerter.note_offline(_OFFLINE_NOTICE)
+                            if self._offline_alert_seconds and alert_check is None:
+                                alert_check = asyncio.create_task(self._check_offline_notice())
+                    elif post_type in ("message", "request", "notice"):
                         if len(self._event_tasks) >= _MAX_EVENT_TASKS:
                             logger.warning("Dropping OneBot event because event workers are busy")
                             continue
                         task = asyncio.create_task(self._handle_event(frame))
                         self._event_tasks.add(task)
                         task.add_done_callback(self._event_tasks.discard)
-                    elif (
-                        self._alerter is not None
-                        and frame.get("post_type") == "meta_event"
-                        and frame.get("meta_event_type") == "heartbeat"
-                    ):
+                    elif post_type == "meta_event":
+                        if (self_id := _id(frame.get("self_id"))) is not None:
+                            self._service.observe_self_id(self_id)
+                        if frame.get("meta_event_type") != "heartbeat":
+                            continue
                         status = frame.get("status")
                         if isinstance(status, dict):
                             if status.get("online") is False:
-                                await self._alerter.note_offline("OneBot 心跳回报账号已离线")
+                                if self._alerter is not None:
+                                    reason = (
+                                        _OFFLINE_NOTICE if account_offline
+                                        else "OneBot 心跳回报账号已离线"
+                                    )
+                                    await self._alerter.note_offline(reason)
                             elif status.get("online") is True:
-                                await self._alerter.note_online()
+                                if account_offline and self._reporter is not None:
+                                    self._reporter.mark_connected()
+                                account_offline = False
+                                if alert_check is not None:
+                                    alert_check.cancel()
+                                    await asyncio.gather(alert_check, return_exceptions=True)
+                                    alert_check = None
+                                if self._alerter is not None:
+                                    await self._alerter.note_online()
             finally:
                 self._actions.detach()
+                if alert_check is not None:
+                    alert_check.cancel()
+                    await asyncio.gather(alert_check, return_exceptions=True)
+
+    async def _check_offline_notice(self) -> None:
+        await asyncio.sleep(self._offline_alert_seconds)
+        if self._alerter is not None:
+            await self._alerter.check()
 
     async def run_forever(self, *, connect: Callable[..., Any] | None = None) -> None:
         from websockets.exceptions import WebSocketException
@@ -2149,6 +2516,7 @@ async def _serve_onebot(
             messenger = OneBotAPIMessenger(
                 actions, db, sanitize_urls=settings.onebot_sanitize_urls,
                 download_timeout=min(settings.http_timeout_seconds, _ACTION_TIMEOUT),
+                long_reply_forward_threshold=settings.onebot_long_reply_forward_threshold,
             )
             service = OneBotService(
                 db, settings, messenger, vault=vault, embed_provider=provider, router=router,

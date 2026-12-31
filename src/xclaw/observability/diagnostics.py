@@ -134,8 +134,11 @@ def evaluate_diagnostics(
     add("hardware", "swap", _threshold(swap, *_HARDWARE_THRESHOLDS["swap"]), "Swap usage",
         "交换空间", "检查高内存进程并降低并发，减少交换空间压力", percent=swap)
     disk = hardware.get("disk", {}).get("percent")
+    disk_suggestion = "检查磁盘占用，清理旧日志和生成文件或扩容"
+    if settings.onebot_ws_url.strip():
+        disk_suggestion += "；如果 NapCat 缓存占用较高，可执行缓存清理"
     add("hardware", "disk", _threshold(disk, *_HARDWARE_THRESHOLDS["disk"]), "Workspace disk usage",
-        "工作区磁盘", "检查磁盘占用，清理旧日志和生成文件或扩容", percent=disk)
+        "工作区磁盘", disk_suggestion, percent=disk)
     load = hardware.get("cpu", {}).get("load_ratio")
     add("hardware", "cpu_load", _threshold(load, *_HARDWARE_THRESHOLDS["cpu_load"]),
         "CPU load per core", "每核 CPU 负载",
