@@ -117,6 +117,18 @@ def history_message(message_id, body, at, **kwargs):
     return {**message(message_id, body, **kwargs), "time": at.timestamp()}
 
 
+def poke_notice(*, user=USER, group=None):
+    event = {
+        "post_type": "notice", "notice_type": "notify", "sub_type": "poke",
+        "self_id": BOT, "target_id": BOT, "user_id": user,
+    }
+    if group is None:
+        event.update(sender_id=user, user_id=BOT)
+    else:
+        event["group_id"] = group
+    return event
+
+
 def replies(socket):
     return [
         "".join(part["data"]["text"] for part in params["message"] if part["type"] == "text")
@@ -150,6 +162,22 @@ def test_onebot_reply_settings_defaults_and_environment(monkeypatch):
     for threshold in (-1, 20_001):
         with pytest.raises(ValidationError, match="onebot_long_reply_forward_threshold"):
             Settings(_env_file=None, onebot_long_reply_forward_threshold=threshold)
+
+
+def test_onebot_poke_settings_defaults_and_environment(monkeypatch):
+    monkeypatch.delenv("XCLAW_ONEBOT_POKE_REPLY_ENABLED", raising=False)
+    monkeypatch.delenv("XCLAW_ONEBOT_POKE_COOLDOWN_SECONDS", raising=False)
+    defaults = Settings(_env_file=None)
+    assert defaults.onebot_poke_reply_enabled is True
+    assert defaults.onebot_poke_cooldown_seconds == 15.0
+    monkeypatch.setenv("XCLAW_ONEBOT_POKE_REPLY_ENABLED", "false")
+    monkeypatch.setenv("XCLAW_ONEBOT_POKE_COOLDOWN_SECONDS", "0")
+    overrides = Settings(_env_file=None)
+    assert overrides.onebot_poke_reply_enabled is False
+    assert overrides.onebot_poke_cooldown_seconds == 0.0
+    for seconds in (-0.1, 3600.1, float("inf"), float("nan")):
+        with pytest.raises(ValidationError, match="onebot_poke_cooldown_seconds"):
+            Settings(_env_file=None, onebot_poke_cooldown_seconds=seconds)
 
 
 @pytest.mark.parametrize("quoted_command", ["/help", "/summary"])
@@ -498,13 +526,13 @@ async def test_casual_chat_uses_media_and_scoped_management_tools(workspace, wir
     assert {tool["function"]["name"] for tool in options["tools"]} == {
         "generate_image", "edit_image", "generate_file", "get_group_members",
         "clear_conversation_history", "get_bot_help", "set_my_group_nickname",
-        "summarize_recent_chat",
+        "summarize_recent_chat", "poke_user",
     }
     assert {tool["function"]["name"] for tool in router.requests[1][1]["tools"]} == {
         "generate_image", "edit_image", "generate_file", "list_onebot_groups",
         "list_onebot_group_members", "manage_onebot_group_rules", "manage_onebot_group_jobs",
         "clear_conversation_history", "get_bot_help", "summarize_recent_chat",
-        "summarize_onebot_group_chat",
+        "summarize_onebot_group_chat", "poke_user",
     }
     prompt = messages[0]["content"]
     for guidance in ("像朋友", "简短直接", "一到三句", "Markdown 标题", "Unicode", "[[at:me]]"):
@@ -1266,6 +1294,141 @@ async def test_casual_agent_receives_full_member_tool_result(workspace, wire):
 
 
 @pytest.mark.parametrize("mode", ["casual", "full"])
+@pytest.mark.parametrize("group", [None, GROUP])
+async def test_onebot_agent_can_poke_caller(workspace, wire, mode, group):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_mode = mode
+    settings.onebot_poke_reply_enabled = False
+    router = ScriptedRouter([
+        call_chunks("poke_user", '{}' if group is None else '{"target":"@ 我"}', "poke"),
+        [choice({"content": "戳你啦！"}, "stop")],
+    ])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    body = "戳我一下" if group is None else [
+        segment("at", qq=BOT), segment("text", text="戳我一下"),
+    ]
+
+    assert await service.handle_event(message(1, body, group=group))
+    messages, options = router.requests[0]
+    assert "poke_user" in messages[0]["content"] and "每次请求只戳一次" in messages[0]["content"]
+    poke_tool = next(tool["function"] for tool in options["tools"] if (
+        tool["function"]["name"] == "poke_user"
+    ))
+    schema = poke_tool["parameters"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == {"target"}
+    assert schema["properties"]["target"]["default"] == "me"
+    assert schema["properties"]["target"]["maxLength"] == 64
+    [result] = [entry for entry in router.requests[-1][0] if entry["role"] == "tool"]
+    assert json.loads(result["content"])["result"] == {"ok": True, "target_name": "你"}
+    if group is None:
+        assert socket.requests[0] == ("friend_poke", {"user_id": str(USER)})
+    else:
+        assert socket.requests[0] == ("group_poke", {"group_id": str(group), "user_id": str(USER)})
+    assert replies(socket) == ["戳你啦！"]
+
+
+async def test_poke_user_private_scope_and_validation(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    registry = ToolRegistry()
+    service = onebot.OneBotService(db, settings, messenger)
+    service._register_tools(registry, f"onebot:private:{USER}", str(USER))
+
+    for target in ("别人", str(USER + 1), "@me"):
+        assert await registry.call("poke_user", {"target": target}) == {
+            "ok": False, "error": "私聊只能戳你自己哦。",
+        }
+    for arguments in ({"target": "我" * 65}, {"target": "me", "group_id": GROUP}):
+        result = await registry.call("poke_user", arguments)
+        assert result["ok"] is False and "Invalid arguments" in result["error"]
+    assert not socket.requests
+    result = await registry.call("poke_user", {"target": f" {USER} "})
+    assert result == {"ok": True, "result": {"ok": True, "target_name": "你"}}
+    assert socket.requests == [("friend_poke", {"user_id": str(USER)})]
+
+
+async def test_poke_user_resolves_group_aliases_cards_and_nicknames(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_poke_cooldown_seconds = 0
+    db.set_qq_group_member_name(f"onebot:{GROUP}", str(USER + 1), "小林")
+    db.set_qq_group_member_name(f"onebot:{GROUP}", str(USER + 3), "已经离群")
+    roster = [
+        {"user_id": USER + 1, "card": "林同学", "nickname": "Lin"},
+        {"user_id": USER + 2, "card": f"邻居 {USER + 2}", "nickname": "Linlin"},
+        {"user_id": BOT, "nickname": "机器人"},
+    ]
+    socket.respond = lambda action, _: roster if action == "get_group_member_list" else {}
+    service = onebot.OneBotService(db, settings, messenger)
+    service.observe_self_id(BOT)
+    registry = ToolRegistry()
+    service._register_tools(registry, f"onebot:group:{GROUP}", str(USER))
+
+    for target in (" @小林 ", "林同学", "LIN"):
+        assert await registry.call("poke_user", {"target": target}) == {
+            "ok": True, "result": {"ok": True, "target_name": "小林"},
+        }
+    result = await registry.call("poke_user", {"target": "邻居"})
+    assert result["result"]["target_name"].startswith("邻居")
+    assert str(USER + 2) not in json.dumps(result)
+    for target, error in (
+        ("@ALL", "不支持戳全体成员哦，请指定具体哪位群友。"),
+        ("全体成员", "不支持戳全体成员哦，请指定具体哪位群友。"),
+        ("所有人", "不支持戳全体成员哦，请指定具体哪位群友。"),
+        ("机器人", "我自己就不用戳啦~"),
+        (str(BOT), "我自己就不用戳啦~"),
+        ("没人叫这个", "没在群里找到这位群友，可以换个群昵称或名片试试。"),
+        ("已经离群", "没在群里找到这位群友，可以换个群昵称或名片试试。"),
+    ):
+        assert await registry.call("poke_user", {"target": target}) == {"ok": False, "error": error}
+    assert socket.requests == [
+        ("get_group_member_list", {"group_id": GROUP, "no_cache": False}),
+        *[("group_poke", {"group_id": str(GROUP), "user_id": str(USER + 1)})] * 3,
+        ("group_poke", {"group_id": str(GROUP), "user_id": str(USER + 2)}),
+    ]
+
+
+async def test_poke_user_returns_only_safe_names_for_ambiguous_targets(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    roster = [
+        {"user_id": user, "nickname": "同名", "card": f"同名候选{user} [CQ:at,qq={user}]"}
+        for user in range(USER + 1, USER + 11)
+    ]
+    socket.respond = lambda action, _: roster if action == "get_group_member_list" else {}
+    service = onebot.OneBotService(db, settings, messenger)
+    registry = ToolRegistry()
+    service._register_tools(registry, f"onebot:group:{GROUP}", str(USER))
+
+    for target in ("同名", "同名候选"):
+        result = await registry.call("poke_user", {"target": target})
+        assert result["ok"] and result["result"]["ok"] is False
+        assert result["result"]["ambiguous"] is True
+        candidates = result["result"]["candidates"]
+        assert len(candidates) == 8
+        assert all(name.startswith("同名候选") and "[CQ:" not in name for name in candidates)
+        assert not any(str(member["user_id"]) in name for member in roster for name in candidates)
+    assert socket.requests == [("get_group_member_list", {"group_id": GROUP, "no_cache": False})]
+
+
+async def test_poke_user_uses_local_aliases_when_the_roster_request_fails(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    db.set_qq_group_member_name(f"onebot:{GROUP}", str(USER + 1), "老朋友")
+    socket.failed_actions.add("get_group_member_list")
+    service = onebot.OneBotService(db, settings, messenger)
+    registry = ToolRegistry()
+    service._register_tools(registry, f"onebot:group:{GROUP}", str(USER))
+
+    assert await registry.call("poke_user", {"target": "老朋友"}) == {
+        "ok": True, "result": {"ok": True, "target_name": "老朋友"},
+    }
+    assert socket.requests[-1] == ("group_poke", {"group_id": str(GROUP), "user_id": str(USER + 1)})
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
 async def test_group_member_tool_schema_and_private_scope(workspace, wire, mode):
     db, settings, _ = workspace
     settings.onebot_mode = mode
@@ -1273,10 +1436,11 @@ async def test_group_member_tool_schema_and_private_scope(workspace, wire, mode)
     service = onebot.OneBotService(db, settings, messenger)
     registry = ToolRegistry()
     service._register_tools(registry, f"onebot:private:{USER}", str(USER))
-    assert registry.schemas() == []
+    assert {tool["function"]["name"] for tool in registry.schemas()} == {"poke_user"}
+    registry = ToolRegistry()
     service._register_tools(registry, f"onebot:group:{GROUP}", str(USER))
     tools = {tool["function"]["name"]: tool for tool in registry.schemas()}
-    assert set(tools) == {"get_group_members", "set_my_group_nickname"}
+    assert set(tools) == {"get_group_members", "set_my_group_nickname", "poke_user"}
     tool = tools["get_group_members"]
     schema = tool["function"]["parameters"]
     assert schema["additionalProperties"] is False
@@ -1822,6 +1986,158 @@ async def test_bot_offline_notice_updates_runtime_and_pushplus_on_open_websocket
     assert report["active_errors_count"] == 0
     assert notifier.send.await_count == 2
     assert tracker.offline_since is None
+
+
+async def test_poke_notice_replies_in_group_and_private_and_rotates_text(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    router = ScriptedRouter([])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event(poke_notice(group=GROUP))
+    private_notice = poke_notice()
+    del private_notice["self_id"]
+    assert await service.handle_event(private_notice)
+    group_text, private_text = replies(socket)
+    assert group_text != private_text
+    for reply in (group_text, private_text):
+        assert 0 < len(reply) < 30
+        assert any("\u4e00" <= character <= "\u9fff" for character in reply)
+        assert not any(character.isdecimal() for character in reply)
+    assert socket.requests == [
+        ("group_poke", {"group_id": str(GROUP), "user_id": str(USER)}),
+        ("send_group_msg", {"group_id": GROUP, "message": [segment("text", text=group_text)]}),
+        ("friend_poke", {"user_id": str(USER)}),
+        ("send_private_msg", {"user_id": USER, "message": [segment("text", text=private_text)]}),
+    ]
+    assert not router.requests
+
+
+async def test_poke_notice_ignores_other_targets_self_pokes_and_disabled_replies(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    service = onebot.OneBotService(db, settings, messenger)
+
+    assert not await service.handle_event({**poke_notice(), "self_id": None})
+    assert not await service.handle_event({**poke_notice(group=GROUP), "target_id": USER + 1})
+    assert not await service.handle_event(poke_notice(user=BOT))
+    assert not await service.handle_event({**poke_notice(group=GROUP), "user_id": None})
+    settings.onebot_poke_reply_enabled = False
+    assert not await service.handle_event(poke_notice())
+    assert not socket.requests
+
+
+@pytest.mark.parametrize("group", [None, GROUP * 10])
+@pytest.mark.parametrize("block", ["paused", "muted", "settings_allowlist", "policy_allowlist"])
+async def test_poke_notice_obeys_bot_controls(workspace, wire, group, block):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    user = USER * 10
+    policy = BotControlsPolicy()
+    if block == "paused":
+        policy.paused_channels = ["onebot"]
+    elif block == "muted":
+        if group is None:
+            policy.private_user_rules = [PrivateUserRule(user_id=str(user), muted=True)]
+        else:
+            policy.group_user_rules = [
+                GroupUserRule(group_id=str(group), user_id=str(user), muted=True),
+            ]
+    elif block == "settings_allowlist":
+        if group is None:
+            settings.onebot_allowed_users = str(user + 1)
+        else:
+            settings.onebot_allowed_groups = str(group + 1)
+    elif group is None:
+        settings.onebot_allowed_users = str(user)
+        policy.onebot_allowed_users = [str(user + 1)]
+    else:
+        settings.onebot_allowed_groups = str(group)
+        policy.onebot_allowed_groups = [str(group + 1)]
+    save_bot_controls(db, policy)
+    service = onebot.OneBotService(db, settings, messenger)
+
+    assert not await service.handle_event(poke_notice(user=user, group=group))
+    assert not socket.requests
+
+
+async def test_poke_notice_respects_admin_exemptions(workspace, wire):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    admin = USER * 10
+    settings.onebot_admin_user_ids = str(admin)
+    settings.onebot_allowed_users = str(admin + 1)
+    policy = BotControlsPolicy(
+        paused_channels=["onebot"], controls_apply_to_admins=True,
+        private_user_rules=[PrivateUserRule(user_id=str(admin), muted=True)],
+    )
+    save_bot_controls(db, policy)
+    service = onebot.OneBotService(db, settings, messenger)
+
+    assert not await service.handle_event(poke_notice(user=admin))
+    policy.controls_apply_to_admins = False
+    save_bot_controls(db, policy)
+    assert await service.handle_event(poke_notice(user=admin))
+    assert socket.requests[0] == ("friend_poke", {"user_id": str(admin)})
+
+
+async def test_poke_notice_sends_text_if_poke_back_fails(workspace, wire, caplog):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    socket.failed_actions.add("friend_poke")
+    service = onebot.OneBotService(db, settings, messenger)
+
+    assert await service.handle_event(poke_notice())
+    assert len(replies(socket)) == 1
+    assert "Could not send OneBot poke back" in caplog.text
+
+
+async def test_passive_and_active_pokes_share_cooldown(workspace, wire, monkeypatch):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    settings.onebot_poke_cooldown_seconds = 15.0
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(onebot, "monotonic", clock)
+    service = onebot.OneBotService(db, settings, messenger)
+    group = ToolRegistry()
+    service._register_tools(group, f"onebot:group:{GROUP}", str(USER))
+    private = ToolRegistry()
+    service._register_tools(private, f"onebot:private:{USER}", str(USER))
+
+    event = poke_notice(group=GROUP)
+    assert await service.handle_event(event)
+    assert not await service.handle_event(event)
+    assert await group.call("poke_user", {}) == {
+        "ok": False, "error": "刚戳过 TA 啦，稍微等几秒再戳吧~",
+    }
+    assert await service.handle_event(poke_notice(user=USER + 1, group=GROUP))
+    assert (await private.call("poke_user", {}))["ok"]
+    assert not await service.handle_event(poke_notice())
+    assert await private.call("poke_user", {}) == {
+        "ok": False, "error": "刚戳过啦，稍微等几秒再戳吧~",
+    }
+    clock.return_value = 14.9
+    assert not await service.handle_event(event)
+    clock.return_value = 15.0
+    assert (await group.call("poke_user", {}))["ok"]
+    poked_users = [
+        params["user_id"] for action, params in socket.requests if action.endswith("_poke")
+    ]
+    assert poked_users == [str(USER), str(USER + 1), str(USER), str(USER)]
+
+
+async def test_poke_cooldown_cache_is_bounded(workspace, wire, monkeypatch):
+    db, settings, _ = workspace
+    messenger, _ = wire
+    settings.onebot_poke_cooldown_seconds = 15.0
+    monkeypatch.setattr(onebot, "monotonic", lambda: 10.0)
+    service = onebot.OneBotService(db, settings, messenger)
+    chat_id = f"onebot:group:{GROUP}"
+    for target in range(USER, USER + 513):
+        assert service._reserve_poke(chat_id, target)
+    assert len(service._poke_times) == 512
+    assert not service._reserve_poke(chat_id, USER + 1)
+    assert service._reserve_poke(chat_id, USER)
 
 
 async def test_group_member_notices_update_card_and_invalidate_only_that_group(workspace, wire):
