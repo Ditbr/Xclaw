@@ -13,7 +13,7 @@ from types import TracebackType
 from typing import Literal, TypedDict, TypeVar, Unpack
 
 import httpx
-from openai import AsyncOpenAI
+from openai import APIError, APIStatusError, AsyncOpenAI
 from openai.types import CompletionUsage
 from openai.types.chat import (
     ChatCompletion,
@@ -116,6 +116,16 @@ def _validate_structured_json(content: str, schema: type[StructuredResult]) -> S
             with suppress(ValidationError):
                 return schema.model_validate(obj)
         raise
+
+
+def _is_transient_response_error(error: APIError | httpx.HTTPError) -> bool:
+    if isinstance(error, APIStatusError):
+        status = error.status_code
+    elif isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+    else:
+        return True
+    return status >= 500 or status in {408, 409, 429}
 
 
 class ModelRouter:
@@ -372,9 +382,13 @@ class ModelRouter:
         options: CompletionOptions = {}
         if response_format is not None:
             options["response_format"] = response_format
-        for attempt in range(retries + 1):
+        attempt = 0
+        stream_fallback = False
+        while True:
             content = None
             extra_metadata: dict[str, object] = {"streamed": True} if use_stream else {}
+            if stream_fallback:
+                extra_metadata["stream_fallback"] = True
             if attempt:
                 extra_metadata["structured_repair"] = True
             try:
@@ -404,7 +418,7 @@ class ModelRouter:
                         content = "".join(parts) if parts else None
                     else:
                         result = await client.chat.completions.create(
-                            model=config.model, messages=attempt_messages, **options
+                            model=config.model, messages=attempt_messages, stream=False, **options
                         )
                         trace.update(result)
                         if result.choices:
@@ -412,9 +426,16 @@ class ModelRouter:
                     if content is None or (use_stream and not content.strip()):
                         raise StructuredOutputError("Model returned no structured content")
                     return _validate_structured_json(content, schema)
+            except (APIError, httpx.HTTPError) as error:
+                if not use_stream or not _is_transient_response_error(error):
+                    raise
+                use_stream = False
+                stream_fallback = True
             except (ValidationError, StructuredOutputError) as error:
                 if attempt == retries:
                     raise
+                attempt += 1
+                stream_fallback = False
                 if isinstance(error, ValidationError):
                     summary = "\n".join(
                         f"{'.'.join(map(str, detail['loc'])) or '<root>'}: {detail['msg']}"

@@ -455,9 +455,9 @@ async def test_assistant_tools_and_memory_survive_restart(workspace):
         "record_feedback", "get_system_status", "read_profile", "update_profile",
         "ask_knowledge_base", "read_tool_output",
         "web_search", "read_url", "github_repo_updates", "ingest_url",
-        "create_watch_job", "list_watch_jobs", "manage_watch_job",
+        "create_watch_job", "list_watch_jobs", "manage_watch_job", "update_watch_job",
         "add_custom_source", "remove_custom_source", "remember_fact", "list_memories",
-        "forget_fact", "clear_conversation_history", "get_bot_help",
+        "forget_fact", "clear_conversation_history", "get_bot_help", "summarize_recent_chat",
     }
     assert "output_id" in json.loads(router.requests[1][0][-1]["content"])
     assert not list((settings.data_dir / "tool_outputs").iterdir())
@@ -867,6 +867,7 @@ async def test_non_admin_read_commands_and_agent_tool_isolation(workspace):
         "search_knowledge", "get_document", "ask_knowledge_base", "list_recent_items",
         "get_system_status", "read_profile", "web_search", "read_url", "github_repo_updates",
         "record_feedback", "create_watch_job", "list_watch_jobs", "manage_watch_job",
+        "update_watch_job", "summarize_recent_chat",
     } <= tools.keys()
     results = [json.loads(messages[-1]["content"]) for messages, _ in router.requests[1:]]
     assert [result["ok"] for result in results] == [False, False, False, False, True, True]
@@ -1817,7 +1818,7 @@ async def test_feishu_agent_completes_knowledge_and_web_search_in_one_turn(works
     question = "结合本地笔记和最新资料，总结游标回放的最佳实践。"
     assert await service._run_agent("chat", question) == answer
     (_, first_options), (second_messages, _), (third_messages, _) = router.requests
-    assert len(first_options["tools"]) == 24
+    assert len(first_options["tools"]) == 26
     assert all(options["tools"] == first_options["tools"] for _, options in router.requests)
     local_result = json.loads(second_messages[-1]["content"])
     assert local_result["result"][0]["snippet"] == local_snippet

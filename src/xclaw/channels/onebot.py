@@ -26,6 +26,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from xclaw.channels.core import (
+    _SUMMARY_COMMANDS,
     AssistantBehavior,
     _normalize_incoming_text,
     _parse_job_id,
@@ -82,11 +83,13 @@ from xclaw.pipeline.ingest import _fetch
 from xclaw.tools.registry import ToolError
 from xclaw.tools.watchlist import (
     MAX_JOB_ID,
+    JobKind,
     ScheduleKind,
     _job_summary,
     create_watch_job,
     manage_watch_job,
     owned_watch_job,
+    update_watch_job,
 )
 
 if TYPE_CHECKING:
@@ -128,6 +131,7 @@ _ONEBOT_CASUAL_IMAGE_PROMPT = (
 )
 _ONEBOT_CASUAL_HELP = (
     "可以日常聊天、生图、发图改图或用 /edit <要求>，也可以生成文件。\n"
+    "/summary [条数或小时数] 总结近期聊天。\n"
     "/clear 清空记录。群聊支持「叫我 <昵称>」和「群成员名单」。"
 )
 _GROUP_RULE_COMMANDS = {"/grouprule", "/grule"}
@@ -195,13 +199,18 @@ class OneBotGroupRulesArgs(BaseModel):
 class OneBotGroupJobsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["list", "create_reminder", "create_watch", "pause", "resume", "delete", "run"]
+    action: Literal[
+        "list", "create_reminder", "create_watch", "update", "pause", "resume", "delete", "run",
+    ]
     group_id: OneBotID | None = None
     job_id: int | None = Field(default=None, strict=True, ge=1, le=MAX_JOB_ID)
+    kind: JobKind | None = None
     schedule_kind: ScheduleKind | None = None
-    schedule_value: str = ""
-    title: str = ""
-    query_or_message: str = ""
+    schedule_value: str | None = None
+    title: str | None = None
+    query_or_message: str | None = None
+    timezone: str | None = None
+    enabled: bool | None = None
 
 
 _GROUP_RULE_HELP = (
@@ -216,6 +225,7 @@ _GROUP_JOB_HELP = (
     "/groupjob list [群号]\n"
     "remind/watch <群号> <HH:MM | MON HH:MM | 1–31 HH:MM | LAST HH:MM | "
     "YYYY-MM-DDTHH:MM> <内容>\n"
+    "edit <群号> <任务ID> <新时间> <新内容>\n"
     "pause/resume/delete/run <群号> <任务ID>"
 )
 
@@ -1189,17 +1199,23 @@ class OneBotService:
         if chat_id is None:
             raise ToolError("需要指定群号。")
         if args.action in {"create_reminder", "create_watch"}:
-            if args.schedule_kind is None:
+            if args.schedule_kind is None or args.schedule_value is None:
                 raise ToolError("需要指定任务时间类型和时间。")
+            content = args.query_or_message or ""
             result = await asyncio.to_thread(
                 create_watch_job, self._db, chat_id,
                 kind="reminder" if args.action == "create_reminder" else "watch",
-                title=args.title or args.query_or_message[:100],
-                query_or_message=args.query_or_message, schedule_kind=args.schedule_kind,
+                title=args.title or content[:100],
+                query_or_message=content, schedule_kind=args.schedule_kind,
                 schedule_value=args.schedule_value, created_by=sender_id,
             )
         elif args.job_id is None:
             raise ToolError("需要指定任务 ID。")
+        elif args.action == "update":
+            result = await asyncio.to_thread(
+                update_watch_job, self._db, chat_id, args.job_id, is_admin=True,
+                **args.model_dump(exclude={"action", "group_id", "job_id"}, exclude_none=True),
+            )
         elif args.action == "run":
             job = await asyncio.to_thread(owned_watch_job, self._db, chat_id, args.job_id)
             self._service._schedule(self._service._push_watch_job(job))
@@ -1239,7 +1255,8 @@ class OneBotService:
         )
         registry.register(
             "manage_onebot_group_jobs",
-            "查询、创建、暂停、恢复、删除或立即执行群定时任务，执行结果发送到目标群。"
+            "查询、创建、修改、暂停、恢复、删除或立即执行群定时任务，执行结果发送到目标群。"
+            "修改时用 action=update，仅填写要修改的字段。"
             "schedule_kind 支持 daily HH:MM、weekly MON HH:MM、monthly 1–31 HH:MM "
             "或 LAST HH:MM、once YYYY-MM-DDTHH:MM，内容填 query_or_message。",
             OneBotGroupJobsArgs, jobs,
@@ -1326,6 +1343,18 @@ class OneBotService:
             result = await self._manage_group_jobs(args, sender_id)
             return (
                 f"已创建群 {group_id} 任务 #{result['id']}，"
+                f"下次运行：{result['next_run_local']}。"
+            )
+        if action == "edit":
+            job_id, schedule_and_content = rest.split(maxsplit=1)
+            kind, schedule, content = _parse_job_schedule(schedule_and_content)
+            args = OneBotGroupJobsArgs(
+                action="update", group_id=group_id, job_id=_parse_job_id(job_id),
+                schedule_kind=kind, schedule_value=schedule, query_or_message=content,
+            )
+            result = await self._manage_group_jobs(args, sender_id)
+            return (
+                f"已修改群 {group_id} 任务 #{result['id']}，"
                 f"下次运行：{result['next_run_local']}。"
             )
         if action in {"del", "rm"}:
@@ -1733,7 +1762,10 @@ class OneBotService:
                     reply = f"参数无效。\n{help_text}"
             await self._service._send_text(message_id, reply)
             return True
-        if not casual and "onebot" not in policy.paused_channels:
+        if (
+            not casual and "onebot" not in policy.paused_channels
+            and (attachment is not None or command not in _SUMMARY_COMMANDS)
+        ):
             await self._ensure_embeddings()
         if self._plugins:
             command = ""

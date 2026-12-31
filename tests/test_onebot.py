@@ -8,6 +8,7 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from sqlite3 import OperationalError
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
@@ -174,10 +175,13 @@ async def test_onebot_live_mode_changes_tools_prompts_and_help(workspace, wire):
         assert {"generate_image", "edit_image", "generate_file"} <= tools
         assert ("remember_fact" in tools) is full
         assert ("list_watch_jobs" in tools) is full
+        assert ("update_watch_job" in tools) is full
+        assert "summarize_recent_chat" in tools
         assert ("search_knowledge" in tools) is full
         assert ("实时搜索后端" in messages[0]["content"]) is full
         assert ("像朋友" in messages[0]["content"]) is not full
         assert ("/collect" in replies(socket)[-1]) is full
+        assert "/summary" in replies(socket)[-1]
         assert service._watch_chat_enabled(f"onebot:private:{USER}") is full
 
 
@@ -226,11 +230,12 @@ async def test_casual_chat_uses_media_and_scoped_management_tools(workspace, wir
     assert {tool["function"]["name"] for tool in options["tools"]} == {
         "generate_image", "edit_image", "generate_file", "get_group_members",
         "clear_conversation_history", "get_bot_help", "set_my_group_nickname",
+        "summarize_recent_chat",
     }
     assert {tool["function"]["name"] for tool in router.requests[1][1]["tools"]} == {
         "generate_image", "edit_image", "generate_file", "list_onebot_groups",
         "list_onebot_group_members", "manage_onebot_group_rules", "manage_onebot_group_jobs",
-        "clear_conversation_history", "get_bot_help",
+        "clear_conversation_history", "get_bot_help", "summarize_recent_chat",
     }
     prompt = messages[0]["content"]
     for guidance in ("像朋友", "简短直接", "一到三句", "Markdown 标题", "Unicode", "[[at:me]]"):
@@ -298,6 +303,58 @@ async def test_casual_help_clear_and_disabled_commands(workspace, wire):
     assert "已清空" in replies(socket)[-1]
     assert not db.list_recent_chat_messages(chat_id)
     assert db.get_app_setting(latest_image_key) is None
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_onebot_group_summary_command_and_natural_catch_up(workspace, wire, mode):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    messenger, socket = wire
+    chat_id = f"onebot:group:{GROUP}"
+    db.append_chat_turn(chat_id, "项目会议时间？", "周五开会。")
+    db.append_chat_message(f"onebot:private:{USER}", "user", "私聊内容")
+    router = ScriptedRouter([
+        call_chunks("summarize_recent_chat", '{"limit":5,"hours":6}', "catch-up"),
+        [choice({"content": "项目会议安排在周五。"}, "stop")],
+    ])
+    router.complete = AsyncMock(return_value=SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="结论是周五开会。"))],
+    ))
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    async def send(index, content, *, group=GROUP):
+        body = content if group is None else f"[CQ:at,qq={BOT}] {content}"
+        return await service.handle_event(message(index, body, group=group))
+
+    assert await send(1, "/summary")
+    assert replies(socket)[-1] == "结论是周五开会。"
+    assert await send(2, "/摘要 5")
+    assert await send(3, "/总结 6小时内")
+    assert await send(4, "/summary invalid")
+    assert replies(socket)[-1].startswith("用法：/summary")
+    assert await send(5, "/summary", group=GROUP + 1)
+    assert replies(socket)[-1] == "当前会话暂无可总结的最近聊天记录。"
+    assert router.complete.await_count == 3
+    (prompt,), options = router.complete.await_args
+    assert options["run_id"].startswith("summary-onebot-")
+    assert "周五开会" in prompt[-1]["content"] and "私聊内容" not in prompt[-1]["content"]
+    assert len(db.list_recent_chat_messages(chat_id)) == 2
+
+    assert await send(6, "帮我回顾最近 6 小时聊了什么")
+    assert replies(socket)[-1] == "项目会议安排在周五。"
+    [tool_message] = [m for m in router.requests[-1][0] if m["role"] == "tool"]
+    tool_result = json.loads(tool_message["content"])
+    assert tool_result["ok"]
+    payload = tool_result["result"]
+    assert payload["message_count"] == 2 and payload["hours"] == 6 and not payload["truncated"]
+    assert [(m["role"], m["content"]) for m in payload["messages"]] == [
+        ("user", "项目会议时间？"), ("assistant", "周五开会。"),
+    ]
+
+    save_bot_controls(db, BotControlsPolicy(chat_rate_limit_per_hour=1))
+    assert await send(7, "/summary")
+    assert "本小时对话次数已达上限" in replies(socket)[-1]
+    assert router.complete.await_count == 3
 
 
 async def test_private_text_admin_and_channel_settings(workspace, wire):
@@ -1434,6 +1491,15 @@ async def test_onebot_admin_private_group_job_commands_and_delivery(workspace, w
     assert "开会提醒" in await command("/gjob list")
     assert "项目更新" not in await command("/gjob list 12345")
     job_id = reminder["id"]
+    assert "edit <群号>" in await command("/groupjob help")
+    assert "未找到" in await command(f"/groupjob edit 12346 {job_id} 12:00 延期提醒")
+    assert "仅限" in await command(f"/groupjob edit 12345 {job_id} 12:00 延期提醒", user=10002)
+    assert db.get_watch_job(job_id) == reminder
+    assert "已修改" in await command(f"/groupjob edit 12345 {job_id} LAST 12:00 延期提醒")
+    edited = db.get_watch_job(job_id)
+    assert edited["schedule_kind"] == "monthly" and edited["schedule_value"] == "LAST 12:00"
+    assert edited["query_or_message"] == "延期提醒" and edited["title"] == reminder["title"]
+    assert edited["next_run_at"] != reminder["next_run_at"]
     assert "未找到" in await command(f"/gjob pause 12346 {job_id}")
     assert "已暂停" in await command(f"/gjob pause 12345 {job_id}")
     assert not db.get_watch_job(job_id)["enabled"]
@@ -1443,7 +1509,7 @@ async def test_onebot_admin_private_group_job_commands_and_delivery(workspace, w
     await service.drain()
     group_sends = [params for action, params in socket.requests if action == "send_group_msg"]
     assert group_sends[-1]["group_id"] == 12345
-    assert "开会提醒" in str(group_sends[-1]["message"])
+    assert "延期提醒" in str(group_sends[-1]["message"])
     assert "已删除" in await command(f"/gjob del 12345 {job_id}")
     assert "已删除" in await command(f"/gjob delete 12346 {watch['id']}")
     assert not db.list_watch_jobs(include_disabled=True)
@@ -1509,6 +1575,20 @@ async def test_onebot_group_watch_jobs_require_admin_or_creator(
             assert result["result"]["action"] == action
         assert ("can_manage 为 false" in messages[0]["content"]) is (user != admin)
 
+    async def edit(job_id, user, refusal=""):
+        scripted_replies.extend([
+            call_chunks("update_watch_job", json.dumps({"job_id": job_id, "title": "新提醒"}),
+                        f"edit-{counter}"),
+            [choice({"content": refusal or "已修改。"}, "stop")],
+        ])
+        assert (refusal or "已修改") in await send(f"请修改任务 #{job_id} 的标题", user)
+        [result] = [json.loads(m["content"]) for m in router.requests[-1][0] if m["role"] == "tool"]
+        assert result["ok"] is (not refusal)
+        if refusal:
+            assert result["error"] == refusal
+        else:
+            assert result["result"]["title"] == "新提醒"
+
     private_command = f"/groupjob remind {group_id} 09:00 管理员提醒"
     assert "已创建" in await send(private_command, admin, group=None)
     assert "已创建" in await send("/remind 10:00 群内管理员提醒", admin)
@@ -1535,8 +1615,12 @@ async def test_onebot_group_watch_jobs_require_admin_or_creator(
         for action in ("pause", "resume", "delete"):
             await manage(job_id, action, other, refusal)
             assert db.get_watch_job(job_id) == job
+        await edit(job_id, other, refusal)
+        assert db.get_watch_job(job_id) == job
     await service.drain()
     execute.assert_not_awaited()
+    await edit(member_job["id"], creator)
+    await edit(legacy["id"], admin)
 
     async def pause_resume_run(job, user):
         job_id = job["id"]
@@ -1721,6 +1805,19 @@ async def test_onebot_admin_tools_registration_lookup_and_execution(workspace, w
     assert not (await registry.call(jobs_tool, {
         "action": "delete", "group_id": "12346", "job_id": job["id"],
     }))["ok"]
+    assert not (await registry.call(jobs_tool, {
+        "action": "update", "group_id": "12346", "job_id": job["id"], "title": "错误群",
+    }))["ok"]
+    updated = await call(
+        jobs_tool, action="update", group_id="12345", job_id=job["id"], title="项目会议",
+        schedule_kind="monthly", schedule_value="05 10:00", query_or_message="会议通知",
+        timezone="UTC", enabled=False,
+    )
+    assert (
+        updated["title"], updated["schedule_kind"], updated["schedule_value"],
+        updated["query_or_message"], updated["timezone"], updated["enabled"],
+    ) == ("项目会议", "monthly", "5 10:00", "会议通知", "UTC", False)
+    assert db.get_watch_job(job["id"])["created_by"] == "10001"
     await call(jobs_tool, action="pause", group_id="12345", job_id=job["id"])
     assert not db.get_watch_job(job["id"])["enabled"]
     await call(jobs_tool, action="resume", group_id="12345", job_id=job["id"])

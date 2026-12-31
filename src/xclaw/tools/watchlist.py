@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
+from sqlite3 import Connection
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -33,15 +34,28 @@ class ManageJobArguments(ToolArguments):
     action: JobAction
 
 
+class UpdateJobArguments(ToolArguments):
+    job_id: Annotated[int, Field(strict=True, ge=1, le=MAX_JOB_ID)]
+    kind: JobKind | None = None
+    title: str | None = None
+    query_or_message: str | None = None
+    schedule_kind: ScheduleKind | None = None
+    schedule_value: str | None = None
+    timezone: str | None = None
+    enabled: bool | None = None
+
+
 def _require_chat(chat_id: str | None) -> str:
     if not chat_id or not chat_id.strip():
         raise ToolError("缺少会话 chat_id，无法管理任务。")
     return chat_id
 
 
-def owned_watch_job(db: Database, chat_id: str | None, job_id: int) -> dict[str, Any]:
+def owned_watch_job(
+    db: Database, chat_id: str | None, job_id: int, *, conn: Connection | None = None,
+) -> dict[str, Any]:
     owner = _require_chat(chat_id)
-    job = db.get_watch_job(job_id)
+    job = db.get_watch_job(job_id, conn=conn)
     if job is None or job["chat_id"] != owner:
         raise ToolError(f"当前会话中未找到任务 #{job_id}。")
     return job
@@ -166,6 +180,73 @@ def manage_watch_job(
     return result
 
 
+def update_watch_job(
+    db: Database,
+    chat_id: str | None,
+    job_id: int,
+    *,
+    kind: JobKind | None = None,
+    title: str | None = None,
+    query_or_message: str | None = None,
+    schedule_kind: ScheduleKind | None = None,
+    schedule_value: str | None = None,
+    timezone: str | None = None,
+    enabled: bool | None = None,
+    sender_open_id: str = "",
+    is_admin: bool = True,
+    admin_ids: Collection[str] = (),
+) -> dict[str, Any]:
+    with db.connect() as conn:
+        # Calculate the next run from the same schedule snapshot we update.
+        conn.execute("BEGIN IMMEDIATE")
+        job = owned_watch_job(db, chat_id, job_id, conn=conn)
+        ensure_watch_job_permission(
+            job, sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+        )
+        if all(value is None for value in (
+            kind, title, query_or_message, schedule_kind, schedule_value, timezone, enabled,
+        )):
+            raise ToolError("请至少指定一项要修改的内容（如时间、标题或内容）。")
+        title = title.strip() if title is not None else None
+        query_or_message = query_or_message.strip() if query_or_message is not None else None
+        if title == "" or query_or_message == "":
+            raise ToolError("任务标题和内容不能为空。")
+        schedule_value = schedule_value.strip() if schedule_value is not None else None
+        timezone = timezone.strip() if timezone is not None else None
+        next_run_at = None
+        if enabled is True or any(v is not None for v in (schedule_kind, schedule_value, timezone)):
+            effective_kind = schedule_kind if schedule_kind is not None else job["schedule_kind"]
+            effective_value = (
+                schedule_value if schedule_value is not None else job["schedule_value"]
+            )
+            effective_timezone = timezone if timezone is not None else job["timezone"]
+            try:
+                next_run_at = compute_next_run(
+                    effective_kind, effective_value, effective_timezone,
+                ).isoformat()
+                if effective_kind == "monthly":
+                    normalized = " ".join(parse_monthly_schedule(effective_value))
+                    if schedule_value is not None or normalized != job["schedule_value"]:
+                        schedule_value = normalized
+            except (ValueError, OverflowError) as error:
+                raise ToolError(str(error)) from error
+
+        updated = db.update_watch_job(
+            job_id, chat_id=job["chat_id"], conn=conn, kind=kind, title=title,
+            query_or_message=query_or_message, schedule_kind=schedule_kind,
+            schedule_value=schedule_value, timezone=timezone, next_run_at=next_run_at,
+            enabled=enabled,
+        )
+        if updated is None:
+            raise ToolError(f"当前会话中未找到任务 #{job_id}。")
+        return {
+            **_job_summary(updated),
+            "enabled": bool(updated["enabled"]),
+            "timezone": updated["timezone"],
+            "query_or_message": updated["query_or_message"],
+        }
+
+
 def register_watchlist_tools(
     registry: ToolRegistry,
     *,
@@ -214,6 +295,13 @@ def register_watchlist_tools(
             sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
         )
 
+    async def update(args: UpdateJobArguments) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            update_watch_job, db, chat_id, args.job_id,
+            sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+            **args.model_dump(exclude={"job_id"}, exclude_none=True),
+        )
+
     registry.register(
         "create_watch_job",
         "Create a requested personal reminder or recurring topic briefing for this chat. "
@@ -224,6 +312,13 @@ def register_watchlist_tools(
     )
     registry.register(
         "list_watch_jobs", "List scheduled jobs for this chat.", ListJobsArguments, list_jobs
+    )
+    registry.register(
+        "update_watch_job",
+        "Edit a scheduled job for this chat by ID. Supply only the fields to change. "
+        "Non-admins may only edit their own jobs. Use the same schedule formats as creation.",
+        UpdateJobArguments,
+        update,
     )
     registry.register(
         "manage_watch_job",

@@ -58,6 +58,42 @@ def test_telemetry_indexes_and_connection_synchronous(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
 
 
+def test_summary_history_filters_by_chat_and_time_and_clamps_limit(tmp_path):
+    db = Database(tmp_path / "chat.db")
+    db.init_schema()
+    since = "2026-01-01T06:00:00+00:00"
+    with db.connect() as conn:
+        conn.executemany(
+            "INSERT INTO chat_messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+            [("room", "user", str(i), since) for i in range(205)] + [
+                ("other", "user", "another chat", since),
+                ("room", "assistant", "older", "2026-01-01T05:00:00+00:00"),
+            ],
+        )
+    rows = db.list_chat_messages_for_summary("room", limit=500, since_iso=since)
+    assert [row["content"] for row in rows] == [str(i) for i in range(5, 205)]
+    assert rows[-1] == {"id": 205, "role": "user", "content": "204", "created_at": since}
+    assert db.list_chat_messages_for_summary("room", limit=0) == rows[-1:]
+    assert db.list_chat_messages_for_summary("room") == rows[-80:]
+    assert db.list_chat_messages_for_summary("missing") == []
+
+
+def test_update_watch_job_storage_limits_mutation_to_given_chat_and_fields(tmp_path):
+    db = Database(tmp_path / "jobs.db")
+    db.init_schema()
+    job = db.create_watch_job(
+        chat_id="room", kind="watch", title="Releases", query_or_message="Find updates",
+        schedule_kind="daily", schedule_value="09:00", next_run_at="2026-01-01T01:00:00Z",
+    )
+    assert db.update_watch_job(job["id"], chat_id="other", enabled=False) is None
+    assert db.update_watch_job(job["id"], chat_id="other") is None
+    assert db.update_watch_job(job["id"] + 1, title="Missing") is None
+    assert db.update_watch_job(job["id"], chat_id="room") == job
+    updated = db.update_watch_job(job["id"], chat_id="room", title="Bob's releases", enabled=False)
+    assert updated == {**job, "title": "Bob's releases", "enabled": 0}
+    assert db.get_watch_job(job["id"]) == updated
+
+
 @pytest.mark.parametrize("missing", [
     ("created_by", "owner_label"), ("created_by",), ("owner_label",),
 ])

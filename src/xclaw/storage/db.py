@@ -1743,6 +1743,19 @@ class Database:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def list_chat_messages_for_summary(
+        self, chat_id: str, *, limit: int = 80, since_iso: str | None = None,
+    ) -> list[dict[str, str]]:
+        sql = "SELECT id, role, content, created_at FROM chat_messages WHERE chat_id = ?"
+        params: list[str | int] = [chat_id]
+        if since_iso is not None:
+            sql += " AND created_at >= ?"
+            params.append(since_iso)
+        params.append(max(1, min(200, limit)))
+        with self.connect() as conn:
+            rows = conn.execute(sql + " ORDER BY created_at DESC, id DESC LIMIT ?", params)
+            return [dict(row) for row in reversed(rows.fetchall())]
+
     def clear_chat_messages(self, chat_id: str) -> int:
         with self.connect() as conn:
             return conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,)).rowcount
@@ -2211,6 +2224,48 @@ class Database:
                 "SELECT * FROM watch_jobs WHERE id = ?", (str(job_id),)
             ).fetchone()
             return dict(row) if row else None
+
+    def update_watch_job(
+        self,
+        job_id: int,
+        *,
+        chat_id: str | None = None,
+        kind: str | None = None,
+        title: str | None = None,
+        query_or_message: str | None = None,
+        schedule_kind: str | None = None,
+        schedule_value: str | None = None,
+        timezone: str | None = None,
+        next_run_at: str | None = None,
+        enabled: bool | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        fields = {
+            "kind": kind,
+            "title": title,
+            "query_or_message": query_or_message,
+            "schedule_kind": schedule_kind,
+            "schedule_value": schedule_value,
+            "timezone": timezone,
+            "next_run_at": _iso(datetime.fromisoformat(next_run_at))
+            if next_run_at is not None else None,
+            "enabled": enabled,
+        }
+        updates = {name: value for name, value in fields.items() if value is not None}
+        with nullcontext(conn) if conn is not None else self.connect() as connection:
+            if updates:
+                assignments = ", ".join(f"{name} = ?" for name in updates)
+                sql = f"UPDATE watch_jobs SET {assignments} WHERE id = ?"
+                params = [*updates.values(), str(job_id)]
+                if chat_id is not None:
+                    sql += " AND chat_id = ?"
+                    params.append(chat_id)
+                if not connection.execute(sql, params).rowcount:
+                    return None
+            job = self.get_watch_job(job_id, conn=connection)
+            if job is not None and (chat_id is None or job["chat_id"] == chat_id):
+                return job
+            return None
 
     def update_watch_job_owner(
         self, job_id: int, owner_label: str | None, *, conn: sqlite3.Connection | None = None,

@@ -26,6 +26,7 @@ from xclaw.tools.watchlist import (
     is_admin_watch_job,
     manage_watch_job,
     register_watchlist_tools,
+    update_watch_job,
 )
 from xclaw.tools.web import WebSearchHit, WebSearchResponse
 
@@ -333,6 +334,7 @@ async def test_tools_validate_and_manage_chat_owned_jobs(workspace):
         ("create_watch_job", args),
         ("list_watch_jobs", {}),
         ("manage_watch_job", {"job_id": foreign["id"], "action": "delete"}),
+        ("update_watch_job", {"job_id": foreign["id"], "enabled": False}),
     ):
         result = await missing_chat.call(name, arguments)
         assert not result["ok"] and "chat_id" in result["error"]
@@ -398,7 +400,7 @@ async def test_watchlist_tools_report_and_enforce_job_permissions(
     db, _ = workspace
     creators = ("admin", "member", "other", None)
     jobs = {creator: add_job(db, created_by=creator) for creator in creators}
-    add_job(db, chat_id="foreign", created_by=sender)
+    foreign = add_job(db, chat_id="foreign", created_by=sender)
     registry = ToolRegistry()
     register_watchlist_tools(
         registry, db=db, chat_id="chat",
@@ -413,18 +415,75 @@ async def test_watchlist_tools_report_and_enforce_job_permissions(
         job["id"]: (bool(admin_ids) and creator in {"admin", None}, creator in manageable)
         for creator, job in jobs.items()
     }
+    unauthorized = await registry.call(
+        "update_watch_job", {"job_id": foreign["id"], "title": "new"},
+    )
+    assert not unauthorized["ok"] and "当前会话中未找到" in unauthorized["error"]
+    assert db.get_watch_job(foreign["id"]) == foreign
     for creator, job in jobs.items():
+        edited = await registry.call("update_watch_job", {"job_id": job["id"], "title": "edited"})
+        assert edited["ok"] is (creator in manageable)
         result = await registry.call("manage_watch_job", {"job_id": job["id"], "action": "pause"})
         assert result["ok"] is (creator in manageable)
         stored = db.get_watch_job(job["id"])
         if result["ok"]:
             assert stored["enabled"] == 0
+            assert stored["title"] == "edited" and stored["next_run_at"] == job["next_run_at"]
         else:
             expected_error = (
                 "仅限管理员" if admin_ids and creator in {"admin", None} else "自己创建的定时任务"
             )
             assert expected_error in result["error"]
+            assert expected_error in edited["error"]
             assert stored == job
+
+
+def test_update_watch_job_recomputes_only_when_needed(workspace, monkeypatch):
+    db, _ = workspace
+    job = add_job(db, created_by="member")
+    job_id = job["id"]
+    monkeypatch.setattr(
+        "xclaw.tools.watchlist.compute_next_run",
+        lambda kind, value, zone: compute_next_run(kind, value, zone, after=NOW),
+    )
+    result = update_watch_job(
+        db, "chat", job_id, kind="watch", title="  Monthly project ",
+        query_or_message="  Project releases  ", schedule_kind="monthly",
+        schedule_value=" last\t15:00 ", timezone=" UTC ", enabled=False,
+        is_admin=False, sender_open_id="member", admin_ids=("admin",),
+    )
+    assert result == {
+        "id": job_id, "kind": "watch", "title": "Monthly project",
+        "query_or_message": "Project releases", "schedule_kind": "monthly",
+        "schedule_value": "LAST 15:00", "timezone": "UTC", "enabled": False,
+        "next_run_local": "2026-12-31 15:00",
+    }
+    stored = db.get_watch_job(job_id)
+    assert stored["next_run_at"] == "2026-12-31T15:00:00+00:00"
+    assert stored["created_by"] == "member"
+
+    shifted = update_watch_job(db, "chat", job_id, timezone="Asia/Shanghai")
+    assert shifted["enabled"] is False and shifted["next_run_local"] == "2026-12-31 15:00"
+    shifted_next_run = "2026-12-31T07:00:00+00:00"
+    assert db.get_watch_job(job_id)["next_run_at"] == shifted_next_run
+
+    db.set_watch_job_enabled(job_id, False, next_run_at=NOW.isoformat())
+    assert update_watch_job(db, "chat", job_id, enabled=True)["enabled"] is True
+    assert db.get_watch_job(job_id)["next_run_at"] == shifted_next_run
+    db.set_watch_job_enabled(job_id, True, next_run_at=NOW.isoformat())
+    assert update_watch_job(db, "chat", job_id, enabled=False)["enabled"] is False
+    unchanged = db.get_watch_job(job_id)
+    assert unchanged["next_run_at"] == NOW.isoformat()
+
+    for fields, error in [
+        ({}, "请至少指定一项"), ({"title": " "}, "任务标题和内容不能为空"),
+        ({"query_or_message": " "}, "任务标题和内容不能为空"),
+        ({"schedule_value": "99 09:00", "title": "Changed"}, "每月任务时间须为"),
+        ({"timezone": "Unknown/City"}, "无法识别时区"),
+    ]:
+        with pytest.raises(ToolError, match=error):
+            update_watch_job(db, "chat", job_id, **fields)
+        assert db.get_watch_job(job_id) == unchanged
 
 
 @pytest.mark.parametrize(

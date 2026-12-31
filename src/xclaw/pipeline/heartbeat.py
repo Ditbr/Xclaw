@@ -254,7 +254,9 @@ class Heartbeat:
         now: datetime,
         checkpoints: dict[str, dict[str, Any]],
     ) -> DigestResult:
+        completed: dict[str, str] = {}
         try:
+            completed = checkpoints.get("synthesize", {}).get("completed_clusters", {})
             collect = checkpoints["collect"]
             if "raw_item_ids" not in collect:
                 collect = await self._collect(run_id, collect["limit"], pipeline_type)
@@ -275,7 +277,6 @@ class Heartbeat:
                 dedup = await self._dedup(run_id, raw_item_ids, now)
 
             triage = checkpoints.get("triage", {})
-            completed = checkpoints.get("synthesize", {}).get("completed_clusters", {})
             if "selected_cluster_ids" not in triage or any(
                 str(cluster_id) not in completed for cluster_id in triage["selected_cluster_ids"]
             ):
@@ -325,17 +326,8 @@ class Heartbeat:
             doc_ids = [note.doc_id for note in notes]
             if digest is not None:
                 doc_ids.append(digest.doc_id)
-            if doc_ids:
-                async with intake_embeddings(self.settings, self.db, has_items=True) as embed:
-                    if embed is not None:
-                        await index_document_chunks(
-                            self.db,
-                            embed,
-                            self.settings.embed_model,
-                            run_id=run_id,
-                            doc_ids=list(dict.fromkeys(doc_ids)),
-                        )
-                        stats = stats.model_copy(update=self.db.get_run_usage(run_id))
+            if doc_ids and await self._index_vectors(run_id, doc_ids):
+                stats = stats.model_copy(update=self.db.get_run_usage(run_id))
 
             stats = await self._backfill_vectors(run_id, stats)
             self.db.record_pipeline_run(
@@ -358,13 +350,33 @@ class Heartbeat:
                 error=type(error).__name__,
             )
             error.add_note(f"Continue this run with xclaw resume {run_id}.")
+            if completed and not cancelled:
+                await self._index_partial_vectors(run_id, completed)
             raise
         return DigestResult(run_id, digest, notes, stats, source_errors=source_errors)
+
+    async def _index_vectors(self, run_id: str, doc_ids: list[str]) -> bool:
+        async with intake_embeddings(self.settings, self.db, has_items=True) as embed:
+            if embed is None:
+                return False
+            await index_document_chunks(
+                self.db, embed, self.settings.embed_model,
+                run_id=run_id, doc_ids=list(dict.fromkeys(doc_ids)),
+            )
+            return True
+
+    async def _index_partial_vectors(self, run_id: str, completed: dict[str, str]) -> None:
+        try:
+            await self._index_vectors(run_id, list(completed.values()))
+        except Exception as error:
+            logger.warning(
+                "Partial vector indexing failed for run %s (%s)", run_id, type(error).__name__
+            )
 
     async def _backfill_vectors(self, run_id: str, stats: DigestStats) -> DigestStats:
         try:
             missing = self.db.list_unembedded_chunks(
-                self.settings.embed_model, include_inbox=False, limit=64
+                self.settings.embed_model, include_inbox=False, limit=256
             )
             if not missing:
                 return stats

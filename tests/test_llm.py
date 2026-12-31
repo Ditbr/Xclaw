@@ -519,12 +519,96 @@ async def test_complete_structured_stream_selection(
     assert ("stream_options" in request) is streamed
 
 
-async def test_complete_structured_records_rejected_stream_options(structured_provider):
+@pytest.mark.parametrize("stream_error", ["api", "transport"])
+@pytest.mark.parametrize("repair", [False, True])
+async def test_complete_structured_falls_back_after_stream_failure(
+    structured_provider, stream_error, repair,
+):
+    make_router, provider, db = structured_provider
+    partial = _content_chunk('{"score":')
+
+    class DroppedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            event = {
+                "id": "test", "object": "chat.completion.chunk", "created": 0,
+                "model": "streamed-model", **partial,
+            }
+            yield ("data: " + json.dumps(event) + "\n\n").encode()
+            raise httpx.RemoteProtocolError("stream dropped")
+
+    if stream_error == "api":
+        streamed = _structured_stream(partial, {"error": {"message": "stream dropped"}})
+    else:
+        streamed = httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=DroppedStream(),
+        )
+    fallback_content = '{"score": "invalid"}' if repair else '{"score": 7}'
+    responses = [streamed, _structured_response(fallback_content)]
+    if repair:
+        responses.append(_structured_response('{"score": 7}'))
+    provider.side_effect = responses
+    async with make_router(l2_api_key="test", l2_stream_structured=True) as router:
+        result = await router.complete_structured(
+            [{"role": "user", "content": "Score this"}], Score, tier="strong",
+            run_id="fallback-run", repair_attempts=int(repair),
+        )
+    assert result == Score(score=7)
+    requests = [json.loads(call.args[0].content) for call in provider.call_args_list]
+    first, fallback, *repairs = requests
+    assert first["stream"] is True and fallback["stream"] is False
+    assert first["messages"] == fallback["messages"]
+    assert "stream_options" not in fallback
+    if repair:
+        [repaired] = repairs
+        assert repaired["stream"] is False
+        assert repaired["messages"][-2]["content"] == '{"score": "invalid"}'
+    with db.connect() as conn:
+        traces = conn.execute("SELECT run_id, model, status, meta_json FROM traces ORDER BY id")
+        traces = traces.fetchall()
+    assert [trace["status"] for trace in traces] == (
+        ["error", "invalid_output", "ok"] if repair else ["error", "ok"]
+    )
+    assert all(trace["run_id"] == "fallback-run" for trace in traces)
+    assert traces[0]["model"] == "streamed-model"
+    stream_meta, fallback_meta, *repair_metadata = [json.loads(t["meta_json"]) for t in traces]
+    assert stream_meta["streamed"] is True and "stream_fallback" not in stream_meta
+    if stream_error == "api":
+        assert stream_meta["error_type"] == "APIError"
+    else:
+        assert stream_meta["error_type"] in {"APIConnectionError", "RemoteProtocolError"}
+    assert fallback_meta["stream_fallback"] is True and "streamed" not in fallback_meta
+    assert "structured_repair" not in fallback_meta
+    if repair:
+        assert repair_metadata[0]["structured_repair"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_complete_structured_does_not_retry_failed_nonstreaming(structured_provider, stream):
+    sdk = pytest.importorskip("openai")
+    make_router, provider, _ = structured_provider
+    provider.side_effect = [
+        httpx.Response(503, json={"error": {"message": "Unavailable"}})
+        for _ in range(2 if stream else 1)
+    ]
+    async with make_router(l2_api_key="test") as router:
+        with pytest.raises(sdk.InternalServerError):
+            await router.complete_structured([], Score, tier="strong", stream=stream)
+    requests = [json.loads(call.args[0].content) for call in provider.call_args_list]
+    assert [request["stream"] for request in requests] == ([True, False] if stream else [False])
+
+
+@pytest.mark.parametrize(("status", "error_type"), [
+    (400, "BadRequestError"), (401, "AuthenticationError"), (403, "PermissionDeniedError"),
+    (404, "NotFoundError"), (422, "UnprocessableEntityError"),
+])
+async def test_complete_structured_records_rejected_stream_options(
+    structured_provider, status, error_type,
+):
     sdk = pytest.importorskip("openai")
     make_router, provider, db = structured_provider
-    provider.return_value = httpx.Response(400, json={"error": {"message": "Rejected"}})
+    provider.return_value = httpx.Response(status, json={"error": {"message": "Rejected"}})
     async with make_router(l2_api_key="test", l2_stream_structured=True) as router:
-        with pytest.raises(sdk.BadRequestError):
+        with pytest.raises(getattr(sdk, error_type)):
             await router.complete_structured([], Score, tier="strong")
     provider.assert_called_once()
     with db.connect() as conn:
@@ -533,6 +617,7 @@ async def test_complete_structured_records_rejected_stream_options(structured_pr
     metadata = json.loads(trace["meta_json"])
     assert metadata["streamed"] is True
     assert metadata["usage_reported"] is False
+    assert "stream_fallback" not in metadata
 
 
 @pytest.mark.parametrize(("retries", "override", "attempts"), [(2, None, 3), (0, 1, 2)])

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 READ_ONLY_TOOLS = frozenset({
     "search_knowledge", "get_document", "list_documents", "web_search", "fetch_url_content",
     "get_bot_help", "list_memories", "list_sources", "get_group_members", "list_onebot_groups",
-    "list_onebot_group_members", "list_watch_jobs", "read_tool_output",
+    "list_onebot_group_members", "list_watch_jobs", "read_tool_output", "summarize_recent_chat",
 })
 _RECOVERABLE_STATUSES = {404, 408, 429, 500, 502, 503, 504}
 

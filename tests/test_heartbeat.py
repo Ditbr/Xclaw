@@ -105,14 +105,36 @@ async def test_heartbeat_keeps_completion_when_pruning_fails(heartbeat, monkeypa
     assert "Telemetry pruning failed" in caplog.text
 
 
-async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch) -> None:
+@pytest.mark.parametrize("interruption", ["synthesis", "embedding", "cancelled"])
+async def test_resume_freezes_selection_and_unifies_notes(
+    heartbeat, monkeypatch, caplog, interruption,
+) -> None:
     from xclaw.llm.router import ModelRouter
+    from xclaw.pipeline import heartbeat as pipeline
 
     heartbeat.settings.l2_concurrency = 1
     db, vault = heartbeat.db, heartbeat.vault
     expected = [_insert(db, number) for number in range(1, 4)]
     calls = []
     l2_calls = []
+    indexing_calls = []
+    resuming = False
+    cancelled = interruption == "cancelled"
+    original_index = pipeline.index_document_chunks
+
+    class Embedder:
+        async def embed(self, texts, *, run_id):
+            if interruption == "embedding" and not resuming:
+                raise ValueError("injected embedding failure")
+            return [[1.0, 0.0] for _ in texts]
+
+    @asynccontextmanager
+    async def embeddings(settings, db, *, has_items):
+        yield Embedder() if has_items and db.get_document_record(expected[2]) else None
+
+    async def index(db, embed, model, *, run_id, doc_ids):
+        indexing_calls.append(doc_ids)
+        return await original_index(db, embed, model, run_id=run_id, doc_ids=doc_ids)
 
     async def complete(self, messages, schema, *, tier, run_id, **kwargs):
         calls.append(run_id)
@@ -122,16 +144,21 @@ async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch
         title = payload["representative"]["title"]
         l2_calls.append(title)
         if len(l2_calls) == 2:
+            if cancelled:
+                raise asyncio.CancelledError("injected second-cluster error")
             raise RuntimeError("injected second-cluster error")
         return _note(schema, title)
 
     monkeypatch.setattr(ModelRouter, "complete_structured", complete)
-    with pytest.raises(RuntimeError, match="injected second-cluster error"):
+    monkeypatch.setattr(pipeline, "intake_embeddings", embeddings)
+    monkeypatch.setattr(pipeline, "index_document_chunks", index)
+    expected_error = asyncio.CancelledError if cancelled else RuntimeError
+    with pytest.raises(expected_error, match="injected second-cluster error") as raised:
         await heartbeat.run_once(digest_only=True, limit=3)
 
     run = db.get_latest_resumable_run()
     run_id = run["run_id"]
-    assert run["status"] == "failed"
+    assert run["status"] == ("interrupted" if cancelled else "failed")
     checkpoints = db.load_checkpoints(run_id)
     assert checkpoints["collect"]["raw_item_ids"] == [1, 2, 3]
     assert checkpoints["dedup"]["created"] == 3
@@ -144,11 +171,17 @@ async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch
     assert (vault.vault_dir / first.vault_path).read_text() == first.body_markdown
     assert db.get_cluster_representative(3)["status"] == RawItemStatus.SYNTHESIZED
     assert db.get_stats()["documents_count"] == 1
+    assert indexing_calls == ([] if cancelled else [[first.doc_id]])
+    missing = db.list_unembedded_chunks(heartbeat.settings.embed_model)
+    assert bool(missing) is (interruption != "synthesis")
+    assert ("Partial vector indexing failed" in caplog.text) is (interruption == "embedding")
+    assert f"Continue this run with xclaw resume {run_id}." in raised.value.__notes__
 
     # New arrivals and changed ranking settings cannot change the frozen L2 set.
     new_note = _insert(db, 4)
     heartbeat.settings.l2_max_items = 1
     heartbeat.settings.l1_min_score = 10
+    resuming = True
     result = await heartbeat.resume(run_id)
 
     assert result.run_id == run_id
@@ -163,6 +196,7 @@ async def test_resume_freezes_selection_and_unifies_notes(heartbeat, monkeypatch
     assert calls == [run_id] * 7
     assert db.get_document_record(new_note) is None
     assert db.get_stats()["documents_count"] == 4
+    assert not db.list_unembedded_chunks(heartbeat.settings.embed_model)
     assert len(list(vault.vault_dir.glob("notes/*/*.md"))) == 3
     assert list(vault.vault_dir.glob("digests/*.md")) == [
         vault.vault_dir / result.digest.vault_path
@@ -846,7 +880,7 @@ async def test_heartbeat_backfills_residual_vectors_on_empty_run(
     assert not result.notes and result.digest is None
     run = db.get_pipeline_run(result.run_id)
     assert run["status"] == "completed"
-    assert lookups == [(model, {"include_inbox": False, "limit": 64})]
+    assert lookups == [(model, {"include_inbox": False, "limit": 256})]
     assert len(providers) == int(failure != "lookup")
     if failure in (None, "index"):
         assert calls == [(model, result.run_id, ["b", "a"])]

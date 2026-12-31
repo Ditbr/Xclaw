@@ -6,6 +6,7 @@ import signal
 import sys
 from collections import Counter
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from threading import current_thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -40,6 +41,7 @@ from xclaw.pipeline.heartbeat import Heartbeat
 from xclaw.storage.db import Database
 from xclaw.storage.vault import MarkdownVault
 from xclaw.tools import media
+from xclaw.tools.registry import ToolRegistry
 
 
 @pytest.fixture
@@ -180,6 +182,125 @@ async def test_natural_clear_only_resets_current_chat(workspace, settings):
     assert router.requests[-1][0][1:] == [{"role": "user", "content": "新话题"}]
     assert service.clear_chat_history(chat_id) == 2
     assert service.clear_chat_history(chat_id) == 0
+
+
+@pytest.mark.parametrize(("chat_id", "channel", "text", "limit", "hours"), [
+    ("oc_room", "feishu", "/summary", 40, None),
+    ("qq:group:room", "qq", "/summary 60", 60, None),
+    ("oc_room", "feishu", "/摘要 1", 5, None),
+    ("oc_room", "feishu", "/总结 9999", 150, None),
+    ("qq:c2c:member", "qq", "/summary 6h", 150, 6),
+    ("oc_room", "feishu", "/summary 12小时", 150, 12),
+    ("oc_room", "feishu", "/summary 999小时内", 150, 168),
+])
+async def test_summary_command_reads_scoped_history_without_storing_the_turn(
+    workspace, settings, monkeypatch, chat_id, channel, text, limit, hours,
+):
+    db, _ = workspace
+    now = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    monkeypatch.setattr(core, "utc_now", lambda: now)
+    older = db.append_chat_message(chat_id, "user", "archived discussion")
+    db.append_chat_message(chat_id, "user", "project discussion")
+    db.append_chat_message(chat_id, "assistant", "review by Friday")
+    db.append_chat_message("other", "user", "another chat")
+    with db.connect() as conn:
+        conn.execute("UPDATE chat_messages SET created_at = ?", (now.isoformat(),))
+        conn.execute(
+            "UPDATE chat_messages SET created_at = ? WHERE id = ?",
+            ((now - timedelta(days=8)).isoformat(), older),
+        )
+
+    lookup = Mock(wraps=db.list_chat_messages_for_summary)
+    monkeypatch.setattr(db, "list_chat_messages_for_summary", lookup)
+    complete = AsyncMock(return_value=SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="周五前完成审阅。"))],
+    ))
+    messenger = Messenger()
+    service = AssistantService(db, settings, messenger, router=SimpleNamespace(complete=complete))
+    assert await service.handle_text_message(chat_id=chat_id, message_id="summary", text=text)
+    since = (now - timedelta(hours=hours)).isoformat() if hours is not None else None
+    lookup.assert_called_once_with(chat_id, limit=limit, since_iso=since)
+    complete.assert_awaited_once()
+    (messages,), options = complete.await_args
+    assert options["tier"] == "fast"
+    assert options["run_id"].startswith(f"summary-{channel}-")
+    assert "不编造" in messages[0]["content"]
+    transcript = messages[1]["content"]
+    assert transcript.index("project discussion") < transcript.index("review by Friday")
+    assert ("archived discussion" in transcript) is (hours is None)
+    assert "another chat" not in transcript
+    assert messenger.texts == [("summary", "周五前完成审阅。")]
+    assert len(db.list_recent_chat_messages(chat_id)) == 3
+
+
+async def test_summary_command_handles_usage_empty_rate_and_intercepts(workspace, settings):
+    db, _ = workspace
+    complete = AsyncMock()
+    messenger = Messenger()
+    service = AssistantService(db, settings, messenger, router=SimpleNamespace(complete=complete))
+    chat_id = "qq:group:room"
+
+    async def send(message_id, body, sender="member"):
+        return await service.handle_text_message(
+            chat_id=chat_id, message_id=message_id, text=body, sender_open_id=sender,
+        )
+
+    for message_id, arg in enumerate(("0", "-2", "abc", "6h 10", "3.5小时")):
+        assert await send(str(message_id), f"/summary {arg}")
+        assert messenger.texts[-1][1] == "用法：/summary [条数(5-150) | 小时数(如 6h / 12小时)]"
+
+    save_bot_controls(db, BotControlsPolicy(chat_rate_limit_per_hour=1))
+    assert await send("empty", "/summary", sender="another-member")
+    assert messenger.texts[-1][1] == "当前会话暂无可总结的最近聊天记录。"
+    for command in ("/summary", "/摘要", "/总结"):
+        assert await send(f"rate-{command}", command, sender="another-member")
+        assert "本小时对话次数已达上限" in messenger.texts[-1][1]
+
+    for index, policy in enumerate((
+        BotControlsPolicy(paused_channels=["qq"]),
+        BotControlsPolicy(qq_allowed_chats=["qq:group:other"]),
+        BotControlsPolicy(group_user_rules=[
+            GroupUserRule(channel="qq", group_id="room", user_id="member", muted=True),
+        ]),
+    )):
+        save_bot_controls(db, policy)
+        assert not await send(f"blocked-{index}", "/summary")
+    complete.assert_not_awaited()
+    assert db.list_recent_chat_messages(chat_id) == []
+
+
+@pytest.mark.parametrize("oversized_latest", [False, True])
+async def test_summary_tool_and_command_keep_the_newest_transcript_within_budget(
+    workspace, settings, oversized_latest,
+):
+    db, _ = workspace
+    chat_id = "oc_room"
+    db.append_chat_message(chat_id, "user", "older " * 2000)
+    newest = "新" * (13000 if oversized_latest else 200) + " latest"
+    db.append_chat_message(chat_id, "assistant", newest)
+    db.append_chat_message("another-room", "user", "another chat")
+    complete = AsyncMock(return_value=SimpleNamespace(choices=[]))
+    service = AssistantService(
+        db, settings, Messenger(), router=SimpleNamespace(complete=complete),
+    )
+    registry = ToolRegistry()
+    service._register_conversation_tools(registry, chat_id, "member", BotControlsPolicy(), Mock())
+    for invalid in ({"limit": 4}, {"hours": 169}, {"chat_id": "another-room"}):
+        assert not (await registry.call("summarize_recent_chat", invalid))["ok"]
+    result = await registry.call("summarize_recent_chat", {"limit": 5, "hours": 168})
+    assert result["ok"] and result["result"]["truncated"]
+    assert result["result"]["message_count"] == 1 and result["result"]["hours"] == 168
+    [row] = result["result"]["messages"]
+    assert set(row) == {"created_at", "role", "content"}
+    assert row["role"] == "assistant" and row["content"].endswith(" latest")
+    if not oversized_latest:
+        assert row["content"] == newest
+
+    assert await service.handle_text_message(chat_id=chat_id, message_id="summary", text="/summary")
+    transcript = complete.await_args.args[0][1]["content"]
+    assert len(transcript) <= 12000 and transcript.endswith(row["content"])
+    assert "older" not in transcript and "another chat" not in transcript
+    assert "summarize_recent_chat" in core.READ_ONLY_TOOLS
 
 
 async def test_assistant_pause_and_chat_allowlists_apply_to_all_message_entries(
@@ -405,7 +526,7 @@ async def test_group_user_web_and_watchlist_rules_gate_tools_and_commands(
     await text("admin", sender="uid-admin")
     gated_tools = {
         "web_search", "read_url", "github_repo_updates",
-        "create_watch_job", "list_watch_jobs", "manage_watch_job",
+        "create_watch_job", "list_watch_jobs", "manage_watch_job", "update_watch_job",
     }
     tools_by_turn = [
         {tool["function"]["name"] for tool in options["tools"]} for _, options in router.requests
@@ -862,7 +983,8 @@ async def test_plugins_register_tools_and_append_prompt_context(workspace, setti
     messages, options = model.requests[0]
     assert "Existing context\n\nPlugin context for chat and sender" in messages[0]["content"]
     assert [tool["function"]["name"] for tool in options["tools"]] == [
-        "clear_conversation_history", "get_bot_help", "extra_tool", "plugin_tool",
+        "clear_conversation_history", "get_bot_help", "summarize_recent_chat",
+        "extra_tool", "plugin_tool",
     ]
     assert calls == [("extra", "chat", "sender"), ("plugin", "chat", "sender")]
     assert json.loads(model.requests[1][0][-1]["content"]) == {"ok": True, "result": "tool result"}
