@@ -21,8 +21,12 @@ from xclaw.pipeline.export import LATEST_IMAGE_PREFIX, save_generated_artifact
 from xclaw.pipeline.watchlist import WatchScheduler, compute_next_run, format_local_time
 from xclaw.storage.db import Database
 from xclaw.storage.retrieval import RetrievalHit
-from xclaw.tools.registry import ToolRegistry
-from xclaw.tools.watchlist import register_watchlist_tools
+from xclaw.tools.registry import ToolError, ToolRegistry
+from xclaw.tools.watchlist import (
+    is_admin_watch_job,
+    manage_watch_job,
+    register_watchlist_tools,
+)
 from xclaw.tools.web import WebSearchHit, WebSearchResponse
 
 NOW = datetime(2026, 12, 3, 1, tzinfo=UTC)  # Thursday, 09:00 in Shanghai.
@@ -332,6 +336,95 @@ async def test_tools_validate_and_manage_chat_owned_jobs(workspace):
     ):
         result = await missing_chat.call(name, arguments)
         assert not result["ok"] and "chat_id" in result["error"]
+
+
+@pytest.mark.parametrize(
+    ("creator", "sender", "is_admin", "admin_ids", "error"),
+    [
+        ("admin", "member", False, (" admin ", ""), "该定时任务由管理员设置"),
+        (None, "member", False, ("admin",), "该定时任务由管理员设置"),
+        ("", "member", False, ("", " "), "你只能修改、删除或执行自己创建的定时任务"),
+        ("member", "other", False, ("admin",), "你只能修改、删除或执行自己创建的定时任务"),
+        ("member", "", False, ("admin",), "你只能修改、删除或执行自己创建的定时任务"),
+        ("member", " member ", False, ("admin",), None),
+        ("member", "member", False, (), None),
+        ("member", "admin", True, ("admin",), None),
+        ("admin", "admin", True, ("admin",), None),
+        (None, "admin", True, ("admin",), None),
+    ],
+)
+def test_manage_watch_job_checks_role_and_creator(
+    workspace, creator, sender, is_admin, admin_ids, error,
+):
+    db, _ = workspace
+    job = add_job(db, created_by=creator)
+    job_id = job["id"]
+    permissions = {"sender_open_id": sender, "is_admin": is_admin, "admin_ids": admin_ids}
+    for action, enabled in (("pause", 0), ("resume", 1), ("delete", None)):
+        if error:
+            with pytest.raises(ToolError, match=error):
+                manage_watch_job(db, "chat", job_id, action, **permissions)
+            assert db.get_watch_job(job_id) == job
+        else:
+            result = manage_watch_job(db, "chat", job_id, action, **permissions)
+            assert result["action"] == action
+            current = db.get_watch_job(job_id)
+            if action == "delete":
+                assert current is None
+            else:
+                assert current["enabled"] == enabled
+
+
+def test_admin_watch_job_handles_missing_and_whitespace_creator():
+    assert is_admin_watch_job({}, admin_ids=("admin",))
+    assert is_admin_watch_job({"created_by": " \t "}, admin_ids=("admin",))
+    assert is_admin_watch_job({"created_by": " admin "}, admin_ids=("  admin  ",))
+    assert not is_admin_watch_job({"created_by": None}, admin_ids=("", " "))
+
+
+@pytest.mark.parametrize(
+    ("sender", "is_admin", "admin_ids", "manageable"),
+    [
+        ("member", False, ("admin",), {"member"}),
+        ("other", False, ("admin",), {"other"}),
+        ("", False, ("admin",), set()),
+        ("admin", True, ("admin",), {"admin", "member", "other", None}),
+        ("member", False, (), {"member"}),
+    ],
+)
+async def test_watchlist_tools_report_and_enforce_job_permissions(
+    workspace, sender, is_admin, admin_ids, manageable,
+):
+    db, _ = workspace
+    creators = ("admin", "member", "other", None)
+    jobs = {creator: add_job(db, created_by=creator) for creator in creators}
+    add_job(db, chat_id="foreign", created_by=sender)
+    registry = ToolRegistry()
+    register_watchlist_tools(
+        registry, db=db, chat_id="chat",
+        sender_open_id=sender, is_admin=is_admin, admin_ids=admin_ids,
+    )
+    listed = await registry.call("list_watch_jobs", {})
+    assert listed["ok"]
+    permissions = {
+        job["id"]: (job["created_by_admin"], job["can_manage"]) for job in listed["result"]
+    }
+    assert permissions == {
+        job["id"]: (bool(admin_ids) and creator in {"admin", None}, creator in manageable)
+        for creator, job in jobs.items()
+    }
+    for creator, job in jobs.items():
+        result = await registry.call("manage_watch_job", {"job_id": job["id"], "action": "pause"})
+        assert result["ok"] is (creator in manageable)
+        stored = db.get_watch_job(job["id"])
+        if result["ok"]:
+            assert stored["enabled"] == 0
+        else:
+            expected_error = (
+                "仅限管理员" if admin_ids and creator in {"admin", None} else "自己创建的定时任务"
+            )
+            assert expected_error in result["error"]
+            assert stored == job
 
 
 @pytest.mark.parametrize(

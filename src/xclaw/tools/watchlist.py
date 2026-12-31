@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -44,6 +45,46 @@ def owned_watch_job(db: Database, chat_id: str | None, job_id: int) -> dict[str,
     if job is None or job["chat_id"] != owner:
         raise ToolError(f"当前会话中未找到任务 #{job_id}。")
     return job
+
+
+def is_admin_watch_job(job: dict[str, Any], *, admin_ids: Collection[str] = ()) -> bool:
+    admins = {item.strip() for item in admin_ids if item and item.strip()}
+    if not admins:
+        return False
+    creator = (job.get("created_by") or "").strip()
+    return not creator or creator in admins
+
+
+def can_manage_watch_job(
+    job: dict[str, Any],
+    *,
+    sender_open_id: str = "",
+    is_admin: bool = True,
+    admin_ids: Collection[str] = (),
+) -> bool:
+    if is_admin:
+        return True
+    if is_admin_watch_job(job, admin_ids=admin_ids):
+        return False
+    creator = (job.get("created_by") or "").strip()
+    sender = sender_open_id.strip()
+    return bool(creator and sender and sender == creator)
+
+
+def ensure_watch_job_permission(
+    job: dict[str, Any],
+    *,
+    sender_open_id: str = "",
+    is_admin: bool = True,
+    admin_ids: Collection[str] = (),
+) -> None:
+    if can_manage_watch_job(
+        job, sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+    ):
+        return
+    if is_admin_watch_job(job, admin_ids=admin_ids):
+        raise ToolError("该定时任务由管理员设置，仅限管理员修改、删除或手动执行。")
+    raise ToolError("你只能修改、删除或执行自己创建的定时任务。")
 
 
 def _job_summary(job: dict[str, Any]) -> dict[str, Any]:
@@ -89,9 +130,19 @@ def create_watch_job(
 
 
 def manage_watch_job(
-    db: Database, chat_id: str | None, job_id: int, action: JobAction
+    db: Database,
+    chat_id: str | None,
+    job_id: int,
+    action: JobAction,
+    *,
+    sender_open_id: str = "",
+    is_admin: bool = True,
+    admin_ids: Collection[str] = (),
 ) -> dict[str, Any]:
     job = owned_watch_job(db, chat_id, job_id)
+    ensure_watch_job_permission(
+        job, sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+    )
     owner = job["chat_id"]
     if action == "delete":
         updated = db.delete_watch_job(job_id, chat_id=owner)
@@ -122,6 +173,8 @@ def register_watchlist_tools(
     chat_id: str | None,
     default_timezone: str = DEFAULT_TIMEZONE,
     sender_open_id: str = "",
+    is_admin: bool = True,
+    admin_ids: Collection[str] = (),
 ) -> None:
     class CreateJobArguments(ToolArguments):
         kind: JobKind
@@ -147,12 +200,19 @@ def register_watchlist_tools(
                 "enabled": bool(job["enabled"]),
                 "timezone": job["timezone"],
                 "query_or_message": job["query_or_message"],
+                "created_by_admin": is_admin_watch_job(job, admin_ids=admin_ids),
+                "can_manage": can_manage_watch_job(
+                    job, sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+                ),
             }
             for job in jobs
         ]
 
     async def manage(args: ManageJobArguments) -> dict[str, Any]:
-        return await asyncio.to_thread(manage_watch_job, db, chat_id, args.job_id, args.action)
+        return await asyncio.to_thread(
+            manage_watch_job, db, chat_id, args.job_id, args.action,
+            sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+        )
 
     registry.register(
         "create_watch_job",
@@ -167,7 +227,9 @@ def register_watchlist_tools(
     )
     registry.register(
         "manage_watch_job",
-        "Pause, resume, or delete a scheduled job for this chat by ID.",
+        "Pause, resume, or delete a scheduled job for this chat by ID. "
+        "Non-admins can only manage their own jobs. Jobs created by admins or other "
+        "members cannot be modified or deleted by non-admins.",
         ManageJobArguments,
         manage,
     )

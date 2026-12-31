@@ -20,8 +20,14 @@ from typer.testing import CliRunner
 
 from xclaw import cli
 from xclaw.channels import core, feishu, onebot
-from xclaw.config import ONEBOT_DIGEST_CHAT_KEY, ONEBOT_REPLY_PREFIX_KEY, Settings
+from xclaw.config import (
+    ONEBOT_DIGEST_CHAT_KEY,
+    ONEBOT_REPLY_PREFIX_KEY,
+    PROFILE_OVERRIDE_KEY,
+    Settings,
+)
 from xclaw.llm.image_gen import GeneratedImage
+from xclaw.models import SourceConfig
 from xclaw.observability.controls import (
     BotControlsPolicy,
     GroupUserRule,
@@ -1454,6 +1460,171 @@ async def test_onebot_admin_private_group_job_commands_and_delivery(workspace, w
     )
     assert await service._service._watch_scheduler.tick(now=now) == 1
     assert not db.get_watch_job(scheduled["id"])["enabled"]
+
+
+@pytest.mark.parametrize("controls_apply_to_admins", [False, True])
+async def test_onebot_group_watch_jobs_require_admin_or_creator(
+    workspace, wire, monkeypatch, controls_apply_to_admins,
+):
+    db, settings, _ = workspace
+    settings.onebot_mode = "full"
+    admin, creator, other = 10001, 10002, 10003
+    group_id = 12345
+    chat_id = f"onebot:group:{group_id}"
+    settings.onebot_admin_user_ids = str(admin)
+    save_bot_controls(db, BotControlsPolicy(controls_apply_to_admins=controls_apply_to_admins))
+    messenger, socket = wire
+    scripted_replies = []
+    router = ScriptedRouter(scripted_replies)
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+    scheduler = service._service._watch_scheduler
+    execute = AsyncMock(wraps=scheduler.execute_job)
+    monkeypatch.setattr(scheduler, "execute_job", execute)
+    counter = 0
+
+    async def send(text, user, *, group=group_id):
+        nonlocal counter
+        counter += 1
+        body = f"[CQ:at,qq={BOT}] {text}" if group is not None else text
+        assert await service.handle_event(message(counter, body, user=user, group=group))
+        return replies(socket)[-1]
+
+    async def manage(job_id, action, user, refusal=""):
+        verb = {"pause": "暂停", "resume": "恢复", "delete": "删除"}[action]
+        scripted_replies.extend([
+            call_chunks(
+                "manage_watch_job", json.dumps({"job_id": job_id, "action": action}),
+                f"manage-{counter}",
+            ),
+            [choice({"content": refusal or f"已{verb}。"}, "stop")],
+        ])
+        reply = await send(f"请帮我{verb}任务 #{job_id}", user)
+        assert (refusal or f"已{verb}") in reply
+        messages, _ = router.requests[-1]
+        [result] = [json.loads(entry["content"]) for entry in messages if entry["role"] == "tool"]
+        assert result["ok"] is (not refusal)
+        if refusal:
+            assert result["error"] == refusal
+        else:
+            assert result["result"]["action"] == action
+        assert ("can_manage 为 false" in messages[0]["content"]) is (user != admin)
+
+    private_command = f"/groupjob remind {group_id} 09:00 管理员提醒"
+    assert "已创建" in await send(private_command, admin, group=None)
+    assert "已创建" in await send("/remind 10:00 群内管理员提醒", admin)
+    admin_jobs = db.list_watch_jobs(chat_id)
+    assert len(admin_jobs) == 2 and all(job["created_by"] == str(admin) for job in admin_jobs)
+    legacy = db.create_watch_job(
+        chat_id=chat_id, kind="reminder", title="旧提醒", query_or_message="旧提醒",
+        schedule_kind="daily", schedule_value="11:00", next_run_at=admin_jobs[0]["next_run_at"],
+        created_by=None,
+    )
+    assert "已创建" in await send("/remind 12:00 成员提醒", creator)
+    [member_job] = [job for job in db.list_watch_jobs(chat_id) if job["created_by"] == str(creator)]
+    listed = await send("/jobs", other)
+    assert listed.count("管理员任务") == 3 and "成员提醒" in listed
+
+    admin_refusal = "该定时任务由管理员设置，仅限管理员修改、删除或手动执行。"
+    member_refusal = "你只能修改、删除或执行自己创建的定时任务。"
+    for job in [*admin_jobs, legacy, member_job]:
+        job_id = job["id"]
+        refusal = member_refusal if job == member_job else admin_refusal
+        for command in ("/unjob", "/runjob"):
+            assert await send(f"{command} {job_id}", other) == refusal
+            assert db.get_watch_job(job_id) == job
+        for action in ("pause", "resume", "delete"):
+            await manage(job_id, action, other, refusal)
+            assert db.get_watch_job(job_id) == job
+    await service.drain()
+    execute.assert_not_awaited()
+
+    async def pause_resume_run(job, user):
+        job_id = job["id"]
+        await manage(job_id, "pause", user)
+        assert db.get_watch_job(job_id)["enabled"] == 0
+        await manage(job_id, "resume", user)
+        assert db.get_watch_job(job_id)["enabled"] == 1
+        assert f"正在执行任务 #{job_id}" in await send(f"/runjob {job_id}", user)
+        await service.drain()
+        assert execute.await_args.args[0]["id"] == job_id
+
+    await pause_resume_run(member_job, creator)
+    await pause_resume_run(member_job, admin)
+    await pause_resume_run(admin_jobs[0], admin)
+    await pause_resume_run(legacy, admin)
+    assert "已删除" in await send(f"/unjob {member_job['id']}", creator)
+    assert "已删除" in await send(f"/unjob {admin_jobs[0]['id']}", admin)
+    await manage(admin_jobs[1]["id"], "delete", admin)
+    await manage(legacy["id"], "delete", admin)
+    assert not db.list_watch_jobs(chat_id, include_disabled=True)
+
+
+@pytest.mark.parametrize("mode", ["casual", "full"])
+async def test_onebot_group_member_cannot_change_admin_settings_or_personal_data(
+    workspace, wire, mode,
+):
+    db, settings, _ = workspace
+    settings.onebot_mode = mode
+    settings.onebot_admin_user_ids = "10001"
+    admin, member, group = "10001", "10002", "12345"
+    policy = BotControlsPolicy(group_user_rules=[GroupUserRule(group_id=group, user_id=member)])
+    save_bot_controls(db, policy)
+    admin_settings = {
+        ONEBOT_DIGEST_CHAT_KEY: "onebot:group:12346",
+        ONEBOT_REPLY_PREFIX_KEY: "固定前缀",
+        PROFILE_OVERRIDE_KEY: "固定画像",
+    }
+    for key, value in admin_settings.items():
+        db.set_app_setting(key, value)
+    settings.sources_config = settings.data_dir / "sources.yaml"
+    settings.sources_config.write_text("sources: []\n", encoding="utf-8")
+    source = SourceConfig(id="test-source", name="Test", type="rss")
+    db.upsert_custom_source(source)
+    db.set_source_enabled(source, True)
+    db.set_qq_group_member_name(f"onebot:{group}", admin, "管理员昵称")
+    memory = db.add_user_memory(admin, "测试长期记忆")
+    messenger, socket = wire
+    router = ScriptedRouter([
+        call_chunks("manage_sources", '{"action":"disable","source_id":"test-source"}', "source"),
+        call_chunks("forget_fact", json.dumps({"memory_id": memory["id"]}), "memory"),
+        [choice({"content": "收到。"}, "stop")],
+    ] if mode == "full" else [[choice({"content": "收到。"}, "stop")]])
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    commands = [
+        ("/prefix 改前缀", group), ("/prefix clear", group), ("/profile 改画像", group),
+        ("/sources reset test-source", group), ("/sources remove test-source", group),
+        ("/bind", group), ("/unbind", group), (f"/memory del {memory['id']}", group),
+        (f"/grouprule del {group} {member}", group), (f"/grouprule del {group} {member}", None),
+        ("叫我 管理员昵称", group), ("请关闭信源并删除那条长期记忆", group),
+    ]
+    for index, (command, target) in enumerate(commands, 1):
+        body = f"[CQ:at,qq={BOT}] {command}" if target else command
+        assert await service.handle_event(
+            message(index, body, user=int(member), group=int(target) if target else None),
+        )
+    assert "收到" in replies(socket)[-1]
+    assert all(db.get_app_setting(key) == value for key, value in admin_settings.items())
+    assert db.get_source_enabled_overrides() == {"test-source": True}
+    assert db.list_custom_sources() == [source]
+    assert load_bot_controls(db) == policy
+    assert db.get_qq_group_member_name(f"onebot:{group}", admin) == "管理员昵称"
+    assert not db.get_qq_group_member_name(f"onebot:{group}", member)
+    assert db.list_user_memories(admin) == [memory]
+    messages, options = router.requests[-1]
+    tool_names = {tool["function"]["name"] for tool in options["tools"]}
+    assert not tool_names & {
+        "manage_onebot_group_jobs", "manage_onebot_group_rules", "update_profile",
+        "add_custom_source", "remove_custom_source",
+    }
+    if mode == "full":
+        source_result, memory_result = [
+            json.loads(entry["content"]) for entry in messages if entry["role"] == "tool"
+        ]
+        assert not source_result["ok"]
+        assert memory_result["ok"] and not memory_result["result"]["deleted"]
+    else:
+        assert not tool_names & {"manage_sources", "manage_watch_job", "forget_fact"}
 
 
 @pytest.mark.parametrize("mode", ["casual", "full"])

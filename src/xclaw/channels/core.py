@@ -116,6 +116,8 @@ from xclaw.tools.watchlist import (
     MAX_JOB_ID,
     ScheduleKind,
     create_watch_job,
+    ensure_watch_job_permission,
+    is_admin_watch_job,
     manage_watch_job,
     owned_watch_job,
     register_watchlist_tools,
@@ -583,7 +585,9 @@ def build_help_card() -> dict[str, Any]:
     return _markdown_card("🦞 Xclaw 使用帮助", _DEFAULT_HELP_TEXT)
 
 
-def build_jobs_list_card(jobs: list[dict[str, Any]]) -> dict[str, Any]:
+def build_jobs_list_card(
+    jobs: list[dict[str, Any]], *, admin_ids: Collection[str] = (),
+) -> dict[str, Any]:
     card = _markdown_card("定时提醒与主题关注", "当前会话的任务" if jobs else "当前会话暂无任务。")
     for job in jobs:
         label = "提醒" if job["kind"] == "reminder" else "主题关注"
@@ -597,6 +601,8 @@ def build_jobs_list_card(jobs: list[dict[str, Any]]) -> dict[str, Any]:
             status = f"启用 · 下次 {next_run}"
         else:
             status = "已完成" if schedule_kind == "once" and job["last_run_at"] else "已暂停"
+        if is_admin_watch_job(job, admin_ids=admin_ids):
+            status += " · 管理员任务"
         card["elements"].extend(
             [
                 {"tag": "hr"},
@@ -1110,18 +1116,19 @@ class AssistantService:
         await asyncio.to_thread(self._messenger.reply_card, message_id, self._prepare_card(card))
         self._record_reply()
 
+    def _effective_admin_open_ids(self) -> frozenset[str]:
+        return (
+            self._admin_open_ids
+            if self._admin_open_ids is not None else self._settings.admin_open_id_set
+        )
+
     def _is_admin(self, open_id: str) -> bool:
-        allowed = self._admin_open_ids
-        if allowed is None:
-            allowed = self._settings.admin_open_id_set
+        allowed = self._effective_admin_open_ids()
         return not allowed or open_id.strip() in allowed
 
     def _is_configured_admin(self, open_id: str) -> bool:
         """Identify administrators explicitly configured for this channel."""
-        allowed = self._admin_open_ids
-        if allowed is None:
-            allowed = self._settings.admin_open_id_set
-        return open_id.strip() in allowed
+        return open_id.strip() in self._effective_admin_open_ids()
 
     def _is_controls_exempt(self, open_id: str, policy: BotControlsPolicy) -> bool:
         return not policy.controls_apply_to_admins and self._is_configured_admin(open_id)
@@ -1738,9 +1745,11 @@ class AssistantService:
         if not chat_id:
             await self._send_text(message_id, "缺少会话 chat_id，无法管理任务。")
             return
+        is_admin = self._is_admin(sender_open_id)
+        admin_ids = self._effective_admin_open_ids()
         if cmd == "/jobs":
             jobs = await asyncio.to_thread(self._db.list_watch_jobs, chat_id, include_disabled=True)
-            await self._send_reply_card(message_id, build_jobs_list_card(jobs))
+            await self._send_reply_card(message_id, build_jobs_list_card(jobs, admin_ids=admin_ids))
             return
 
         try:
@@ -1766,10 +1775,16 @@ class AssistantService:
             else:
                 job_id = _parse_job_id(argument)
                 if cmd == "/unjob":
-                    await asyncio.to_thread(manage_watch_job, self._db, chat_id, job_id, "delete")
+                    await asyncio.to_thread(
+                        manage_watch_job, self._db, chat_id, job_id, "delete",
+                        sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+                    )
                     reply = f"已删除任务 #{job_id}。"
                 else:
                     job = await asyncio.to_thread(owned_watch_job, self._db, chat_id, job_id)
+                    ensure_watch_job_permission(
+                        job, sender_open_id=sender_open_id, is_admin=is_admin, admin_ids=admin_ids,
+                    )
                     await self._send_text(message_id, f"正在执行任务 #{job_id}，完成后将推送结果。")
                     self._schedule(self._push_watch_job(job, message_id=message_id))
                     return
@@ -2683,6 +2698,7 @@ class AssistantService:
                 if watchlist_allowed:
                     register_watchlist_tools(
                         registry, db=self._db, chat_id=chat_id, sender_open_id=sender_open_id,
+                        is_admin=is_admin, admin_ids=self._effective_admin_open_ids(),
                     )
                 media_allowed = self._is_media_allowed(chat_id, sender_open_id, policy)
                 on_send_image = (
@@ -2740,6 +2756,11 @@ class AssistantService:
                         "remove_custom_source 添加或移除自定义信源。"
                         "用 update_profile 更新兴趣画像。"
                     )
+                if watchlist_allowed and not is_admin:
+                    prompt += (
+                        "\n定时任务中 can_manage 为 false（管理员或他人创建的任务）"
+                        "禁止修改、暂停、恢复或删除，用户要求操作时直接拒绝。"
+                    )
                 if memory_scope:
                     prompt += (
                         "\n用户明确要求记住或忘记个人事实、背景或偏好时，用 remember_fact 或 "
@@ -2788,7 +2809,9 @@ class AssistantService:
         """Acknowledge card actions and schedule work that needs a model."""
         action = str(action_value.get("action") or "").strip()
         if action in {"pause_job", "delete_job", "run_job"}:
-            return self._handle_watch_action(action, action_value.get("job_id"), chat_id, event_id)
+            return self._handle_watch_action(
+                action, action_value.get("job_id"), chat_id, open_id, event_id,
+            )
         doc_id = str(action_value.get("doc_id") or "").strip()
         if action not in {"like", "dislike", "deep_dive"}:
             return CardToast("warning", "不支持的卡片操作。")
@@ -2829,19 +2852,25 @@ class AssistantService:
         return CardToast("info", f"正在深挖 {doc_id}，稍后发送到当前对话...")
 
     def _handle_watch_action(
-        self, action: str, value: Any, chat_id: str, event_id: str
+        self, action: str, value: Any, chat_id: str, open_id: str, event_id: str,
     ) -> CardToast:
         try:
             job_id = _parse_job_id(value)
+            is_admin = self._is_admin(open_id)
+            admin_ids = self._effective_admin_open_ids()
             if action == "run_job":
                 job = owned_watch_job(self._db, chat_id, job_id)
+                ensure_watch_job_permission(
+                    job, sender_open_id=open_id, is_admin=is_admin, admin_ids=admin_ids,
+                )
                 asyncio.get_running_loop()
                 if event_id and self._mark_seen(f"card:{event_id}"):
                     return CardToast("info", f"已接收任务 #{job_id} 的执行请求。")
                 self._schedule(self._push_watch_job(job))
                 return CardToast("info", f"正在执行任务 #{job_id}，完成后将推送结果。")
             manage_watch_job(
-                self._db, chat_id, job_id, "pause" if action == "pause_job" else "delete"
+                self._db, chat_id, job_id, "pause" if action == "pause_job" else "delete",
+                sender_open_id=open_id, is_admin=is_admin, admin_ids=admin_ids,
             )
         except ToolError as error:
             return CardToast("warning", str(error))

@@ -2012,6 +2012,45 @@ async def test_watch_card_actions_validate_ownership_and_deduplicate_run(workspa
     assert db.get_watch_job(job["id"]) is None
 
 
+async def test_watch_card_actions_require_admin_or_creator(workspace, monkeypatch):
+    db, settings, _ = workspace
+    settings.feishu_admin_open_ids = "admin"
+    service = FeishuBotService(db, settings, Messenger())
+    execute = AsyncMock(return_value={"elements": []})
+    monkeypatch.setattr(service._watch_scheduler, "execute_job", execute)
+
+    for creator, actor, error in (
+        ("admin", "member", "仅限管理员"),
+        (None, "", "仅限管理员"),
+        ("owner", "member", "自己创建的定时任务"),
+    ):
+        job = db.create_watch_job(
+            chat_id="group", kind="reminder", title="Reminder", query_or_message="Reminder",
+            schedule_kind="daily", schedule_value="09:00",
+            next_run_at="2099-01-01T01:00:00+00:00", created_by=creator,
+        )
+        for action in ("run_job", "pause_job", "delete_job"):
+            toast = service.handle_card_action(
+                {"action": action, "job_id": job["id"]}, chat_id="group", open_id=actor,
+            )
+            assert toast.toast_type == "warning" and error in toast.content
+            assert db.get_watch_job(job["id"]) == job
+        execute.assert_not_awaited()
+        assert not service._background_tasks
+
+    for actor in ("owner", "admin"):
+        toast = service.handle_card_action(
+            {"action": "run_job", "job_id": job["id"]}, chat_id="group", open_id=actor,
+        )
+        assert toast.toast_type == "info"
+        await service.drain()
+    assert execute.await_count == 2
+    toast = service.handle_card_action(
+        {"action": "delete_job", "job_id": job["id"]}, chat_id="group", open_id="owner",
+    )
+    assert toast.toast_type == "success" and db.get_watch_job(job["id"]) is None
+
+
 async def test_agent_creates_natural_language_jobs_with_local_time(workspace):
     db, settings, _ = workspace
     now = datetime.now(resolve_timezone(DEFAULT_TIMEZONE))
