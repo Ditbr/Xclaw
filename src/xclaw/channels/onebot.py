@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import shlex
 import signal
@@ -114,6 +115,14 @@ _MAX_FRAME_BYTES = 4 * ((_MAX_DOWNLOAD_BYTES + 2) // 3) + 65536
 _MAX_EVENT_TASKS = 128
 _MAX_NOWAIT_ACTIONS = 128
 _POKE_COOLDOWN_LIMIT = 512
+_POKE_SPECIAL_REPLY = "你戳滚木呢"
+_POKE_SPECIAL_PROBABILITY = 1 / 3
+_POKE_REPLY_MAX_LENGTH = 48
+_POKE_REPLY_TIMEOUT = 10.0
+_POKE_REPLY_SYSTEM_PROMPT = (
+    "刚刚有人在 QQ 上戳了你一下。用活泼俏皮的中文口语回一句，大约六到二十四个字。"
+    "只输出回复正文，不要引号、换行、Markdown、数字或 QQ 号。每次换个说法。"
+)
 _POKE_REPLIES = (
     "在呢，怎么啦？",
     "戳到啦，我在这儿！",
@@ -1307,7 +1316,6 @@ class OneBotService:
         )
         self._active_messages: set[str] = set()
         self._poke_times: OrderedDict[tuple[str, str], float] = OrderedDict()
-        self._poke_reply_index = 0
         for plugin in self._plugins:
             try:
                 if hook := getattr(plugin, "init_storage", None):
@@ -2078,17 +2086,47 @@ class OneBotService:
         if not self._reserve_poke(chat_id, poker_id):
             return False
 
-        reply = _POKE_REPLIES[self._poke_reply_index]
-        self._poke_reply_index = (self._poke_reply_index + 1) % len(_POKE_REPLIES)
         try:
             await self._messenger.send_poke(poker_id, group_id=group_id)
         except OneBotActionError:
             logger.warning("Could not send OneBot poke back")
+        reply = await self._generate_poke_reply(group_id=group_id)
         try:
             await self._messenger.send_plain_text(chat_id, reply)
         except OneBotActionError:
             logger.warning("Could not send OneBot poke text reply")
         return True
+
+    async def _generate_poke_reply(self, *, group_id: int | None) -> str:
+        if random.random() < _POKE_SPECIAL_PROBABILITY:
+            return _POKE_SPECIAL_REPLY
+
+        context = "有人在群聊里戳了你。" if group_id is not None else "有人在私聊里戳了你。"
+        try:
+            async with self._service._chat_semaphore, self._service._model_router() as router:
+                result = await asyncio.wait_for(
+                    router.complete(
+                        [
+                            {"role": "system", "content": _POKE_REPLY_SYSTEM_PROMPT},
+                            {"role": "user", "content": context},
+                        ],
+                        tier="fast",
+                        run_id=f"poke-onebot-{uuid4().hex[:8]}",
+                        temperature=1.0,
+                        max_tokens=64,
+                    ),
+                    timeout=_POKE_REPLY_TIMEOUT,
+                )
+        except Exception as error:
+            logger.debug("Could not generate OneBot poke reply (%s)", type(error).__name__)
+        else:
+            content = (result.choices[0].message.content or "") if result.choices else ""
+            line = next((line.strip() for line in content.splitlines() if line.strip()), "")
+            reply = " ".join(line.strip("\"'“”「」『』").split())
+            if reply:
+                return reply[:_POKE_REPLY_MAX_LENGTH].rstrip()
+            logger.debug("OneBot poke reply generation returned an empty reply")
+        return random.choice(_POKE_REPLIES)
 
     def _behavior_for_policy(self, policy: BotControlsPolicy) -> AssistantBehavior:
         if (policy.onebot_mode_override or self._settings.onebot_mode) == "casual":

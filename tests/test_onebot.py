@@ -1988,29 +1988,102 @@ async def test_bot_offline_notice_updates_runtime_and_pushplus_on_open_websocket
     assert tracker.offline_since is None
 
 
-async def test_poke_notice_replies_in_group_and_private_and_rotates_text(workspace, wire):
+@pytest.mark.parametrize("roll", [0.1, 0.33])
+async def test_poke_notice_special_reply_skips_model(workspace, wire, monkeypatch, roll):
     db, settings, _ = workspace
     messenger, socket = wire
-    router = ScriptedRouter([])
+    monkeypatch.setattr(onebot.random, "random", lambda: roll)
+    router = SimpleNamespace(complete=AsyncMock())
     service = onebot.OneBotService(db, settings, messenger, router=router)
 
-    assert await service.handle_event(poke_notice(group=GROUP))
-    private_notice = poke_notice()
-    del private_notice["self_id"]
-    assert await service.handle_event(private_notice)
-    group_text, private_text = replies(socket)
-    assert group_text != private_text
-    for reply in (group_text, private_text):
-        assert 0 < len(reply) < 30
-        assert any("\u4e00" <= character <= "\u9fff" for character in reply)
-        assert not any(character.isdecimal() for character in reply)
+    assert await service.handle_event(poke_notice())
     assert socket.requests == [
-        ("group_poke", {"group_id": str(GROUP), "user_id": str(USER)}),
-        ("send_group_msg", {"group_id": GROUP, "message": [segment("text", text=group_text)]}),
         ("friend_poke", {"user_id": str(USER)}),
-        ("send_private_msg", {"user_id": USER, "message": [segment("text", text=private_text)]}),
+        ("send_private_msg", {"user_id": USER, "message": [segment("text", text="你戳滚木呢")]}),
     ]
-    assert not router.requests
+    router.complete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("group", "roll", "content", "expected"),
+    [
+        (GROUP, 1 / 3, " \n  “戳到啦，\t 我在呢！”  \n多余的一行", "戳到啦， 我在呢！"),
+        (None, 0.5, "\n『嘿，抓到你啦！』\n多余的一行", "嘿，抓到你啦！"),
+        (None, 0.5, "'" + "戳" * 60 + "'", "戳" * 48),
+    ],
+    ids=["group-at-boundary", "private", "length-cap"],
+)
+async def test_poke_notice_uses_generated_reply(
+    workspace, wire, monkeypatch, group, roll, content, expected,
+):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    monkeypatch.setattr(onebot.random, "random", lambda: roll)
+
+    event = poke_notice(group=group)
+    if group is None:
+        poke = ("friend_poke", {"user_id": str(USER)})
+        send = ("send_private_msg", {"user_id": USER, "message": [segment("text", text=expected)]})
+        context = "私聊"
+        messenger.observe_self_id(event.pop("self_id"))
+    else:
+        poke = ("group_poke", {"group_id": str(group), "user_id": str(USER)})
+        send = ("send_group_msg", {"group_id": group, "message": [segment("text", text=expected)]})
+        context = "群聊"
+
+    async def complete(*_args, **_options):
+        assert socket.requests == [poke]
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    router = SimpleNamespace(complete=AsyncMock(side_effect=complete))
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event(event)
+    assert socket.requests == [poke, send]
+    router.complete.assert_awaited_once()
+    (messages,), options = router.complete.await_args
+    assert [message["role"] for message in messages] == ["system", "user"]
+    assert context in messages[1]["content"]
+    assert options.pop("run_id").startswith("poke-onebot-")
+    assert options == {"tier": "fast", "temperature": 1.0, "max_tokens": 64}
+
+
+@pytest.mark.parametrize("outcome", ["provider-error", "timeout", "blank", "none", "no-choices"])
+async def test_poke_notice_falls_back_when_generation_fails(
+    workspace, wire, monkeypatch, caplog, outcome,
+):
+    db, settings, _ = workspace
+    messenger, socket = wire
+    monkeypatch.setattr(onebot.random, "random", lambda: 0.5)
+    fallback = Mock(return_value=onebot._POKE_REPLIES[-1])
+    monkeypatch.setattr(onebot.random, "choice", fallback)
+    caplog.set_level("DEBUG", logger=onebot.__name__)
+
+    async def complete(*_args, **_options):
+        if outcome == "provider-error":
+            raise RuntimeError("provider unavailable")
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        if outcome == "no-choices":
+            return SimpleNamespace(choices=[])
+        content = " \n 「 」 \n " if outcome == "blank" else None
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    if outcome == "timeout":
+        monkeypatch.setattr(onebot, "_POKE_REPLY_TIMEOUT", 0.01)
+    router = SimpleNamespace(complete=AsyncMock(side_effect=complete))
+    service = onebot.OneBotService(db, settings, messenger, router=router)
+
+    assert await service.handle_event(poke_notice())
+    assert [action for action, _ in socket.requests] == ["friend_poke", "send_private_msg"]
+    assert replies(socket) == [fallback.return_value]
+    router.complete.assert_awaited_once()
+    fallback.assert_called_once_with(onebot._POKE_REPLIES)
+    levels = [
+        record.levelname for record in caplog.records
+        if record.name == onebot.__name__ and "poke reply" in record.getMessage()
+    ]
+    assert levels == ["DEBUG"]
 
 
 async def test_poke_notice_ignores_other_targets_self_pokes_and_disabled_replies(workspace, wire):
@@ -2061,9 +2134,10 @@ async def test_poke_notice_obeys_bot_controls(workspace, wire, group, block):
     assert not socket.requests
 
 
-async def test_poke_notice_respects_admin_exemptions(workspace, wire):
+async def test_poke_notice_respects_admin_exemptions(workspace, wire, monkeypatch):
     db, settings, _ = workspace
     messenger, socket = wire
+    monkeypatch.setattr(onebot.random, "random", lambda: 0.1)
     admin = USER * 10
     settings.onebot_admin_user_ids = str(admin)
     settings.onebot_allowed_users = str(admin + 1)
@@ -2081,9 +2155,10 @@ async def test_poke_notice_respects_admin_exemptions(workspace, wire):
     assert socket.requests[0] == ("friend_poke", {"user_id": str(admin)})
 
 
-async def test_poke_notice_sends_text_if_poke_back_fails(workspace, wire, caplog):
+async def test_poke_notice_sends_text_if_poke_back_fails(workspace, wire, caplog, monkeypatch):
     db, settings, _ = workspace
     messenger, socket = wire
+    monkeypatch.setattr(onebot.random, "random", lambda: 0.1)
     socket.failed_actions.add("friend_poke")
     service = onebot.OneBotService(db, settings, messenger)
 
@@ -2098,6 +2173,7 @@ async def test_passive_and_active_pokes_share_cooldown(workspace, wire, monkeypa
     settings.onebot_poke_cooldown_seconds = 15.0
     clock = Mock(return_value=0.0)
     monkeypatch.setattr(onebot, "monotonic", clock)
+    monkeypatch.setattr(onebot.random, "random", lambda: 0.1)
     service = onebot.OneBotService(db, settings, messenger)
     group = ToolRegistry()
     service._register_tools(group, f"onebot:group:{GROUP}", str(USER))
