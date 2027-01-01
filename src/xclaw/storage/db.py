@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from math import fsum, hypot, isfinite
 from pathlib import Path
 from typing import Any, Literal, TypedDict
+from uuid import uuid4
 
 from xclaw.models import (
     MANUAL_SOURCE_ID,
@@ -99,6 +100,34 @@ _ONEBOT_REQUEST_FIELDS = (
     "id, request_type, sub_type, user_id, nickname, group_id, comment, flag, "
     "status, remark, handled_by, created_at, handled_at"
 )
+_ONEBOT_HOLIDAYS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS onebot_holiday_dispatches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK(target_kind IN ('group', 'private')),
+    target_id TEXT NOT NULL,
+    holiday_key TEXT NOT NULL,
+    holiday_name TEXT NOT NULL,
+    holiday_date TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('sent', 'failed', 'skipped')),
+    attempt_count INTEGER NOT NULL DEFAULT 1,
+    message_preview TEXT NOT NULL DEFAULT '',
+    error_summary TEXT NOT NULL DEFAULT '',
+    dispatched_at TEXT NOT NULL,
+    UNIQUE(chat_id, holiday_key, holiday_date)
+);
+CREATE INDEX IF NOT EXISTS idx_onebot_holiday_dispatches_date
+    ON onebot_holiday_dispatches(holiday_date DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS onebot_holiday_dispatch_claims (
+    chat_id TEXT NOT NULL,
+    holiday_key TEXT NOT NULL,
+    holiday_date TEXT NOT NULL,
+    token TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY(chat_id, holiday_key, holiday_date)
+);
+"""
 OneBotRequestStatus = Literal["pending", "approved", "rejected"]
 PendingReplyStatus = Literal[
     "pending", "processing", "delivered", "superseded", "expired", "cancelled", "failed"
@@ -317,7 +346,7 @@ CREATE TABLE IF NOT EXISTS user_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_user_memories_scope ON user_memories(scope_key, id DESC);
 
-""" + _APP_SETTINGS_SCHEMA + _ONEBOT_REQUESTS_SCHEMA + """
+""" + _APP_SETTINGS_SCHEMA + _ONEBOT_REQUESTS_SCHEMA + _ONEBOT_HOLIDAYS_SCHEMA + """
 
 CREATE TABLE IF NOT EXISTS pending_replies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2428,6 +2457,104 @@ class Database:
                 """UPDATE onebot_requests SET claim_token = NULL, claim_until = NULL
                    WHERE id = ? AND claim_token = ?""",
                 (request_id, token),
+            )
+
+    def ensure_holiday_dispatch_schema(self) -> None:
+        """Initialize holiday storage on Dashboard writes against an older workspace."""
+        with self.connect() as conn:
+            conn.executescript(_ONEBOT_HOLIDAYS_SCHEMA)
+
+    def get_holiday_dispatch(
+        self, chat_id: str, holiday_key: str, holiday_date: str,
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """SELECT * FROM onebot_holiday_dispatches
+                   WHERE chat_id = ? AND holiday_key = ? AND holiday_date = ?""",
+                (chat_id, holiday_key, holiday_date),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_holiday_dispatch(
+        self, chat_id: str, target_kind: str, target_id: str, holiday_key: str,
+        holiday_name: str, holiday_date: str, status: str, *, message_preview: str = "",
+        error_summary: str = "", dispatched_at: str | None = None,
+    ) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                """INSERT INTO onebot_holiday_dispatches (
+                       chat_id, target_kind, target_id, holiday_key, holiday_name, holiday_date,
+                       status, message_preview, error_summary, dispatched_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(chat_id, holiday_key, holiday_date) DO UPDATE SET
+                       holiday_name = excluded.holiday_name, status = excluded.status,
+                       attempt_count = onebot_holiday_dispatches.attempt_count + 1,
+                       message_preview = excluded.message_preview,
+                       error_summary = excluded.error_summary,
+                       dispatched_at = excluded.dispatched_at
+                   WHERE onebot_holiday_dispatches.status != 'sent' OR excluded.status = 'sent'
+                   RETURNING *""",
+                (chat_id, target_kind, target_id, holiday_key, holiday_name, holiday_date, status,
+                 message_preview[:200], error_summary[:240],
+                 dispatched_at or _iso(datetime.now(UTC))),
+            ).fetchone()
+            if row is None:
+                # A later manual failure must not make a delivered greeting eligible for retry.
+                row = conn.execute(
+                    """UPDATE onebot_holiday_dispatches SET attempt_count = attempt_count + 1
+                       WHERE chat_id = ? AND holiday_key = ? AND holiday_date = ?
+                       RETURNING *""",
+                    (chat_id, holiday_key, holiday_date),
+                ).fetchone()
+        return dict(row)
+
+    def list_holiday_dispatches(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM onebot_holiday_dispatches ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            except sqlite3.OperationalError as error:
+                if str(error) != "no such table: onebot_holiday_dispatches":
+                    raise
+                return []
+        return [dict(row) for row in rows]
+
+    def claim_holiday_dispatch(
+        self, chat_id: str, holiday_key: str, holiday_date: str, *, now: datetime,
+    ) -> str | None:
+        """Claim one scheduled delivery atomically across OneBot processes."""
+        token = uuid4().hex
+        key = (chat_id, holiday_key, holiday_date)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM onebot_holiday_dispatch_claims WHERE expires_at <= ?", (_iso(now),),
+            )
+            result = conn.execute(
+                """INSERT INTO onebot_holiday_dispatch_claims
+                       (chat_id, holiday_key, holiday_date, token, expires_at)
+                   SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                       SELECT 1 FROM onebot_holiday_dispatches
+                       WHERE chat_id = ? AND holiday_key = ? AND holiday_date = ?
+                         AND (status != 'failed' OR attempt_count >= 3
+                              OR julianday(dispatched_at) > julianday(?))
+                   )
+                   ON CONFLICT(chat_id, holiday_key, holiday_date) DO NOTHING""",
+                (*key, token, _iso(now + timedelta(minutes=5)), *key,
+                 _iso(now - timedelta(minutes=5))),
+            )
+        return token if result.rowcount == 1 else None
+
+    def release_holiday_dispatch(
+        self, chat_id: str, holiday_key: str, holiday_date: str, token: str,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """DELETE FROM onebot_holiday_dispatch_claims
+                   WHERE chat_id = ? AND holiday_key = ? AND holiday_date = ? AND token = ?""",
+                (chat_id, holiday_key, holiday_date, token),
             )
 
     def get_app_setting(self, key: str) -> str | None:

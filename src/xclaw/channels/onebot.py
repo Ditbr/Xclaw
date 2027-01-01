@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from xclaw.channels.core import (
     _IMAGE_EDIT_COMMANDS,
@@ -39,6 +39,22 @@ from xclaw.channels.core import (
 )
 from xclaw.channels.feishu import _CHAT_MATH_PROMPT, FeishuBotService
 from xclaw.channels.math_format import MENTION_PLACEHOLDER_RE
+from xclaw.channels.onebot_holidays import (
+    CustomHoliday,
+    HolidayStyle,
+    HolidayTarget,
+    OneBotHolidayPolicy,
+    OneBotHolidayScheduler,
+    TargetKind,
+    enabled_holidays,
+    find_holiday,
+    generate_holiday_greeting,
+    holiday_today,
+    holidays_between,
+    load_holiday_policy,
+    record_holiday_delivery,
+    update_holiday_policy,
+)
 from xclaw.channels.onebot_plugins import OneBotPlugin, OneBotPluginContext, load_onebot_plugins
 from xclaw.channels.onebot_requests import (
     OneBotRequestError,
@@ -177,9 +193,13 @@ _ONEBOT_CASUAL_HELP = (
 )
 _GROUP_RULE_COMMANDS = {"/grouprule", "/grule"}
 _GROUP_JOB_COMMANDS = {"/groupjob", "/gjob"}
+_HOLIDAY_COMMANDS = {"/holiday", "/节日"}
 _REQUEST_COMMANDS = {"/friend", "/req"}
 _CACHE_COMMAND = "/cleancache"
-_ADMIN_COMMANDS = _GROUP_RULE_COMMANDS | _GROUP_JOB_COMMANDS | _REQUEST_COMMANDS | {_CACHE_COMMAND}
+_ADMIN_COMMANDS = (
+    _GROUP_RULE_COMMANDS | _GROUP_JOB_COMMANDS | _HOLIDAY_COMMANDS | _REQUEST_COMMANDS
+    | {_CACHE_COMMAND}
+)
 _REQUEST_HELP = (
     "/friend list 查看待处理申请\n"
     "/friend doubt 同步并查看可疑好友申请\n"
@@ -282,8 +302,20 @@ _GROUP_JOB_HELP = (
     "remind/watch <群号> <HH:MM | MON HH:MM | 1–31 HH:MM | LAST HH:MM | "
     "YYYY-MM-DDTHH:MM> <内容>\n"
     "edit <群号> <任务ID> <新时间> <新内容>\n"
-    "pause/resume/delete/run <群号> <任务ID>"
+    "pause/resume/delete/run <群号> <任务ID>\n"
+    "/holiday 管理节日祝福"
 )
+_HOLIDAY_HELP = (
+    "/holiday status | enable | disable | next [天数] | list\n"
+    "/holiday add <group|private> <ID> [HH:MM] [lively|warm|brief]\n"
+    "/holiday remove <group|private> <ID>\n"
+    "/holiday custom add <id> <名称> <solar|lunar> <MM-DD> [提示]\n"
+    "/holiday custom del <id>\n"
+    "/holiday preview <key或名称> [group|private] [lively|warm|brief]\n"
+    "/holiday send <group|private> <ID> <key或名称> [lively|warm|brief]"
+)
+_HOLIDAY_STYLE = TypeAdapter(HolidayStyle)
+_HOLIDAY_TARGET_KIND = TypeAdapter(TargetKind)
 
 
 def _rule_updates(tokens: list[str]) -> dict[str, Any]:
@@ -2455,6 +2487,166 @@ class OneBotService:
         if (reporter := self._service._reporter) is not None:
             reporter.record_message_received()
 
+    async def _holiday_command(self, argument: str) -> str:
+        action, *args = shlex.split(argument) or ["help"]
+        action = action.lower()
+        remove_actions = {"remove", "del", "rm"}
+        if action == "help":
+            return _HOLIDAY_HELP
+        if action in {"enable", "disable"} and not args:
+            enabled = action == "enable"
+            await asyncio.to_thread(
+                update_holiday_policy, self._db,
+                lambda policy: policy.model_copy(update={"enabled": enabled}),
+            )
+            return "已启用节日祝福。" if enabled else "已停用节日祝福。"
+        if action == "add" and 2 <= len(args) <= 4:
+            kind, target_id, *options = args
+            changes: dict[str, Any] = {"enabled": True}
+            if options and (len(options) == 2 or ":" in options[0]):
+                changes["send_time"] = options.pop(0)
+            if options:
+                changes["style"] = options[0]
+            target = HolidayTarget.model_validate({"kind": kind, "target_id": target_id, **changes})
+
+            def upsert_target(policy: OneBotHolidayPolicy) -> OneBotHolidayPolicy:
+                targets = {item.chat_id: item for item in policy.targets}
+                existing = targets.get(target.chat_id)
+                targets[target.chat_id] = (
+                    existing.model_copy(update=changes) if existing else target
+                )
+                return policy.model_copy(update={"targets": list(targets.values())})
+
+            await asyncio.to_thread(update_holiday_policy, self._db, upsert_target)
+            return f"已保存节日祝福目标 {target.kind} {target.target_id}。"
+        if action in remove_actions and len(args) == 2:
+            target = HolidayTarget.model_validate({"kind": args[0], "target_id": args[1]})
+
+            def remove_target(policy: OneBotHolidayPolicy) -> OneBotHolidayPolicy:
+                targets = [item for item in policy.targets if item.chat_id != target.chat_id]
+                if len(targets) == len(policy.targets):
+                    raise ToolError("未找到这个发送目标。")
+                return policy.model_copy(update={"targets": targets})
+
+            await asyncio.to_thread(update_holiday_policy, self._db, remove_target)
+            return f"已移除节日祝福目标 {target.kind} {target.target_id}。"
+        if action == "custom":
+            return await self._custom_holiday_command(args)
+
+        policy = await asyncio.to_thread(load_holiday_policy, self._db)
+        if action == "status" and not args:
+            recent = await asyncio.to_thread(self._db.list_holiday_dispatches, 5)
+            labels = {"sent": "已发送", "failed": "失败", "skipped": "已跳过"}
+            dispatches = "\n".join(
+                f"{row['holiday_date']} {row['holiday_name']} "
+                f"{row['target_kind']} {row['target_id']} {labels[row['status']]}"
+                for row in recent
+            )
+            return (
+                f"节日祝福：{'已启用' if policy.enabled else '已停用'}\n"
+                f"默认时间 {policy.default_send_time}（{policy.timezone}），"
+                f"风格 {policy.default_style}，窗口 {policy.window_minutes} 分钟\n"
+                f"已启用节日 {len(enabled_holidays(policy))} 个，目标 {len(policy.targets)} 个\n"
+                f"最近发送记录：\n{dispatches or '暂无'}"
+            )
+        if action == "next" and len(args) <= 1:
+            days = int(args[0]) if args else 90
+            if not 1 <= days <= 366:
+                raise ToolError("天数须在 1 至 366 之间。")
+            today = holiday_today(policy)
+            upcoming = holidays_between(
+                enabled_holidays(policy), today, today + timedelta(days=days - 1),
+            )
+            return "\n".join(
+                f"{day.isoformat()} {holiday.name} ({holiday.key})" for day, holiday in upcoming
+            ) or f"未来 {days} 天没有已启用的节日。"
+        if action == "list" and not args:
+            keys = "、".join(holiday.key for holiday in enabled_holidays(policy))
+            targets = "\n".join(
+                f"{target.kind} {target.target_id} {target.label} "
+                f"{'启用' if target.enabled else '暂停'} "
+                f"{target.send_time or policy.default_send_time} "
+                f"{target.style or policy.default_style}"
+                for target in policy.targets
+            )
+            return f"已启用节日：{keys or '无'}\n发送目标：\n{targets or '暂无'}"
+        if (action == "preview" and 1 <= len(args) <= 3) or (
+            action == "send" and 3 <= len(args) <= 4
+        ):
+            return await self._holiday_greeting_command(action, args, policy)
+        return _HOLIDAY_HELP
+
+    async def _custom_holiday_command(self, args: list[str]) -> str:
+        if len(args) >= 5 and args[0].lower() == "add":
+            _, key, name, calendar, date_spec, *hint = args
+            if not re.fullmatch(r"[0-9]{2}-[0-9]{2}", date_spec):
+                raise ToolError("日期须为 MM-DD。")
+            month, day = map(int, date_spec.split("-"))
+            holiday = CustomHoliday.model_validate({
+                "id": key, "name": name, "calendar": calendar, "month": month,
+                "day": day, "greeting_hint": " ".join(hint),
+            })
+
+            def upsert_custom(policy: OneBotHolidayPolicy) -> OneBotHolidayPolicy:
+                holidays = {item.id: item for item in policy.custom_holidays}
+                holidays[holiday.id] = holiday
+                return policy.model_copy(update={"custom_holidays": list(holidays.values())})
+
+            await asyncio.to_thread(update_holiday_policy, self._db, upsert_custom)
+            return f"已保存自定义节日 {holiday.name} ({holiday.id})。"
+        if len(args) == 2 and args[0].lower() in {"del", "remove", "rm"}:
+            key = args[1]
+
+            def remove_custom(policy: OneBotHolidayPolicy) -> OneBotHolidayPolicy:
+                holidays = [item for item in policy.custom_holidays if item.id != key]
+                if len(holidays) == len(policy.custom_holidays):
+                    raise ToolError("未找到这个自定义节日。")
+                targets = [
+                    target.model_copy(update={
+                        "holiday_keys": [value for value in target.holiday_keys if value != key],
+                    }) if target.holiday_keys is not None else target
+                    for target in policy.targets
+                ]
+                return policy.model_copy(update={"custom_holidays": holidays, "targets": targets})
+
+            await asyncio.to_thread(update_holiday_policy, self._db, remove_custom)
+            return f"已删除自定义节日 {key}。"
+        return _HOLIDAY_HELP
+
+    async def _holiday_greeting_command(
+        self, action: str, args: list[str], policy: OneBotHolidayPolicy,
+    ) -> str:
+        target = None
+        if action == "send":
+            kind, target_id, key, *options = args
+            target = HolidayTarget.model_validate({"kind": kind, "target_id": target_id})
+            target_kind = target.kind
+        else:
+            key, *options = args
+            target_kind = "group"
+            if len(options) == 2 or (options and options[0] in {"group", "private"}):
+                target_kind = _HOLIDAY_TARGET_KIND.validate_python(options.pop(0))
+        style = _HOLIDAY_STYLE.validate_python(options[0]) if options else policy.default_style
+        holiday = find_holiday(policy, key, names=True)
+        if holiday is None:
+            raise ToolError("未找到这个节日。请使用节日 key 或名称。")
+        greeting, source = await generate_holiday_greeting(
+            holiday, target_kind, style, policy.use_llm, settings=self._settings, db=self._db,
+            router=self._service._router, semaphore=self._service._chat_semaphore,
+        )
+        if target is None:
+            return f"{holiday.name}祝福预览（{source}）\n{greeting}"
+        today = holiday_today(policy)
+        try:
+            await self._messenger.send_plain_text(target.chat_id, greeting)
+        except OneBotActionError as error:
+            await asyncio.to_thread(
+                record_holiday_delivery, self._db, target, holiday, today, greeting, error=error,
+            )
+            return "节日祝福发送失败，请检查 OneBot 连接和发送目标。"
+        await asyncio.to_thread(record_holiday_delivery, self._db, target, holiday, today, greeting)
+        return f"已发送{holiday.name}祝福至 {target.kind} {target.target_id}。"
+
     async def _handle_admin_command(
         self, text: str, *, chat_id: str, message_id: str, sender_open_id: str,
     ) -> bool:
@@ -2473,6 +2665,7 @@ class OneBotService:
                 return intercepted
         is_rule = command in _GROUP_RULE_COMMANDS
         is_request = command in _REQUEST_COMMANDS
+        is_holiday = command in _HOLIDAY_COMMANDS
         if command == _CACHE_COMMAND:
             if group or not admin_operation:
                 reply = "该操作仅限 QQ 小号管理员私聊执行。"
@@ -2482,7 +2675,9 @@ class OneBotService:
                 except OneBotActionError:
                     reply = "NapCat 缓存清理失败，请检查 OneBot 连接。"
         elif group:
-            subject = "申请" if is_request else ("群规则" if is_rule else "群任务")
+            subject = "节日祝福" if is_holiday else (
+                "申请" if is_request else ("群规则" if is_rule else "群任务")
+            )
             reply = f"请私聊机器人执行{subject}管理命令。"
         elif not admin_operation:
             reply = "该操作仅限 QQ 小号管理员私聊执行。"
@@ -2490,6 +2685,8 @@ class OneBotService:
             try:
                 if is_request:
                     reply = await self._request_command(argument, sender_open_id)
+                elif is_holiday:
+                    reply = await self._holiday_command(argument)
                 elif is_rule:
                     reply = await self._group_rule_command(argument)
                 else:
@@ -2505,8 +2702,10 @@ class OneBotService:
                 details = "；".join(issue["msg"] for issue in error.errors(include_input=False))
                 reply = f"参数无效：{details}"
             except ValueError:
-                help_text = _REQUEST_HELP if is_request else (
-                    _GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP
+                help_text = _HOLIDAY_HELP if is_holiday else (
+                    _REQUEST_HELP if is_request else (
+                        _GROUP_RULE_HELP if is_rule else _GROUP_JOB_HELP
+                    )
                 )
                 reply = f"参数无效。\n{help_text}"
         await self._service._send_text(message_id, reply)
@@ -2748,6 +2947,10 @@ async def _serve_onebot(
             gateway = OneBotWebSocketClient(
                 settings, actions, service, reporter=reporter, alerter=alerter,
             )
+            holidays = OneBotHolidayScheduler(
+                db, settings, messenger, router=router,
+                chat_semaphore=service._service._chat_semaphore, ready=actions.is_connected,
+            )
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(recovery.run_forever())
                 tasks.create_task(gateway.run_forever(connect=connect))
@@ -2755,6 +2958,7 @@ async def _serve_onebot(
                     lambda: len(gateway._event_tasks) + len(service._service._background_tasks),
                 ))
                 tasks.create_task(service._service._watch_scheduler.run_forever())
+                tasks.create_task(holidays.run_forever(poll_seconds=30.0))
                 if heartbeat is not None:
                     interval = interval_minutes or settings.heartbeat_interval_minutes
                     tasks.create_task(

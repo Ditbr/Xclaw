@@ -37,6 +37,23 @@ from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from xclaw.channels.onebot_holidays import (
+    BUILT_IN_HOLIDAYS,
+    HOLIDAY_STYLES,
+    ONEBOT_HOLIDAY_ID_PATTERN,
+    BuiltInHoliday,
+    HolidayStyle,
+    HolidayTarget,
+    OneBotHolidayPolicy,
+    TargetKind,
+    find_holiday,
+    generate_holiday_greeting,
+    holiday_today,
+    load_holiday_policy,
+    next_holiday_date,
+    record_holiday_delivery,
+    update_holiday_policy,
+)
 from xclaw.channels.onebot_requests import (
     OneBotRequestConflict,
     OneBotRequestError,
@@ -80,7 +97,7 @@ from xclaw.observability.diagnostics import (
 )
 from xclaw.observability.hardware import HardwareMonitor
 from xclaw.observability.napcat import NapCatClient, NapCatError
-from xclaw.observability.runtime import CHANNELS, utc_now
+from xclaw.observability.runtime import CHANNELS, sanitize_error, utc_now
 from xclaw.observability.updates import (
     SHA256_PATTERN,
     AndroidUpdateRelay,
@@ -208,6 +225,34 @@ class _ResetBotControls(BaseModel):
         if value is not True:
             raise ValueError("Reset must be true.")
         return value
+
+
+class _ResetOneBotHolidays(_ResetBotControls):
+    pass
+
+
+class _OneBotHolidayPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    holiday_key: str
+    target_kind: TargetKind
+    style: HolidayStyle
+    use_llm: bool = True
+
+
+class _OneBotHolidayTestSend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    holiday_key: str
+    kind: TargetKind
+    target_id: str = Field(pattern=rf"^{ONEBOT_HOLIDAY_ID_PATTERN}$")
+    style: HolidayStyle = "lively"
+    message: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def trim_message(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class _NapCatAuth(BaseModel):
@@ -478,6 +523,116 @@ def create_dashboard_app(
             "write_available": available,
             "write_disabled_reason": reason,
         }
+
+    def holiday_payload(policy: OneBotHolidayPolicy) -> dict:
+        available, reason = action_capability(settings)
+        today = holiday_today(policy)
+        catalog = []
+        upcoming = []
+        for holiday in (*BUILT_IN_HOLIDAYS.values(), *policy.custom_holidays):
+            occurrence = next_holiday_date(holiday, today)
+            days_until = (occurrence - today).days if occurrence is not None else None
+            if isinstance(holiday, BuiltInHoliday):
+                catalog.append({
+                    "key": holiday.key, "name": holiday.name, "calendar": holiday.calendar,
+                    "date_spec": holiday.date_spec, "default_enabled": holiday.default_enabled,
+                    "next_date": occurrence, "days_until": days_until,
+                })
+            if occurrence is not None:
+                is_custom = not isinstance(holiday, BuiltInHoliday)
+                upcoming.append({
+                    "key": holiday.key, "name": holiday.name, "date": occurrence,
+                    "days_until": days_until, "is_custom": is_custom,
+                    "enabled": is_custom or holiday.key in policy.enabled_holidays,
+                })
+        upcoming.sort(key=lambda item: (item["date"], item["key"]))
+        return {
+            "available": available, "disabled_reason": reason, "policy": policy.model_dump(),
+            "catalog": catalog, "upcoming": upcoming,
+            "styles": HOLIDAY_STYLES, "recent_dispatches": db.list_holiday_dispatches(),
+        }
+
+    @api.get("/napcat/holidays")
+    def onebot_holidays():
+        return holiday_payload(load_holiday_policy(db))
+
+    @napcat_writes.put("/holidays")
+    def replace_onebot_holidays(body: OneBotHolidayPolicy | _ResetOneBotHolidays):
+        reset = isinstance(body, _ResetOneBotHolidays)
+        label = "重置 QQ 小号节日祝福" if reset else "更新 QQ 小号节日祝福"
+        summary = f"{label}设置。"
+
+        def audited_update(_current: OneBotHolidayPolicy) -> OneBotHolidayPolicy | None:
+            action_audit.append(
+                "update_onebot_holidays", uuid4().hex,
+                ActionOutcome("completed", summary, {"reset": reset}), label=label,
+            )
+            return body if isinstance(body, OneBotHolidayPolicy) else None
+
+        policy = update_holiday_policy(Database(db.db_path), audited_update)
+        return {"ok": True, "summary": summary, **holiday_payload(policy)}
+
+    @napcat_writes.post("/holidays/preview")
+    async def preview_onebot_holiday(body: _OneBotHolidayPreview):
+        policy = await run_in_threadpool(load_holiday_policy, db)
+        holiday = find_holiday(policy, body.holiday_key)
+        if holiday is None:
+            raise HTTPException(404, "未找到这个节日。")
+        message, source = await generate_holiday_greeting(
+            holiday, body.target_kind, body.style, body.use_llm,
+            settings=settings, db=Database(db.db_path),
+        )
+        return {
+            "ok": True, "holiday_key": holiday.key, "holiday_name": holiday.name,
+            "message": message, "source": source,
+        }
+
+    @napcat_writes.post("/holidays/test-send")
+    async def test_send_onebot_holiday(body: _OneBotHolidayTestSend):
+        policy = await run_in_threadpool(load_holiday_policy, db)
+        holiday = find_holiday(policy, body.holiday_key)
+        if holiday is None:
+            raise HTTPException(404, "未找到这个节日。")
+        write_db = Database(db.db_path)
+        await run_in_threadpool(write_db.ensure_holiday_dispatch_schema)
+        target = HolidayTarget(kind=body.kind, target_id=body.target_id)
+        if body.message is None:
+            message, source = await generate_holiday_greeting(
+                holiday, target.kind, body.style, policy.use_llm, settings=settings, db=write_db,
+            )
+        else:
+            message, source = body.message, "custom"
+
+        label = "测试发送 QQ 小号节日祝福"
+        details = {"holiday_key": holiday.key, "target_kind": target.kind, "source": source}
+        date_of_send = holiday_today(policy)
+        id_key = "group_id" if target.kind == "group" else "user_id"
+        try:
+            await onebot_action(f"send_{target.kind}_msg", {
+                id_key: int(target.target_id),
+                "message": [{"type": "text", "data": {"text": message}}],
+            })
+        except OneBotActionError as error:
+            await run_in_threadpool(
+                record_holiday_delivery, write_db, target, holiday, date_of_send, message,
+                error=error,
+            )
+            summary = sanitize_error(error) or "OneBot 节日祝福发送失败。"
+            await run_in_threadpool(
+                action_audit.append, "test_send_onebot_holiday", uuid4().hex,
+                ActionOutcome("failed", summary, details), label=label,
+            )
+            raise HTTPException(502, summary) from error
+
+        await run_in_threadpool(
+            record_holiday_delivery, write_db, target, holiday, date_of_send, message,
+        )
+        summary = f"已发送{holiday.name}祝福。"
+        await run_in_threadpool(
+            action_audit.append, "test_send_onebot_holiday", uuid4().hex,
+            ActionOutcome("completed", summary, details), label=label,
+        )
+        return {"ok": True, "summary": summary, "message": message, "source": source}
 
     @napcat_writes.post("/auth")
     async def napcat_auth(body: _NapCatAuth):

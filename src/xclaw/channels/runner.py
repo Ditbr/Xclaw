@@ -30,6 +30,7 @@ from xclaw.channels.onebot import (
     _direct_connect,
     _websocket_url,
 )
+from xclaw.channels.onebot_holidays import OneBotHolidayScheduler
 from xclaw.channels.qq import (
     QQ_API_BASE,
     QQ_SANDBOX_API_BASE,
@@ -351,6 +352,11 @@ async def _serve_all_on_loop(
                     partial(onebot_gateway.run_forever, connect=_direct_connect()),
                     onebot_gateway._event_tasks,
                 )
+                holidays = OneBotHolidayScheduler(
+                    db, settings, onebot_messenger, router=router,
+                    chat_semaphore=chat_semaphore, ready=actions.is_connected,
+                )
+                tasks.append(loop.create_task(holidays.run_forever(poll_seconds=30.0)))
 
             tasks.append(loop.create_task(recovery.run_forever()))
             if heartbeat_channel is not None:

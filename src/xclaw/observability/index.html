@@ -216,6 +216,7 @@
     .switch[aria-checked="true"]::before { transform:translateX(16px); }
     .switch:active::before { transform:translateX(0) scaleX(.86); }
     .switch[aria-checked="true"]:active::before { transform:translateX(16px) scaleX(.86); }
+    .switch:disabled { opacity:.45; cursor:not-allowed; }
     details.fold { border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); overflow:hidden; }
     details.fold + details.fold { margin-top:10px; }
     summary { cursor:pointer; list-style:none; border-radius:var(--radius-sm); transition:transform var(--dur-press) var(--ease-out),background-color var(--dur-fast) ease,color var(--dur-fast) ease; }
@@ -362,6 +363,26 @@
     .request-comment { margin:10px 0 0; font-size:var(--text-body); line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
     .request-controls { display:grid; grid-template-columns:minmax(160px,1fr) auto; gap:10px; align-items:end; margin-top:12px; }
     .request-actions { display:flex; gap:7px; flex-wrap:wrap; justify-content:flex-end; }
+    .nap-holidays-workspace { display:grid; gap:16px; }
+    .nap-holiday-section-title { margin:18px 0 10px; padding-top:16px; border-top:1px solid var(--line); }
+    .nap-holiday-upcoming { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+    .nap-holiday-upcoming-item { min-width:0; padding:12px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); }
+    .nap-holiday-upcoming-top { display:flex; align-items:center; justify-content:space-between; gap:7px; }
+    .nap-holiday-upcoming-name { font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .nap-holiday-upcoming-meta { margin-top:5px; color:var(--muted); font-size:var(--text-micro); }
+    .nap-holiday-catalog-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+    .nap-holiday-item { min-width:0; padding:13px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); }
+    .nap-holiday-item-top { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+    .nap-holiday-item-name { font-weight:650; }
+    .nap-holiday-item-meta { margin-top:5px; color:var(--muted); font-size:var(--text-micro); line-height:1.6; overflow-wrap:anywhere; white-space:pre-line; }
+    .nap-holiday-target { align-items:flex-start; flex-wrap:wrap; }
+    .nap-holiday-target-main { flex:1 1 240px; min-width:0; }
+    .nap-holiday-target-actions { display:flex; align-items:center; justify-content:flex-end; gap:6px; flex-wrap:wrap; }
+    .nap-holiday-preview { padding:15px; border:1px solid var(--line); border-radius:var(--radius-md); background:var(--surface); }
+    .nap-holiday-preview-text { margin:12px 0; font-size:var(--text-body); line-height:1.8; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .nap-holiday-message { max-width:300px; white-space:normal; overflow-wrap:anywhere; }
+    .nap-holiday-dialog-list { max-height:320px; overflow:auto; }
+    .nap-holiday-check { width:18px; height:18px; flex:0 0 auto; accent-color:var(--green); }
     .retry-policy-grid { margin:12px 0; }
     .workspace-head { flex-wrap:wrap; }
     .workspace-head #workspaceTabs { max-width:100%; overflow-x:auto; scrollbar-width:thin; }
@@ -495,6 +516,7 @@
       .health-card, .bots-card, .issues-card, .hardware-card { grid-column:span 12; }
       .span-4, .span-5, .span-6, .span-7, .span-8, .span-9 { grid-column:span 12; }
       .workstation-grid, .nap-status { grid-template-columns:1fr; }
+      .nap-holiday-upcoming { grid-template-columns:repeat(2,minmax(0,1fr)); }
       .stat-strip { grid-template-columns:repeat(2,minmax(0,1fr)); }
       .storage-summary-grid { grid-template-columns:1fr; }
       .skin-panel { right:54px; }
@@ -545,6 +567,9 @@
       .pipeline { padding-inline:0; }
       .permission-stats { grid-template-columns:repeat(3,minmax(0,1fr)); }
       .editor-grid, .probe-grid, .app-meta { grid-template-columns:1fr; }
+      .nap-holiday-upcoming, .nap-holiday-catalog-grid { grid-template-columns:1fr; }
+      .nap-holiday-target-main { flex-basis:100%; }
+      .nap-holiday-target-actions { width:100%; justify-content:flex-start; }
       .rule-main { flex-basis:100%; }
       .rule-actions { width:100%; justify-content:flex-start; }
       .search-tools { flex-wrap:wrap; }
@@ -794,7 +819,7 @@
       <section class="view" id="view-workspace" aria-labelledby="workspaceTitle"><div class="page-head"><div><div class="eyebrow">知识、运行与任务</div><h1 id="workspaceTitle">知识与执行工作区。</h1><p class="page-desc">文档、索引流水线、运行记录、链路追踪与定时任务，在同一工作区上下文中切换。</p></div><button class="btn primary" data-action="refresh-workspace"><svg class="icon"><use href="#i-refresh"/></svg>同步工作区</button></div><article class="card pipeline-compact"><span class="pipeline-compact-title">知识处理流水线</span><span class="badge good" id="pipelineStatus">运行正常</span><div class="pipeline" id="pipeline" aria-label="采集、分块、向量化与索引状态"></div></article><article class="card card-pad"><div class="card-head workspace-head"><div class="segment subtabs" id="workspaceTabs" role="tablist" aria-label="工作区分区"><button type="button" data-subtab="runs" aria-pressed="true">运行记录</button><button type="button" data-subtab="traces" aria-pressed="false">链路追踪</button><button type="button" data-subtab="documents" aria-pressed="false">知识库</button><button type="button" data-subtab="jobs" aria-pressed="false">定时任务</button><button type="button" data-subtab="pending_replies" aria-pressed="false">待补答队列</button></div><div class="toolbar hidden" id="docSearchWrap"><div class="search-box"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="docSearch" placeholder="搜索知识库"></div><select class="input" id="docSearchMode" aria-label="知识检索模式" style="width:auto"><option value="hybrid">混合检索</option><option value="bm25">全文检索</option></select></div></div><div id="workspaceContent"></div></article></section>
 
       <section class="view" id="view-napcat" aria-labelledby="napcatTitle">
-        <div class="page-head"><div><div class="eyebrow">NapCat · OneBot 11</div><h1 id="napcatTitle">QQ 连接与消息通道。</h1><p class="page-desc">状态、配置与日志分区呈现；账号管理默认折叠，连接日志按需加载。</p></div><div class="segment subtabs" id="napTabs" role="tablist" aria-label="NapCat QQ 分区"><button type="button" data-subtab="status" aria-pressed="true">连接与扫码</button><button type="button" data-subtab="requests" aria-pressed="false"><span>申请审批</span><span class="badge warn nap-subtab-badge hidden" id="napRequestCount">0</span></button><button type="button" data-subtab="config" aria-pressed="false">通道配置</button><button type="button" data-subtab="logs" aria-pressed="false">运行日志</button><button type="button" data-subtab="updates" aria-pressed="false">客户端更新</button></div></div>
+        <div class="page-head"><div><div class="eyebrow">NapCat · OneBot 11</div><h1 id="napcatTitle">QQ 连接与消息通道。</h1><p class="page-desc">状态、配置与日志分区呈现；账号管理默认折叠，连接日志按需加载。</p></div><div class="segment subtabs" id="napTabs" role="tablist" aria-label="NapCat QQ 分区"><button type="button" data-subtab="status" aria-pressed="true">连接与扫码</button><button type="button" data-subtab="requests" aria-pressed="false"><span>申请审批</span><span class="badge warn nap-subtab-badge hidden" id="napRequestCount">0</span></button><button type="button" data-subtab="holidays" aria-pressed="false">节日祝福</button><button type="button" data-subtab="config" aria-pressed="false">通道配置</button><button type="button" data-subtab="logs" aria-pressed="false">运行日志</button><button type="button" data-subtab="updates" aria-pressed="false">客户端更新</button></div></div>
         <div id="napStatusPanel">
           <div class="nap-status">
             <article class="card card-pad"><div class="card-head"><div class="card-title"><div class="bot-logo">QQ</div><div><h2 id="napAccount">NapCat QQ</h2><div class="card-kicker" id="napAccountMeta">等待连接状态</div></div></div><span class="badge" id="napBadge">未知</span></div><div class="stat-strip" id="napStats"></div><div class="toolbar"><button class="btn primary" data-action="nap-refresh">刷新状态</button><button class="btn" data-action="nap-contacts">好友与群聊</button></div><details class="fold" id="napAccountFold" style="margin-top:14px"><summary class="fold-summary">账号管理与会话操作</summary><div class="fold-body" id="napAccountActions"><div class="notice">敏感账号操作保持折叠，避免误触。可用操作由 NapCat 服务实际能力决定。</div></div></details></article>
@@ -802,6 +827,7 @@
           </div>
         </div>
         <div id="napRequestsPanel" class="subpanel" data-subpanel="requests" hidden><article class="card card-pad" id="napRequestsCard"><div class="card-head"><div><h2>好友与入群申请审批</h2><div class="card-kicker">在服务端审核好友与入群申请</div></div><div class="toolbar"><button class="btn small" data-action="nap-requests-refresh">刷新</button><button class="btn small" data-action="nap-requests-sync">同步可疑申请</button></div></div><div class="notice">对方主动添加或邀请后，由服务端审核，无需手机登录。可疑好友申请仅支持同意；拒绝时只在本地标记，不调用 NapCat 拒绝接口。</div><div class="request-list" id="napRequests"><div class="empty">进入 NapCat 页面后读取待处理申请。</div></div></article></div>
+        <div id="napHolidaysPanel" class="subpanel" data-subpanel="holidays" hidden></div>
         <div id="napUpdatesPanel" class="subpanel" data-subpanel="updates" hidden><article class="card card-pad" id="appUpdateCard"><div class="card-head"><div><h2>Android 客户端免 VPN 更新</h2><div class="card-kicker">校验签名清单后直接获取 APK</div></div><button class="btn small" data-action="app-update-refresh">检查最新</button></div><div id="appUpdateContent"><div class="empty">进入 NapCat 页面后读取更新信息。</div></div></article></div>
         <div id="napConfigPanel" hidden><article class="card card-pad"><div class="card-head"><div><h2>OneBot 11 通道配置</h2><div class="card-kicker">配置仅在确认保存后生效</div></div><button class="btn primary" data-action="nap-save">保存配置</button></div><div id="napConfigFields"></div></article></div>
         <div id="napLogsPanel" hidden><article class="card card-pad"><div class="card-head"><div class="segment" id="napLogMode"><button data-mode="realtime" aria-pressed="true">实时</button><button data-mode="history" aria-pressed="false">历史</button></div><div class="toolbar"><select class="input hidden" style="width:auto;max-width:220px" id="napLogFiles" aria-label="历史日志文件"></select><select class="input" style="width:auto" id="napLogLevel" aria-label="日志级别"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option></select><button class="btn" data-action="nap-logs">连接日志</button><button class="btn" data-action="nap-copy-logs">复制日志</button><button class="btn" data-action="nap-clear-logs">清空</button></div></div><details class="fold" style="margin-bottom:12px"><summary class="fold-summary">关键词搜索</summary><div class="fold-body"><input class="input" id="napLogSearch" placeholder="输入关键词筛选当前日志"></div></details><div class="log-list" id="napLogs"><div class="empty" style="color:inherit;border-color:currentColor;opacity:.7">点击「连接日志」按需加载，默认不建立长连接。</div></div></article></div>
@@ -819,7 +845,7 @@
     'use strict';
     const $ = (selector, root = document) => root.querySelector(selector);
     const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
-    const state = { view: 'overview', botsTab: 'channels', diagTab: 'summary', diagCategory: 'all', hardwareTab: 'compute', analyticsTab: 'trends', skin: 'signal', authRequired: false, snapshot: null, bots: [], controls: null, networkPolicy: null, networkPolicySelection: null, networkPolicyLoading: false, networkPolicyRuntimeBusy: false, networkPolicyError: '', hardware: {}, analytics: {}, diagnostics: {}, overview: {}, permissionChannel: 'all', groupFilter: null, searchOpen: { group: false, private: false }, diagFilter: 'all', operations: null, workspaceTab: 'runs', workspace: { runs: [], traces: [], documents: [], jobs: [], pending_replies: { available: true, disabled_reason: null, counts: {}, items: [] } }, pendingReplyFilter: 'all', napcat: null, napTab: 'status', napRequests: [], napRequestsLoaded: false, napRequestsLoading: false, napRequestsError: null, napLogMode: 'realtime', napLogLines: [], napLogLoaded: false, napLogFiles: [], logController: null, appUpdate: null, appUpdateLoaded: false, detailCallback: null, range: '24h', contactKind: 'friends', contacts: [] };
+    const state = { view: 'overview', botsTab: 'channels', diagTab: 'summary', diagCategory: 'all', hardwareTab: 'compute', analyticsTab: 'trends', skin: 'signal', authRequired: false, snapshot: null, bots: [], controls: null, networkPolicy: null, networkPolicySelection: null, networkPolicyLoading: false, networkPolicyRuntimeBusy: false, networkPolicyError: '', hardware: {}, analytics: {}, diagnostics: {}, overview: {}, permissionChannel: 'all', groupFilter: null, searchOpen: { group: false, private: false }, diagFilter: 'all', operations: null, workspaceTab: 'runs', workspace: { runs: [], traces: [], documents: [], jobs: [], pending_replies: { available: true, disabled_reason: null, counts: {}, items: [] } }, pendingReplyFilter: 'all', napcat: null, napTab: 'status', napRequests: [], napRequestsLoaded: false, napRequestsLoading: false, napRequestsError: null, napHolidays: null, napHolidaysLoaded: false, napHolidaysLoading: false, napHolidaysDirty: false, napHolidaysPreview: null, napHolidaysError: null, napLogMode: 'realtime', napLogLines: [], napLogLoaded: false, napLogFiles: [], logController: null, appUpdate: null, appUpdateLoaded: false, detailCallback: null, range: '24h', contactKind: 'friends', contacts: [] };
     const viewNames = { overview: '监控中心', bots: '机器人与权限', diagnostics: '问题检测', hardware: '硬件与存储', analytics: '模型与成本', workspace: '工作区', napcat: 'NapCat QQ' };
 
     function el(tag, className, text) {
@@ -923,7 +949,7 @@
         if ($('#rememberToken').checked) { localStorage.setItem('xclaw-dashboard-token', token); sessionStorage.removeItem('xclaw-dashboard-token-session'); }
         else { sessionStorage.setItem('xclaw-dashboard-token-session', token); localStorage.removeItem('xclaw-dashboard-token'); }
       } catch (error) { toast('浏览器未允许保存 token，请检查存储权限'); return; }
-      state.workspaceLoaded = false; state.napLoaded = false; state.napRequestsLoaded = false; setAuthOpen(false); loadSnapshot();
+      state.workspaceLoaded = false; state.napLoaded = false; state.napRequestsLoaded = false; state.napHolidaysLoaded = false; setAuthOpen(false); loadSnapshot();
     });
     $('#clearToken').addEventListener('click', () => {
       try { localStorage.removeItem('xclaw-dashboard-token'); sessionStorage.removeItem('xclaw-dashboard-token-session'); } catch (error) { /* storage may be unavailable */ }
@@ -1064,10 +1090,11 @@
       state.analyticsTab = tab; syncSubtabs('analyticsSubTabs', tab); $('#analyticsTrendsPanel').hidden = tab !== 'trends'; $('#analyticsModelsPanel').hidden = tab !== 'models'; return true;
     }
     function setNapTab(tab) {
-      if (!['status', 'requests', 'config', 'logs', 'updates'].includes(tab)) return false;
+      if (!['status', 'requests', 'holidays', 'config', 'logs', 'updates'].includes(tab)) return false;
       state.napTab = tab; syncSubtabs('napTabs', tab);
-      [['napStatusPanel', 'status'], ['napRequestsPanel', 'requests'], ['napConfigPanel', 'config'], ['napLogsPanel', 'logs'], ['napUpdatesPanel', 'updates']].forEach(([id, key]) => { $('#' + id).hidden = tab !== key; });
+      [['napStatusPanel', 'status'], ['napRequestsPanel', 'requests'], ['napHolidaysPanel', 'holidays'], ['napConfigPanel', 'config'], ['napLogsPanel', 'logs'], ['napUpdatesPanel', 'updates']].forEach(([id, key]) => { $('#' + id).hidden = tab !== key; });
       if (tab === 'requests') loadNapRequests();
+      if (tab === 'holidays') loadNapHolidays();
       if (tab === 'updates') loadAppUpdate();
       if (tab !== 'logs' && state.logController) { state.logController.abort(); state.logController = null; }
       return true;
@@ -1116,7 +1143,7 @@
       if (view === 'workspace') loadWorkspace();
       if (view === 'bots') loadNetworkPolicy();
       if (view === 'diagnostics') loadActions();
-      if (view === 'napcat') { loadNapcat(); loadNapRequests(); loadAppUpdate(); }
+      if (view === 'napcat') { loadNapcat(); loadNapRequests(); loadAppUpdate(); if (state.napTab === 'holidays') loadNapHolidays(); }
       if (view !== 'napcat' && state.logController) { state.logController.abort(); state.logController = null; }
       return true;
     }
@@ -2116,6 +2143,148 @@
     $('[data-action="nap-clear-logs"]').addEventListener('click', () => { if (state.logController) { state.logController.abort(); state.logController = null; } state.napLogLines = []; state.napLogLoaded = false; renderNapLogs(); });
     $('#napLogMode').addEventListener('click', event => { const button = event.target.closest('[data-mode]'); if (!button) return; state.napLogMode = button.dataset.mode; $$('[data-mode]', $('#napLogMode')).forEach(node => node.setAttribute('aria-pressed', String(node === button))); state.napLogLoaded = false; state.napLogLines = []; $('#napLogFiles').hidden = state.napLogMode !== 'history'; if (state.logController) { state.logController.abort(); state.logController = null; } renderNapLogs(); });
     $('#napLogLevel').addEventListener('change', renderNapLogs); $('#napLogSearch').addEventListener('input', renderNapLogs);
+
+    function napHolidayPolicy() { return state.napHolidays && state.napHolidays.policy ? state.napHolidays.policy : {}; }
+    function napHolidayReason() { return state.napHolidays && state.napHolidays.disabled_reason || '当前部署未开放节日祝福写入能力'; }
+    function napHolidayAvailable() { return Boolean(state.napHolidays && state.napHolidays.available !== false); }
+    function napHolidayLock(node) { const disabled = !napHolidayAvailable(); node.disabled = disabled; node.title = disabled ? napHolidayReason() : ''; return node; }
+    function napHolidayButton(label, className, handler) { const button = el('button', className || 'btn small', label); button.type = 'button'; button.addEventListener('click', handler); return napHolidayLock(button); }
+    function napHolidaySelect(options, selected, emptyLabel = '') { const select = el('select', 'input'); if (emptyLabel) { const option = el('option', '', emptyLabel); option.value = ''; select.appendChild(option); } options.forEach(([value, label]) => { const option = el('option', '', label); option.value = value; option.selected = String(value) === String(selected); select.appendChild(option); }); return select; }
+    function napHolidayStyleSelect(selected, inherit = false) { const styles = state.napHolidays && Array.isArray(state.napHolidays.styles) ? state.napHolidays.styles : [{ id: 'lively', label: '活泼俏皮' }, { id: 'warm', label: '温暖正式' }, { id: 'brief', label: '极简一句' }]; const current = inherit ? selected || '' : selected || 'lively'; return napHolidaySelect(styles.map(item => [item.id, item.label]), current, inherit ? '跟随全局默认' : ''); }
+    function napHolidayStyleLabel(value) { const styles = state.napHolidays && Array.isArray(state.napHolidays.styles) ? state.napHolidays.styles : []; const style = styles.find(item => item.id === value); return style ? style.label : napHolidayStyleLabelFallback(value); }
+    function napHolidayStyleLabelFallback(value) { return { lively: '活泼俏皮', warm: '温暖正式', brief: '极简一句' }[value] || value || '活泼俏皮'; }
+    function napHolidayOptions() { const data = state.napHolidays || {}; const policy = napHolidayPolicy(); const builtIn = (Array.isArray(data.catalog) ? data.catalog : []).map(item => ({ key: item.key, name: item.name || item.key, is_custom: false })); const custom = (Array.isArray(policy.custom_holidays) ? policy.custom_holidays : []).map(item => ({ key: item.id, name: item.name || item.id, is_custom: true })); return [...builtIn, ...custom]; }
+    function napHolidayTimeValid(value, allowEmpty = false) { const textValue = String(value || ''); return (allowEmpty && !textValue) || /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(textValue); }
+    function syncNapHolidaySave() { const button = $('#napHolidaySave'); if (!button) return; button.classList.toggle('accent', state.napHolidaysDirty); button.textContent = state.napHolidaysDirty ? '保存配置 *' : '保存配置'; button.disabled = !napHolidayAvailable() || state.napHolidaysLoading; button.title = napHolidayAvailable() ? state.napHolidaysDirty ? '有未保存的策略改动' : '' : napHolidayReason(); }
+    function markNapHolidaysDirty() { const firstChange = !state.napHolidaysDirty; state.napHolidaysDirty = true; syncNapHolidaySave(); if (firstChange) toast('有未保存改动，请点击「保存配置」统一提交'); }
+    function napHolidayDispatchBadge(status) { const info = { sent: ['已发送', 'good'], failed: ['失败', 'bad'], error: ['失败', 'bad'], skipped: ['跳过', 'warn'] }[status] || [status || '未知', '']; return el('span', 'badge ' + info[1], info[0]); }
+    function napHolidaySourceLabel(source) { return source === 'llm' ? 'AI 动态生成' : source === 'custom' ? '自定义文案' : '内置兜底'; }
+
+    function renderNapHolidays() {
+      const panel = $('#napHolidaysPanel'); clear(panel);
+      if (state.napHolidaysLoading && !state.napHolidays) { panel.appendChild(el('div', 'empty', '正在读取节日祝福配置…')); return; }
+      if (!state.napHolidays) { emptyState(panel, '暂时无法读取节日祝福', state.napHolidaysError || '请稍后刷新重试。'); const retry = el('button', 'btn small', '重试'); retry.type = 'button'; retry.addEventListener('click', () => loadNapHolidays(true)); panel.lastChild.appendChild(retry); return; }
+      const workspace = el('div', 'nap-holidays-workspace');
+      workspace.append(renderNapHolidayOverviewCard(), renderNapHolidayTargetsCard(), renderNapHolidayCatalogCard(), renderNapHolidayPreviewCard());
+      panel.appendChild(workspace); syncNapHolidaySave();
+    }
+    function napHolidayCardHead(titleText, subtitle, actions) { const head = el('div', 'card-head'); const copy = el('div'); copy.append(el('h2', '', titleText), el('div', 'card-kicker', subtitle)); head.append(copy, actions || el('div')); return head; }
+    function renderNapHolidayOverviewCard() {
+      const data = state.napHolidays; const policy = napHolidayPolicy(); const card = el('article', 'card card-pad'); const actions = el('div', 'toolbar');
+      const refresh = el('button', 'btn small', '刷新'); refresh.type = 'button'; refresh.disabled = state.napHolidaysLoading; refresh.addEventListener('click', requestNapHolidaysRefresh);
+      const reset = napHolidayButton('恢复默认', 'btn small', confirmNapHolidaysReset); const save = napHolidayButton('保存配置', 'btn small primary', saveNapHolidays); save.id = 'napHolidaySave'; actions.append(refresh, reset, save);
+      card.appendChild(napHolidayCardHead('QQ 小号节日祝福', '按公历与农历节日向已订阅 QQ 群与好友定时发送祝福；默认关闭，超窗不补发', actions));
+      if (!napHolidayAvailable()) card.appendChild(el('div', 'notice', '当前为只读模式：' + napHolidayReason()));
+      if (state.napHolidaysError) card.appendChild(el('div', 'notice', '上次刷新失败：' + state.napHolidaysError + '；当前展示已保留的配置。'));
+      const enabled = napHolidayLock(switchNode(policy.enabled, '启用节日自动祝福', next => { policy.enabled = next; markNapHolidaysDirty(); }));
+      const useLlm = napHolidayLock(switchNode(policy.use_llm, '使用快模型动态生成祝福', next => { policy.use_llm = next; markNapHolidaysDirty(); }));
+      card.append(controlLine('启用节日自动祝福', enabled, '仅在显式订阅目标与启用节日的交集内发送'), controlLine('使用快模型动态生成祝福', useLlm, '模型异常时自动回退内置文案'));
+      const sendTime = inputNode(policy.default_send_time || '09:00', '09:00', 'time'); sendTime.addEventListener('change', () => { policy.default_send_time = sendTime.value; markNapHolidaysDirty(); });
+      const style = napHolidayStyleSelect(policy.default_style || 'lively'); style.addEventListener('change', () => { policy.default_style = style.value; markNapHolidaysDirty(); });
+      const windowInput = inputNode(policy.window_minutes === undefined ? 120 : policy.window_minutes, '120', 'number'); windowInput.min = '15'; windowInput.max = '720'; windowInput.step = '1'; windowInput.addEventListener('change', () => { policy.window_minutes = Number(windowInput.value); markNapHolidaysDirty(); });
+      const timezone = inputNode(policy.timezone || 'Asia/Shanghai'); timezone.disabled = true; timezone.setAttribute('aria-label', '节日祝福时区');
+      [sendTime, style, windowInput].forEach(napHolidayLock);
+      const grid = el('div', 'editor-grid'); const windowField = fieldNode('断线补发窗口（分钟）', windowInput); windowField.appendChild(el('div', 'editor-note', '15–720 分钟，超窗跳过以避免节后迟发')); grid.append(fieldNode('默认发送时间', sendTime), fieldNode('默认文案风格', style), windowField, fieldNode('时区', timezone)); card.appendChild(grid);
+      const upcomingTitle = el('h3', 'nap-holiday-section-title', '近期节日预告'); card.appendChild(upcomingTitle);
+      const upcoming = Array.isArray(data.upcoming) ? data.upcoming.filter(item => item.enabled !== false).slice(0, 6) : [];
+      if (!upcoming.length) { card.appendChild(el('div', 'empty', '暂无近期节日预告。')); return card; }
+      const upcomingGrid = el('div', 'nap-holiday-upcoming'); upcoming.forEach(item => { const node = el('div', 'nap-holiday-upcoming-item'); const top = el('div', 'nap-holiday-upcoming-top'); const labels = el('div', 'toolbar'); if (item.is_custom) labels.appendChild(el('span', 'badge', '自定义')); labels.appendChild(el('span', 'badge ' + (num(item.days_until) === 0 ? 'good' : ''), num(item.days_until) === 0 ? '今天' : integer(item.days_until) + ' 天后')); top.append(el('span', 'nap-holiday-upcoming-name', item.name || item.key), labels); node.append(top, el('div', 'nap-holiday-upcoming-meta', item.date || '日期待定')); upcomingGrid.appendChild(node); }); card.appendChild(upcomingGrid); return card;
+    }
+    function renderNapHolidayTargetsCard() {
+      const policy = napHolidayPolicy(); const targets = Array.isArray(policy.targets) ? policy.targets : []; const card = el('article', 'card card-pad'); const actions = el('div', 'toolbar'); actions.append(el('span', 'badge', integer(targets.length) + ' 个目标'), napHolidayButton('从通讯录导入', 'btn small', openNapHolidayImport), napHolidayButton('手动添加目标', 'btn small primary', () => openNapHolidayTargetEditor())); card.appendChild(napHolidayCardHead('订阅目标（群聊与好友）', 'QQ 群与好友白名单，可单独覆盖时间、风格和节日范围', actions));
+      card.appendChild(el('div', 'notice', '仅向以下显式订阅的 QQ 群与好友发送，且遵守 OneBot 通道暂停与白名单限制；多目标发送时自动间隔 3–8 秒降低风控风险。'));
+      if (!targets.length) { const empty = el('div'); emptyState(empty, '还没有订阅目标', '从通讯录导入或手动添加后，再点击顶部「保存配置」。'); card.appendChild(empty); return card; }
+      const list = el('div', 'permission-list'); targets.forEach((target, index) => {
+        const row = el('div', 'permission-row nap-holiday-target'); const main = el('div', 'nap-holiday-target-main'); const heading = el('div', 'rule-heading'); heading.append(el('span', 'badge', target.kind === 'private' ? '私聊' : '群聊'), el('span', 'permission-name', target.label || target.target_id)); const holidaySummary = Array.isArray(target.holiday_keys) ? '单独指定 ' + target.holiday_keys.length + ' 个节日' : '全部启用节日'; main.append(heading, el('div', 'permission-meta mono', target.target_id), el('div', 'permission-meta', (target.send_time || policy.default_send_time || '09:00') + ' · ' + napHolidayStyleLabel(target.style || policy.default_style || 'lively') + ' · ' + holidaySummary));
+        const enabled = napHolidayLock(switchNode(target.enabled !== false, '启用订阅目标 ' + (target.label || target.target_id), next => { target.enabled = next; markNapHolidaysDirty(); })); const actionWrap = el('div', 'nap-holiday-target-actions');
+        const edit = napHolidayButton('编辑', 'btn small', () => openNapHolidayTargetEditor(index)); const test = napHolidayButton('测试发送', 'btn small', () => openNapHolidayTestSend(target)); const remove = napHolidayButton('删除', 'btn small danger', () => { policy.targets.splice(index, 1); markNapHolidaysDirty(); renderNapHolidays(); toast('目标已从未保存配置中移除'); }); actionWrap.append(enabled, edit, test, remove); row.append(main, actionWrap); list.appendChild(row);
+      }); card.appendChild(list); return card;
+    }
+    function renderNapHolidayCatalogCard() {
+      const data = state.napHolidays; const policy = napHolidayPolicy(); const catalog = Array.isArray(data.catalog) ? data.catalog : []; const enabledKeys = new Set(Array.isArray(policy.enabled_holidays) ? policy.enabled_holidays : []); const card = el('article', 'card card-pad'); const actions = el('div', 'toolbar');
+      const applyKeys = (keys, message) => { policy.enabled_holidays = keys; markNapHolidaysDirty(); renderNapHolidays(); toast(message); };
+      actions.append(napHolidayButton('恢复推荐节日', 'btn small', () => applyKeys(catalog.filter(item => item.default_enabled).map(item => item.key), '已恢复推荐节日，请保存配置')), napHolidayButton('全选', 'btn small', () => applyKeys(catalog.map(item => item.key), '已全选内置节日，请保存配置')), napHolidayButton('全不选', 'btn small', () => applyKeys([], '已停用全部内置节日，请保存配置')));
+      card.appendChild(napHolidayCardHead('节日清单与自定义纪念日', '内置 16 个喜庆节日，已默认排除清明节等追思节日', actions));
+      if (!catalog.length) card.appendChild(el('div', 'empty', '暂无内置节日目录。'));
+      const grid = el('div', 'nap-holiday-catalog-grid'); catalog.forEach(item => { const node = el('div', 'nap-holiday-item'); const top = el('div', 'nap-holiday-item-top'); const toggle = napHolidayLock(switchNode(enabledKeys.has(item.key), '启用节日 ' + item.name, next => { const keys = new Set(Array.isArray(policy.enabled_holidays) ? policy.enabled_holidays : []); if (next) keys.add(item.key); else keys.delete(item.key); policy.enabled_holidays = Array.from(keys); markNapHolidaysDirty(); })); top.append(el('span', 'nap-holiday-item-name', item.name || item.key), toggle); node.append(top, el('div', 'nap-holiday-item-meta', (item.date_spec || '日期待定') + (item.next_date ? '\n下次 ' + item.next_date : ''))); grid.appendChild(node); }); card.appendChild(grid);
+      const custom = Array.isArray(policy.custom_holidays) ? policy.custom_holidays : []; const fold = el('details', 'fold nap-holiday-section-title'); const summary = el('summary', 'fold-summary', '自定义节日 / 纪念日（' + custom.length + '）'); const body = el('div', 'fold-body'); const tools = el('div', 'toolbar'); tools.appendChild(napHolidayButton('添加纪念日', 'btn small primary', openNapHolidayCustomEditor)); body.appendChild(tools);
+      if (!custom.length) body.appendChild(el('div', 'empty', '可添加群周年、相识纪念日等公历或农历日期。'));
+      const list = el('div', 'permission-list'); custom.forEach((item, index) => { const row = el('div', 'permission-row'); const info = el('div', 'permission-info'); info.append(el('div', 'permission-name', item.name || item.id), el('div', 'permission-meta mono', item.id), el('div', 'permission-meta', (item.calendar === 'lunar' ? '农历 ' : '公历 ') + integer(item.month) + ' 月 ' + integer(item.day) + ' 日' + (item.greeting_hint ? ' · ' + item.greeting_hint : ''))); const remove = napHolidayButton('删除', 'btn small danger', () => { policy.custom_holidays.splice(index, 1); policy.enabled_holidays = (policy.enabled_holidays || []).filter(key => key !== item.id); (policy.targets || []).forEach(target => { if (Array.isArray(target.holiday_keys)) target.holiday_keys = target.holiday_keys.filter(key => key !== item.id); }); markNapHolidaysDirty(); renderNapHolidays(); }); row.append(info, remove); list.appendChild(row); }); body.appendChild(list); fold.append(summary, body); card.appendChild(fold); return card;
+    }
+    function renderNapHolidayPreviewCard() {
+      const policy = napHolidayPolicy(); const options = napHolidayOptions(); const card = el('article', 'card card-pad'); card.appendChild(napHolidayCardHead('文案演练预览 & 最近发送记录', '先预览真实文案，再显式确认目标进行测试发送'));
+      const preview = state.napHolidaysPreview; const initialKey = preview && options.some(item => item.key === preview.holiday_key) ? preview.holiday_key : options.length ? options[0].key : '';
+      const holiday = napHolidaySelect(options.map(item => [item.key, item.name + (item.is_custom ? '（自定义）' : '')]), initialKey); const kind = napHolidaySelect([['group', '群聊'], ['private', '私聊']], preview && preview.target_kind || 'group'); const style = napHolidayStyleSelect(preview && preview.style || policy.default_style || 'lively');
+      const generate = napHolidayButton('生成预览', 'btn primary', async () => { if (!holiday.value) return toast('暂无可预览节日'); generate.disabled = true; generate.textContent = '正在生成…'; try { const response = await api('/api/napcat/holidays/preview', { method: 'POST', body: JSON.stringify({ holiday_key: holiday.value, target_kind: kind.value, style: style.value, use_llm: Boolean(policy.use_llm) }) }); state.napHolidaysPreview = { ...response, target_kind: kind.value, style: style.value }; renderNapHolidays(); toast('祝福文案预览已生成'); } catch (error) { toast('生成预览失败：' + error.message); generate.disabled = false; generate.textContent = '生成预览'; } });
+      if (!options.length) generate.disabled = true;
+      const grid = el('div', 'editor-grid'); const actionField = el('div', 'field'); actionField.append(el('label', '', '操作'), generate); grid.append(fieldNode('选择节日', holiday), fieldNode('场景', kind), fieldNode('文案风格', style), actionField); card.appendChild(grid);
+      const previewWrap = el('div', 'nap-holiday-preview nap-holiday-section-title');
+      if (!preview || !preview.message) previewWrap.appendChild(el('div', 'muted', '选择节日、场景与风格后生成预览，不会自动发送。'));
+      else { const head = el('div', 'toolbar'); head.append(el('strong', '', preview.holiday_name || '祝福文案'), el('span', 'badge ' + (preview.source === 'llm' ? 'good' : ''), napHolidaySourceLabel(preview.source))); const test = napHolidayButton('向目标测试发送', 'btn small primary', () => openNapHolidayTestSend()); test.disabled = test.disabled || !(policy.targets || []).length; if (!(policy.targets || []).length) test.title = napHolidayAvailable() ? '请先添加订阅目标' : napHolidayReason(); previewWrap.append(head, el('div', 'nap-holiday-preview-text', preview.message), test); }
+      card.appendChild(previewWrap);
+      const records = el('details', 'fold nap-holiday-section-title'); records.open = true; records.appendChild(el('summary', 'fold-summary', '最近发送记录')); const body = el('div', 'fold-body'); const dispatches = Array.isArray(state.napHolidays.recent_dispatches) ? state.napHolidays.recent_dispatches : [];
+      if (!dispatches.length) emptyState(body, '暂无发送记录', '自动祝福或测试发送后，结果会显示在这里。');
+      else { const targets = Array.isArray(policy.targets) ? policy.targets : []; const rows = dispatches.map(item => { const target = targets.find(entry => entry.kind === item.target_kind && String(entry.target_id) === String(item.target_id)); const message = el('div', 'nap-holiday-message', item.error_summary || item.message_preview || '—'); return [time(item.dispatched_at, true), (target && target.label ? target.label + ' · ' : '') + (item.target_id || item.chat_id || '—'), item.holiday_name || item.holiday_key, item.holiday_date, napHolidayDispatchBadge(item.status), message]; }); body.appendChild(dataTable(['时间', '目标', '节日', '节日日期', '状态', '文案预览 / 错误'], rows)); }
+      records.appendChild(body); card.appendChild(records); return card;
+    }
+
+    function openNapHolidayTargetEditor(index = null) {
+      const policy = napHolidayPolicy(); const existing = Number.isInteger(index) && policy.targets ? policy.targets[index] : null; const target = existing ? { ...existing } : { kind: 'group', target_id: '', label: '', enabled: true, send_time: null, style: null, holiday_keys: null };
+      const kind = napHolidaySelect([['group', '群聊'], ['private', '私聊']], target.kind || 'group'); const targetId = inputNode(target.target_id || '', 'QQ 号 / 群号'); targetId.inputMode = 'numeric'; targetId.autocomplete = 'off'; targetId.maxLength = 20; const label = inputNode(target.label || '', '备注名称（可选）'); label.maxLength = 40;
+      const sendTime = inputNode(target.send_time || '', '跟随全局默认', 'time'); const style = napHolidayStyleSelect(target.style || '', true); const enabled = switchNode(target.enabled !== false, '启用此订阅目标');
+      const scoped = Array.isArray(target.holiday_keys); const scope = napHolidaySelect([['', '跟随全局启用节日'], ['custom', '单独指定节日范围']], scoped ? 'custom' : ''); const selectedKeys = new Set(scoped ? target.holiday_keys : []); const scopeOptions = el('div', 'permission-list');
+      napHolidayOptions().forEach(item => { const row = el('div', 'permission-row'); const info = el('div', 'permission-info'); info.appendChild(el('div', 'permission-name', item.name + (item.is_custom ? '（自定义）' : ''))); const toggle = switchNode(selectedKeys.has(item.key), '选择节日 ' + item.name, next => { if (next) selectedKeys.add(item.key); else selectedKeys.delete(item.key); }); row.append(info, toggle); scopeOptions.appendChild(row); });
+      scopeOptions.hidden = !scoped; scope.addEventListener('change', () => { scopeOptions.hidden = scope.value !== 'custom'; });
+      const grid = el('div', 'editor-grid'); grid.append(fieldNode('目标类型', kind), fieldNode('QQ 号 / 群号', targetId), fieldNode('备注名称', label), fieldNode('覆盖发送时间（可选）', sendTime), fieldNode('覆盖文案风格（可选）', style), fieldNode('节日范围', scope)); const enabledLine = controlLine('启用此订阅目标', enabled, '关闭后保留配置但不自动发送'); enabledLine.classList.add('wide'); grid.appendChild(enabledLine); const scopeWrap = el('div', 'wide'); scopeWrap.appendChild(scopeOptions); grid.appendChild(scopeWrap);
+      openDetail(existing ? '编辑订阅目标' : '手动添加目标', body => body.appendChild(grid), existing ? '应用修改' : '加入配置', async () => {
+        const id = targetId.value.trim(); if (!/^[1-9]\d{4,19}$/.test(id)) throw new Error('请输入 5–20 位不以 0 开头的 QQ 号或群号');
+        const targets = Array.isArray(policy.targets) ? policy.targets : []; const duplicate = targets.some((item, itemIndex) => itemIndex !== index && item.kind === kind.value && String(item.target_id) === id); if (duplicate) throw new Error('相同类型的该 QQ 目标已在订阅列表中');
+        if (!napHolidayTimeValid(sendTime.value, true)) throw new Error('覆盖发送时间需为 HH:MM'); if (scope.value === 'custom' && !selectedKeys.size) throw new Error('单独指定节日范围时至少选择一个节日');
+        const next = { kind: kind.value, target_id: id, label: label.value.trim(), enabled: enabled.getAttribute('aria-checked') === 'true', send_time: sendTime.value || null, style: style.value || null, holiday_keys: scope.value === 'custom' ? Array.from(selectedKeys) : null };
+        if (existing) policy.targets[index] = next; else { if (!Array.isArray(policy.targets)) policy.targets = []; policy.targets.push(next); }
+        markNapHolidaysDirty(); closeDialog($('#detailDialog')); renderNapHolidays(); toast(existing ? '目标修改已暂存，请点击「保存配置」' : '目标已加入未保存配置');
+      });
+    }
+    function openNapHolidayImport() {
+      let kind = 'groups'; let items = []; const selected = new Map(); const kindTabs = el('div', 'segment'); const groups = el('button', '', '群聊'); const friends = el('button', '', '好友'); groups.type = 'button'; friends.type = 'button'; groups.dataset.kind = 'groups'; friends.dataset.kind = 'friends'; groups.setAttribute('aria-pressed', 'true'); friends.setAttribute('aria-pressed', 'false'); kindTabs.append(groups, friends);
+      const search = inputNode('', '搜索名称或 QQ 号'); const listWrap = el('div', 'nap-holiday-dialog-list'); const tools = el('div', 'toolbar'); tools.append(kindTabs, search); search.style.flex = '1';
+      const subscribed = (contactKind, id) => (napHolidayPolicy().targets || []).some(item => item.kind === contactKind && String(item.target_id) === String(id));
+      const renderItems = () => { clear(listWrap); const targetKind = kind === 'friends' ? 'private' : 'group'; const query = search.value.trim().toLowerCase(); const filtered = items.filter(item => !query || (String(item.name || '') + String(item.id || '') + String(item.subtitle || '')).toLowerCase().includes(query)); if (!filtered.length) { emptyState(listWrap, '没有匹配联系人', query ? '请调整搜索关键词。' : '当前账号没有返回可导入的联系人。'); return; } const list = el('div', 'permission-list'); filtered.slice(0, 100).forEach(item => { const key = targetKind + ':' + item.id; const already = subscribed(targetKind, item.id); const row = el('label', 'permission-row'); const checkbox = el('input', 'nap-holiday-check'); checkbox.type = 'checkbox'; checkbox.checked = selected.has(key); checkbox.disabled = already; checkbox.setAttribute('aria-label', '导入 ' + (item.name || item.id)); checkbox.addEventListener('change', () => { if (checkbox.checked) selected.set(key, { kind: targetKind, item }); else selected.delete(key); }); const info = el('div', 'permission-info'); info.append(el('div', 'permission-name', item.name || item.id), el('div', 'permission-meta mono', item.id + (item.subtitle ? ' · ' + item.subtitle : ''))); row.append(checkbox, info); if (already) row.appendChild(el('span', 'badge', '已订阅')); list.appendChild(row); }); listWrap.appendChild(list); };
+      const loadImportContacts = async () => { const requestedKind = kind; clear(listWrap); listWrap.appendChild(el('div', 'empty', '正在读取通讯录…')); try { const response = await api('/api/napcat/contacts?kind=' + requestedKind); if (requestedKind !== kind) return; items = Array.isArray(response.items) ? response.items : []; renderItems(); } catch (error) { if (requestedKind !== kind) return; items = []; emptyState(listWrap, '通讯录读取失败', error.message); } };
+      kindTabs.addEventListener('click', event => { const button = event.target.closest('[data-kind]'); if (!button || button.dataset.kind === kind) return; kind = button.dataset.kind; $$('[data-kind]', kindTabs).forEach(node => node.setAttribute('aria-pressed', String(node === button))); loadImportContacts(); }); search.addEventListener('input', renderItems);
+      openDetail('从通讯录导入', body => { body.append(tools, el('div', 'editor-note', '勾选尚未订阅的群聊或好友，可切换类型连续选择。'), listWrap); }, '加入所选', async () => { if (!selected.size) throw new Error('请至少勾选一个未订阅联系人'); const policy = napHolidayPolicy(); if (!Array.isArray(policy.targets)) policy.targets = []; selected.forEach(({ kind: targetKind, item }) => { if (!subscribed(targetKind, item.id)) policy.targets.push({ kind: targetKind, target_id: String(item.id), label: String(item.name || item.id), enabled: true, send_time: null, style: null, holiday_keys: null }); }); markNapHolidaysDirty(); closeDialog($('#detailDialog')); renderNapHolidays(); toast('已加入 ' + selected.size + ' 个目标，请点击「保存配置」'); }); loadImportContacts();
+    }
+    function openNapHolidayCustomEditor() {
+      const id = inputNode('', '例如 group_anniv'); id.maxLength = 32; const name = inputNode('', '例如 群周年'); name.maxLength = 30; const calendar = napHolidaySelect([['solar', '公历'], ['lunar', '农历']], 'solar'); const month = inputNode('', '1–12', 'number'); month.min = '1'; month.max = '12'; month.step = '1'; const day = inputNode('', '1–31', 'number'); day.min = '1'; day.max = '31'; day.step = '1'; const hint = inputNode('', '可选祝福提示语，例如 庆祝建群周年'); hint.maxLength = 120;
+      const grid = el('div', 'editor-grid'); grid.append(fieldNode('ID slug', id), fieldNode('纪念日名称', name), fieldNode('历法', calendar), fieldNode('月', month), fieldNode('日', day)); const hintField = fieldNode('祝福提示语（可选）', hint); hintField.classList.add('wide'); grid.appendChild(hintField);
+      openDetail('添加纪念日', body => { body.appendChild(el('div', 'notice', 'ID 使用 2–32 位小写英文、数字、下划线或短横线，且以英文或数字开头；保存配置后自动生效。')); body.appendChild(grid); }, '加入配置', async () => {
+        const key = id.value.trim(); const title = name.value.trim(); const monthValue = Number(month.value); const dayValue = Number(day.value); if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(key)) throw new Error('ID 需为 2–32 位小写字母、数字、下划线或短横线'); if (!title) throw new Error('请填写纪念日名称'); if (!Number.isInteger(monthValue) || monthValue < 1 || monthValue > 12 || !Number.isInteger(dayValue) || dayValue < 1 || dayValue > (calendar.value === 'lunar' ? 30 : 31)) throw new Error('请输入有效的月与日'); if (calendar.value === 'solar' && dayValue > new Date(2024, monthValue, 0).getDate()) throw new Error('该公历月份没有这一天'); if (napHolidayOptions().some(item => item.key === key)) throw new Error('该 ID 与已有节日重复');
+        const policy = napHolidayPolicy(); if (!Array.isArray(policy.custom_holidays)) policy.custom_holidays = []; policy.custom_holidays.push({ id: key, name: title, calendar: calendar.value, month: monthValue, day: dayValue, greeting_hint: hint.value.trim() }); markNapHolidaysDirty(); closeDialog($('#detailDialog')); renderNapHolidays(); toast('纪念日已加入未保存配置');
+      });
+    }
+    function openNapHolidayTestSend(fixedTarget = null) {
+      const policy = napHolidayPolicy(); const targets = Array.isArray(policy.targets) ? policy.targets : []; if (!targets.length) return toast('请先添加至少一个订阅目标'); const preview = fixedTarget ? null : state.napHolidaysPreview; const options = napHolidayOptions(); if (!options.length) return toast('暂无可发送的节日');
+      const initialHoliday = preview && options.some(item => item.key === preview.holiday_key) ? preview.holiday_key : options[0].key; const holiday = napHolidaySelect(options.map(item => [item.key, item.name + (item.is_custom ? '（自定义）' : '')]), initialHoliday); const style = napHolidayStyleSelect(preview && preview.style || fixedTarget && fixedTarget.style || policy.default_style || 'lively'); const message = el('textarea', 'input'); message.rows = 5; message.maxLength = 500; message.placeholder = '留空则由系统按节日与风格生成；可在此微调文案（最多 500 字）'; message.value = preview && preview.message || '';
+      let targetSelect = null; const grid = el('div', 'editor-grid'); if (fixedTarget) { const destination = inputNode((fixedTarget.kind === 'private' ? '私聊' : '群聊') + ' · ' + (fixedTarget.label || fixedTarget.target_id) + ' · ' + fixedTarget.target_id); destination.disabled = true; const destinationField = fieldNode('发送目标', destination); destinationField.classList.add('wide'); grid.appendChild(destinationField); } else { targetSelect = napHolidaySelect(targets.map((target, index) => [String(index), (target.kind === 'private' ? '私聊' : '群聊') + ' · ' + (target.label || target.target_id) + ' · ' + target.target_id + (target.enabled === false ? '（已停用自动祝福）' : '')]), '0'); const targetField = fieldNode('选择测试目标', targetSelect); targetField.classList.add('wide'); grid.appendChild(targetField); }
+      grid.append(fieldNode('选择节日', holiday), fieldNode('文案风格', style)); const messageField = fieldNode('自定义文案（可选）', message); messageField.classList.add('wide'); grid.appendChild(messageField); const warning = el('div', 'notice', '此操作会真实发送一条 QQ 消息，请核对目标与文案，避免误发群聊。');
+      openDetail('测试发送节日祝福', body => body.append(warning, grid), '确认发送', async () => { const target = fixedTarget || targets[Number(targetSelect.value)]; if (!target) throw new Error('请选择有效目标'); if (!holiday.value) throw new Error('请选择节日'); const response = await api('/api/napcat/holidays/test-send', { method: 'POST', body: JSON.stringify({ holiday_key: holiday.value, kind: target.kind, target_id: String(target.target_id), style: style.value, message: message.value.trim() || null }) }); state.napHolidaysPreview = { ...(state.napHolidaysPreview || {}), ...response, holiday_key: response.holiday_key || holiday.value, target_kind: target.kind, style: style.value }; closeDialog($('#detailDialog')); if (!state.napHolidaysDirty) await loadNapHolidays(true); else renderNapHolidays(); toast(response.summary || '测试祝福已发送'); });
+    }
+    function napHolidayCleanPolicy() {
+      const data = state.napHolidays; const policy = napHolidayPolicy(); if (!napHolidayTimeValid(policy.default_send_time || '09:00')) throw new Error('默认发送时间需为 HH:MM'); const windowMinutes = Number(policy.window_minutes === undefined ? 120 : policy.window_minutes); if (!Number.isInteger(windowMinutes) || windowMinutes < 15 || windowMinutes > 720) throw new Error('断线补发窗口需为 15–720 的整数分钟'); const styles = Array.isArray(data.styles) ? data.styles.map(item => item.id) : ['lively', 'warm', 'brief']; const defaultStyle = styles.includes(policy.default_style) ? policy.default_style : 'lively';
+      const custom = (Array.isArray(policy.custom_holidays) ? policy.custom_holidays : []).map(item => ({ id: String(item.id || '').trim(), name: String(item.name || '').trim(), calendar: item.calendar === 'lunar' ? 'lunar' : 'solar', month: Number(item.month), day: Number(item.day), greeting_hint: String(item.greeting_hint || '').trim() })); const catalogKeys = new Set((Array.isArray(data.catalog) ? data.catalog : []).map(item => item.key)); const allowed = new Set([...catalogKeys, ...custom.map(item => item.id)]);
+      const enabledHolidays = Array.from(new Set((Array.isArray(policy.enabled_holidays) ? policy.enabled_holidays : []).filter(key => catalogKeys.has(key)))); const targets = (Array.isArray(policy.targets) ? policy.targets : []).map(target => { if (!['group', 'private'].includes(target.kind) || !/^[1-9]\d{4,19}$/.test(String(target.target_id || ''))) throw new Error('订阅目标中存在无效 QQ 号或类型'); if (!napHolidayTimeValid(target.send_time || '', true)) throw new Error('目标 ' + target.target_id + ' 的覆盖发送时间无效'); return { kind: target.kind, target_id: String(target.target_id), label: String(target.label || '').trim(), enabled: target.enabled !== false, send_time: target.send_time || null, style: target.style || null, holiday_keys: Array.isArray(target.holiday_keys) ? Array.from(new Set(target.holiday_keys.filter(key => allowed.has(key)))) : null }; });
+      return { enabled: Boolean(policy.enabled), timezone: String(policy.timezone || 'Asia/Shanghai'), default_send_time: policy.default_send_time || '09:00', window_minutes: windowMinutes, default_style: defaultStyle, use_llm: Boolean(policy.use_llm), enabled_holidays: enabledHolidays, custom_holidays: custom, targets };
+    }
+    async function saveNapHolidays() {
+      if (!napHolidayAvailable()) return toast(napHolidayReason()); let policy; try { policy = napHolidayCleanPolicy(); } catch (error) { toast(error.message); return; } const button = $('#napHolidaySave'); if (button) { button.disabled = true; button.textContent = '正在保存…'; }
+      try { const response = await api('/api/napcat/holidays', { method: 'PUT', body: JSON.stringify(policy) }); state.napHolidays = response; state.napHolidaysLoaded = true; state.napHolidaysDirty = false; state.napHolidaysError = null; renderNapHolidays(); toast(response.summary || '节日祝福配置已保存'); } catch (error) { state.napHolidaysError = error.message; toast('保存节日祝福配置失败：' + error.message); if (button && button.isConnected) syncNapHolidaySave(); }
+    }
+    function confirmNapHolidaysReset() { openDetail('恢复节日祝福默认配置', body => body.appendChild(el('p', 'page-desc', '这会重置开关、订阅目标、节日选择与自定义纪念日，并立即覆盖服务端配置。当前未保存改动也会丢失。')), '确认恢复默认', async () => { const response = await api('/api/napcat/holidays', { method: 'PUT', body: JSON.stringify({ reset: true }) }); state.napHolidays = response; state.napHolidaysLoaded = true; state.napHolidaysDirty = false; state.napHolidaysPreview = null; state.napHolidaysError = null; closeDialog($('#detailDialog')); renderNapHolidays(); toast(response.summary || '已恢复默认节日祝福配置'); }); }
+    function requestNapHolidaysRefresh() { if (!state.napHolidaysDirty) return loadNapHolidays(true); openDetail('刷新并放弃未保存改动？', body => body.appendChild(el('p', 'page-desc', '刷新会用服务端最新配置覆盖当前编辑内容。若需保留，请先取消并点击「保存配置」。')), '放弃并刷新', async () => { closeDialog($('#detailDialog')); await loadNapHolidays(true); }); }
+    async function loadNapHolidays(force = false) {
+      if (state.napHolidaysLoading) return; if (state.napHolidaysLoaded && !force) { renderNapHolidays(); return; } state.napHolidaysLoading = true; renderNapHolidays();
+      try { const response = await api('/api/napcat/holidays'); state.napHolidays = response; state.napHolidaysLoaded = true; state.napHolidaysDirty = false; state.napHolidaysError = null; } catch (error) { state.napHolidaysLoaded = true; state.napHolidaysError = error.message; toast('读取节日祝福配置失败：' + error.message); } finally { state.napHolidaysLoading = false; renderNapHolidays(); }
+    }
 
     // DASHBOARD_NAPCAT
     window.__xclawBack = () => {
